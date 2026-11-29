@@ -2463,7 +2463,14 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         Expr::New { ty, args } => ty.ends_with("<>") && args.is_empty(),
         _ => false,
     };
-    let factory = if elem_ty.boxed().contains('<') && items.iter().any(untyped_empty) {
+    // A lone `int[]` cell would be read as `List.of`'s varargs array.
+    let cell_elem = match cx.ty(&ast::Expr::ArrayExpr(a.clone())).strip_refs() {
+        Ty::Vec(t) if matches!(**t, Ty::CellArray(_)) => Some(t.boxed()),
+        _ => None,
+    };
+    let factory = if let Some(t) = cell_elem {
+        (factory.0, format!("<{t}>{}", factory.1))
+    } else if elem_ty.boxed().contains('<') && items.iter().any(untyped_empty) {
         (factory.0, format!("<{}>{}", elem_ty.boxed(), factory.1))
     } else {
         factory

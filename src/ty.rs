@@ -92,6 +92,8 @@ pub enum Ty {
     Int(Int),
     // `i128` / `u128`: a `BigInteger`, wrapped back into 128 bits where Rust would wrap.
     Big(Int),
+    // `Rc<RefCell<i32>>` inside a collection: the one-element array it shares (`List<int[]>`).
+    CellArray(Box<Ty>),
     F32,
     F64,
     // `String`, `&str`, `Box<str>`
@@ -192,6 +194,7 @@ impl Ty {
             Ty::Char => "Character".into(),
             Ty::Int(i) => i.boxed().into(),
             Ty::Big(_) => "BigInteger".into(),
+            Ty::CellArray(t) => format!("{}[]", t.java()),
             Ty::F32 => "Float".into(),
             Ty::F64 => "Double".into(),
             Ty::Ordering => "Integer".into(),

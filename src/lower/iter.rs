@@ -353,8 +353,15 @@ fn for_each(
     let mut body = loop_body(cx, f);
     binds.append(&mut body.stmts);
     body.stmts = binds;
+    // `for c in &cells` over `Rc<RefCell<i32>>`: each element is its `int[]`.
+    let decl_ty = match p {
+        ast::Pat::IdentPat(ip) => super::std_map::ptr::array_cell_pat(cx, ip)
+            .map(|inner| Ty::CellArray(Box::new(inner)))
+            .unwrap_or(elem_ty),
+        _ => elem_ty,
+    };
     ForStmt::Each {
-        ty: stmt::decl_type(&elem_ty),
+        ty: stmt::decl_type(&decl_ty),
         name,
         iter,
         body,

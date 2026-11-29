@@ -160,6 +160,11 @@ pub fn is_handle(cx: &Cx, e: &ast::Expr) -> bool {
         ast::Expr::RefExpr(r) => r.expr().is_some_and(|i| is_handle(cx, &i)),
         ast::Expr::PathExpr(_) => cx.handle_path(e).is_some() || cx.cell_path(e).is_some(),
         ast::Expr::FieldExpr(_) => is_array(cx, e).is_some(),
+        // `cells[i]` of a `Vec<Rc<RefCell<i32>>>`: the list holds the arrays themselves.
+        ast::Expr::IndexExpr(ix) => ix.base().is_some_and(|b| match cx.ty(&b).strip_refs() {
+            Ty::Vec(t) | Ty::Map { v: t, .. } => matches!(**t, Ty::CellArray(_)),
+            _ => false,
+        }),
         ast::Expr::CallExpr(c) => match local_key(cx, &c).as_str() {
             "Rc::clone" | "Arc::clone" | "Rc::new" | "Arc::new" | "Box::new" | "Pin::new" => {
                 first_arg(&c).is_some_and(|a| is_handle(cx, &a))

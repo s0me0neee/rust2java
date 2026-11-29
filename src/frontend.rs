@@ -356,6 +356,31 @@ pub fn as_ref_target(tp: &ra_ap_syntax::ast::TypeParam) -> Option<Ty> {
 
 // Converts rust-analyzer's type into our simplified model. `from` is the module being emitted,
 // used to qualify user types defined in other modules.
+// `Rc<RefCell<i32>>` as a type argument: Java shares it as a one-element `int[]`, like a local.
+fn shared_cell(
+    sema: &Semantics<'_, RootDatabase>,
+    from: Module,
+    ty: &ra_ap_hir::Type<'_>,
+) -> Option<Ty> {
+    let db = sema.db;
+    let mut t = ty.clone();
+    let mut shared = false;
+    loop {
+        match t.as_adt()?.name(db).as_str() {
+            "Rc" | "Arc" => shared = true,
+            "Box" | "Pin" => {}
+            "Cell" | "RefCell" => {
+                let inner = convert(sema, from, &t.type_arguments().next()?);
+                return (shared && crate::lower::is_cell_value_ty(&inner))
+                    .then(|| Ty::CellArray(Box::new(inner)));
+            }
+            _ => return None,
+        }
+        let next = t.type_arguments().next()?;
+        t = next;
+    }
+}
+
 pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir::Type<'_>) -> Ty {
     let db = sema.db;
     if ty.is_unit() {
@@ -398,11 +423,14 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             _ => {}
         }
     }
+    let elem_ty = |e: &ra_ap_hir::Type<'_>| {
+        shared_cell(sema, from, e).unwrap_or_else(|| convert(sema, from, e))
+    };
     if let Some(elem) = ty.as_slice() {
-        return Ty::Vec(Box::new(convert(sema, from, &elem)));
+        return Ty::Vec(Box::new(elem_ty(&elem)));
     }
     if let Some((elem, _)) = ty.as_array(db) {
-        return Ty::Vec(Box::new(convert(sema, from, &elem)));
+        return Ty::Vec(Box::new(elem_ty(&elem)));
     }
     // `[T; N]` with a const-generic `N` has no known length; the walk visits `T` right after it.
     if ty.is_array() {
@@ -413,7 +441,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             }
         });
         if let Some(elem) = visits.get(1) {
-            return Ty::Vec(Box::new(convert(sema, from, elem)));
+            return Ty::Vec(Box::new(elem_ty(elem)));
         }
     }
     if ty.is_tuple() {
@@ -470,7 +498,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     }
     let args: Vec<Ty> = ty
         .type_arguments()
-        .map(|t| convert(sema, from, &t))
+        .map(|t| shared_cell(sema, from, &t).unwrap_or_else(|| convert(sema, from, &t)))
         .collect();
     let arg = |i: usize| Box::new(args.get(i).cloned().unwrap_or(Ty::Other("?".into())));
     if let Some(adt) = ty.as_adt() {
