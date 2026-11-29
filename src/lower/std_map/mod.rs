@@ -898,6 +898,12 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             || k.ends_with("::from_le_bytes")
             || k.ends_with("::from_ne_bytes") =>
         {
+            let (owner, name) = k.split_once("::").unwrap_or_default();
+            if let Some(i @ (Int::I128 | Int::U128)) = Int::from_name(owner)
+                && let Some(bytes) = args.first().cloned()
+            {
+                return big::from_bytes(cx, i, name, bytes);
+            }
             match args.into_iter().next().and_then(|b| num::from_bytes(k, b)) {
                 Some(e) => e,
                 None => cx.unsupported(c.syntax(), &format!("std function `{key}`")),

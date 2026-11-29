@@ -230,14 +230,53 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
             wrap_always(cx, Int::U128, recv.clone())
         }
     };
+    let sign = Expr::raw(signed(i));
+    match name {
+        // `0` and `1` give 1; past 2^127 a u128 wraps to 0 (checked: None).
+        "next_power_of_two" | "checked_next_power_of_two" => {
+            let below = Expr::call(recv.clone(), "subtract", vec![Expr::raw("BigInteger.ONE")]);
+            let bits = Expr::call(below, "bitLength", vec![]);
+            let p = Expr::call(Expr::raw("BigInteger.ONE"), "shiftLeft", vec![bits]);
+            helpers(cx);
+            return Some(if name == "next_power_of_two" {
+                wrap(cx, i, p)
+            } else {
+                Expr::static_call("checked128", vec![p, sign])
+            });
+        }
+        _ => {}
+    }
     if let Some((kind, op)) = name.split_once('_')
-        && matches!(kind, "wrapping" | "saturating" | "checked")
+        && matches!(kind, "wrapping" | "saturating" | "checked" | "overflowing")
     {
+        // A shift checks or masks its count (`n & 127`), never the shifted value.
+        if matches!(op, "shl" | "shr") {
+            let n = a0.clone()?;
+            let m = if op == "shl" {
+                "shiftLeft"
+            } else {
+                "shiftRight"
+            };
+            return match kind {
+                "wrapping" => Some(wrap_always(
+                    cx,
+                    i,
+                    call(m, vec![Expr::bin(n, "&", Expr::raw("127"))]),
+                )),
+                "checked" => {
+                    let v = wrap_always(cx, i, call(m, vec![n.clone()]));
+                    Some(Expr::Ternary(
+                        Box::new(Expr::bin(n, "<", Expr::raw("128"))),
+                        Box::new(Expr::call(Expr::raw("Optional"), "of", vec![v])),
+                        Box::new(Expr::raw("Optional.empty()")),
+                    ))
+                }
+                _ => None,
+            };
+        }
         let v = match op {
             "pow" => call("pow", vec![a0.clone()?]),
             "neg" => call("negate", vec![]),
-            // `checked_shl` checks the shift count, not the value: not this shape.
-            "shl" | "shr" if kind != "wrapping" => return None,
             _ => raw_op(
                 arith_named(op)?,
                 recv.clone(),
@@ -245,15 +284,13 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
                 &Ty::Int(Int::U32),
             ),
         };
+        helpers(cx);
         return Some(match kind {
             "wrapping" => wrap_always(cx, i, v),
-            "saturating" => {
-                helpers(cx);
-                Expr::static_call("saturate128", vec![v, Expr::raw(signed(i))])
-            }
+            "saturating" => Expr::static_call("saturate128", vec![v, sign]),
+            "overflowing" => Expr::static_call("overflowing128", vec![v, sign]),
             "checked" => {
-                helpers(cx);
-                let checked = Expr::static_call("checked128", vec![v, Expr::raw(signed(i))]);
+                let checked = Expr::static_call("checked128", vec![v, sign]);
                 if matches!(op, "div" | "rem") {
                     let zero = Expr::bin(Expr::call(a0?, "signum", vec![]), "==", Expr::raw("0"));
                     Expr::Ternary(
@@ -313,6 +350,30 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
             Expr::call(call("subtract", vec![rem]), "divide", vec![d])
         }
         "to_string" => call("toString", vec![]),
+        "unsigned_abs" => call("abs", vec![]),
+        // Rounded toward negative infinity, as if computed in a wider type.
+        "midpoint" => Expr::call(call("add", vec![a0?]), "shiftRight", vec![Expr::raw("1")]),
+        "to_be_bytes" | "to_le_bytes" | "to_ne_bytes" => {
+            helpers(cx);
+            let be = if name == "to_be_bytes" {
+                "true"
+            } else {
+                "false"
+            };
+            Expr::static_call("bytes128", vec![recv.clone(), Expr::raw(be)])
+        }
+        "reverse_bits" => {
+            helpers(cx);
+            Expr::static_call("reverse_bits128", vec![recv.clone(), Expr::raw(signed(i))])
+        }
+        "swap_bytes" => {
+            helpers(cx);
+            let bytes = Expr::static_call("bytes128", vec![recv.clone(), Expr::raw("true")]);
+            Expr::static_call(
+                "from_bytes128",
+                vec![bytes, Expr::raw("false"), Expr::raw(signed(i))],
+            )
+        }
         "cmp" => call("compareTo", vec![a0?]),
         "partial_cmp" => Expr::call(
             Expr::raw("Optional"),
@@ -324,4 +385,63 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
         "clone" => recv.clone(),
         _ => return None,
     })
+}
+
+// `u128::from_be_bytes(b)` and friends.
+pub(crate) fn from_bytes(cx: &mut Cx, i: Int, name: &str, bytes: Expr) -> Expr {
+    helpers(cx);
+    let be = if name == "from_be_bytes" {
+        "true"
+    } else {
+        "false"
+    };
+    Expr::static_call(
+        "from_bytes128",
+        vec![bytes, Expr::raw(be), Expr::raw(signed(i))],
+    )
+}
+
+// `i128::from(x)` / `u8::try_from(big)`; TryFrom checks the range on the BigInteger value.
+pub(crate) fn convert(cx: &mut Cx, try_from: bool, from: &Ty, ret: &Ty, v: Expr) -> Option<Expr> {
+    if !try_from {
+        return cast(cx, from, ret, v);
+    }
+    let Ty::Result(t, e) = ret.strip_refs() else {
+        return None;
+    };
+    let big = match from.strip_refs() {
+        Ty::Big(_) => v.clone(),
+        _ => cast(cx, from, &Ty::Big(Int::I128), v.clone())?,
+    };
+    let cond = match t.strip_refs() {
+        Ty::Big(b) => {
+            helpers(cx);
+            Expr::static_call("fits128", vec![big, Expr::raw(signed(*b))])
+        }
+        Ty::Int(b) => {
+            let (lo, hi) = num::int_bounds(*b);
+            Expr::bin(
+                compare(big.clone(), ">=", lit(&lo.to_string())?),
+                "&&",
+                compare(big, "<=", lit(&hi.to_string())?),
+            )
+        }
+        _ => return None,
+    };
+    cx.needs_result = true;
+    let args = format!("{}, {}", t.boxed(), e.boxed());
+    let ok = Expr::New {
+        ty: format!("Ok<{args}>"),
+        args: vec![cast(cx, from, t, v)?],
+    };
+    let fail = Expr::New {
+        ty: format!("Err<{args}>"),
+        args: vec![Expr::New {
+            ty: "RuntimeException".into(),
+            args: vec![Expr::str_lit(
+                "out of range integral type conversion attempted",
+            )],
+        }],
+    };
+    Some(Expr::Ternary(Box::new(cond), Box::new(ok), Box::new(fail)))
 }

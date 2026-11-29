@@ -17,3 +17,18 @@ static BigInteger big_of(double d, boolean signed) {
 if (Double.isNaN(d)) return BigInteger.ZERO;
 if (Double.isInfinite(d)) return saturate128(d > 0 ? U128_MASK : I128_MIN, signed);
 return saturate128(new BigDecimal(d).toBigInteger(), signed); }
+static Map.Entry<BigInteger, Boolean> overflowing128(BigInteger v, boolean signed) { return Map.entry(signed ? i128(v) : u128(v), !fits128(v, signed)); }
+// The 16 two's complement bytes; `to_ne_bytes` is little-endian, like the targets Rust runs on.
+static List<Integer> bytes128(BigInteger v, boolean be) {
+List<Integer> out = new ArrayList<>();
+BigInteger u = u128(v);
+for (int i = 0; i < 16; i++) out.add(u.shiftRight(8 * (be ? 15 - i : i)).intValue() & 0xFF);
+return out; }
+static BigInteger from_bytes128(List<Integer> b, boolean be, boolean signed) {
+BigInteger v = BigInteger.ZERO;
+for (int i = 0; i < 16; i++) v = v.shiftLeft(8).or(BigInteger.valueOf(b.get(be ? i : 15 - i) & 0xFF));
+return signed ? i128(v) : v; }
+static BigInteger reverse_bits128(BigInteger v, boolean signed) {
+BigInteger u = u128(v), r = BigInteger.ZERO;
+for (int i = 0; i < 128; i++) if (u.testBit(i)) r = r.setBit(127 - i);
+return signed ? i128(r) : r; }

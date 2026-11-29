@@ -19,6 +19,14 @@ pub(super) fn fn_call(
     }
     let asts = arg_asts(c);
     let from = cx.ty(asts.first()?);
+    let big = |t: &Ty| match t.strip_refs() {
+        Ty::Result(t, _) => matches!(t.strip_refs(), Ty::Big(_)),
+        t => matches!(t, Ty::Big(_)),
+    };
+    if big(&from) || big(ret) {
+        let v = expr::call_args(cx, c, out).into_iter().next()?;
+        return super::big::convert(cx, try_from_call, &from, ret, v);
+    }
     let conversion = match (from.strip_refs(), ret.strip_refs()) {
         (Ty::Int(_), Ty::Int(_)) => true,
         (Ty::Int(_), Ty::F32 | Ty::F64) => true,
@@ -63,6 +71,15 @@ pub(super) fn method(
         return None;
     }
     let ret = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+    if let Ty::Big(_) = ret.strip_refs()
+        && matches!(
+            recv_ty.strip_refs(),
+            Ty::Int(_) | Ty::Big(_) | Ty::Char | Ty::Bool
+        )
+    {
+        let recv = expr::lower_expr(cx, &m.receiver()?, out);
+        return super::big::cast(cx, recv_ty, &ret, recv);
+    }
     let compatible = match (recv_ty.strip_refs(), ret.strip_refs()) {
         (Ty::Int(_), Ty::Int(_) | Ty::F32 | Ty::F64) => true,
         (Ty::F32, Ty::F64) => true,
@@ -253,7 +270,7 @@ fn try_from_num(cx: &mut Cx, from: &Ty, ret: &Ty, v: Expr) -> Option<Expr> {
     Some(conditional(cond, ok, fail))
 }
 
-fn int_bounds(i: Int) -> (i128, i128) {
+pub(crate) fn int_bounds(i: Int) -> (i128, i128) {
     match i {
         Int::I8 => (-128, 127),
         Int::I16 => (-32768, 32767),
