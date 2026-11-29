@@ -242,6 +242,7 @@ fn report_external_crates(cx: &mut Cx, root: &SyntaxNode) {
 pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
     let file = sema.parse(unit.file_id);
     crate::tuples::clear();
+    crate::ty::take_big_seen();
     let text = file.syntax().text().to_string();
     let mut line_starts = vec![0u32];
     for (i, b) in text.bytes().enumerate() {
@@ -378,6 +379,9 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
     let class = items::lower_source_file(&mut cx, &file, unit.is_root);
     for imp in ["java.util.*", "java.util.function.*", "java.util.stream.*"] {
         cx.imports.insert(imp.to_string());
+    }
+    if crate::ty::take_big_seen() {
+        cx.import("java.math.BigInteger");
     }
     let jf = JavaFile {
         package: unit.package.clone(),
@@ -1424,7 +1428,7 @@ pub fn is_mut_ref_cell_ty(ty: &Ty) -> bool {
 pub fn is_cell_value_ty(ty: &Ty) -> bool {
     matches!(
         ty.strip_refs(),
-        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Str
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Str
     )
 }
 

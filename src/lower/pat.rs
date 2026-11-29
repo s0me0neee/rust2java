@@ -1673,7 +1673,7 @@ fn lower_pat(
             let mut conds = Vec::new();
             if let Some(bound) = rp.start() {
                 match literal_bound(cx, &bound, &ty) {
-                    Some(start) => conds.push(Expr::bin(value.clone(), ">=", start)),
+                    Some(start) => conds.push(range_cmp(&ty, value.clone(), ">=", start)),
                     None => {
                         cx.unsupported(bound.syntax(), "range bound");
                     }
@@ -1687,7 +1687,7 @@ fn lower_pat(
                         } else {
                             "<"
                         };
-                        conds.push(Expr::bin(value.clone(), op, end));
+                        conds.push(range_cmp(&ty, value.clone(), op, end));
                     }
                     None => {
                         cx.unsupported(bound.syntax(), "range bound");
@@ -1744,6 +1744,13 @@ fn ident_name(ip: &ast::IdentPat) -> String {
         .unwrap_or_else(|| "_".into())
 }
 
+fn range_cmp(ty: &Ty, value: Expr, op: &'static str, bound: Expr) -> Expr {
+    match ty.strip_refs() {
+        Ty::Big(_) => super::std_map::big::compare(value, op, bound),
+        _ => Expr::bin(value, op, bound),
+    }
+}
+
 fn literal_bound(cx: &mut Cx, p: &ast::Pat, ty: &Ty) -> Option<Expr> {
     match p {
         ast::Pat::LiteralPat(lp) => pattern_literal(cx, lp, ty),
@@ -1763,6 +1770,13 @@ fn literal_bound(cx: &mut Cx, p: &ast::Pat, ty: &Ty) -> Option<Expr> {
 
 fn pattern_literal(cx: &mut Cx, lp: &ast::LiteralPat, ty: &Ty) -> Option<Expr> {
     let lit = lp.literal()?;
+    if lp.minus_token().is_some()
+        && let Ty::Big(_) = ty.strip_refs()
+        && let ast::LiteralKind::IntNumber(n) = lit.kind()
+    {
+        let text = ra_ap_syntax::AstToken::text(&n);
+        return super::std_map::big::lit(&format!("-{}", expr::split_suffix(text).0));
+    }
     let e = expr::literal_expr(cx, &lit, ty);
     Some(if lp.minus_token().is_some() {
         Expr::Unary("-", Box::new(e))
@@ -1773,7 +1787,7 @@ fn pattern_literal(cx: &mut Cx, lp: &ast::LiteralPat, ty: &Ty) -> Option<Expr> {
 
 fn equality(value: Expr, lit: Expr, ty: &Ty) -> Expr {
     match ty.strip_refs() {
-        Ty::Str => Expr::call(lit, "equals", vec![value]),
+        Ty::Str | Ty::Big(_) => Expr::call(lit, "equals", vec![value]),
         Ty::Bool => match &lit {
             Expr::Raw(s) if s == "true" => value,
             Expr::Raw(s) if s == "false" => Expr::Unary("!", Box::new(value)),

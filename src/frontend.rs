@@ -343,7 +343,7 @@ pub fn as_ref_target(tp: &ra_ap_syntax::ast::TypeParam) -> Option<Ty> {
                     "char" => Ty::Char,
                     "f64" => Ty::F64,
                     "f32" => Ty::F32,
-                    e => Ty::Int(Int::from_name(e)?),
+                    e => Int::from_name(e)?.ty(),
                 };
                 Some(Ty::Vec(Box::new(elem)))
             }
@@ -390,7 +390,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
         let name = b.name();
         let name = name.as_str();
         if let Some(i) = Int::from_name(name) {
-            return Ty::Int(i);
+            return i.ty();
         }
         match name {
             "f32" => return Ty::F32,

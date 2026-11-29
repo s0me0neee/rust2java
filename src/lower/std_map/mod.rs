@@ -8,6 +8,7 @@ use crate::emit::render_expr as render;
 use crate::jir::{Expr, LambdaBody, Stmt, StmtKind};
 use crate::ty::{Int, Ty};
 
+pub(crate) mod big;
 pub(crate) mod coll;
 pub mod io;
 mod mem;
@@ -945,6 +946,7 @@ fn cmp_min_max(
             num::min_max(cx, a, b, *i, max, line, out)
         }
         Ty::Int(_) | Ty::F32 | Ty::F64 => Expr::call(Expr::raw("Math"), method, vec![a, b]),
+        Ty::Big(_) => Expr::call(a, method, vec![b]),
         Ty::Bool => {
             let op = if max { "||" } else { "&&" };
             Expr::bin(a, op, b)
@@ -1008,7 +1010,7 @@ fn primitive_method_call(
         "f64" => Ty::F64,
         "char" => Ty::Char,
         "bool" => Ty::Bool,
-        _ => Ty::Int(Int::from_name(owner)?),
+        _ => Int::from_name(owner)?.ty(),
     };
     let ast::Expr::PathExpr(p) = c.expr()? else {
         return None;
@@ -1030,6 +1032,7 @@ fn primitive_method_call(
     match &t {
         Ty::F32 | Ty::F64 => lower_float_method(cx, recv, args, t == Ty::F32, name, ret, line, out),
         Ty::Int(i) => lower_int_method(cx, recv, args, *i, name, ret, line, out),
+        Ty::Big(i) => big::method(cx, recv, args, *i, name),
         _ => lower_small_method(cx, recv, &args, &t, name, ret, line, out),
     }
 }
@@ -1119,6 +1122,12 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
         "Less" if text.contains("Ordering") => return Expr::raw("-1"),
         "Equal" if text.contains("Ordering") => return Expr::raw("0"),
         "Greater" if text.contains("Ordering") => return Expr::raw("1"),
+        "MAX" | "MIN" | "BITS"
+            if let Some(i @ (Int::I128 | Int::U128)) = ty_tok.and_then(Int::from_name)
+                && let Some(e) = big::constant(cx, i, last) =>
+        {
+            return e;
+        }
         "MAX" | "MIN" | "BITS" => {
             // Used for its bits or exact value (`u32::MAX as f64`, `u64::MAX.count_ones()`,
             // `x & u32::MAX`), MAX keeps the exact value rather than the signed maximum.
@@ -1505,6 +1514,7 @@ pub fn lower_std_method(
             lower_small_method(cx, recv.clone(), &args, &t, &name, &ret, line, out)
         }
         Ty::Int(i) => lower_int_method(cx, recv.clone(), args.clone(), *i, &name, &ret, line, out),
+        Ty::Big(i) => big::method(cx, recv.clone(), args.clone(), *i, &name),
         Ty::F32 | Ty::F64 => lower_float_method(
             cx,
             recv.clone(),

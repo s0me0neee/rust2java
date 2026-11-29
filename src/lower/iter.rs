@@ -108,7 +108,26 @@ fn lower_for_kind(
         };
         let (s, e) = (render(&start), render(&end));
         let cmp = if inclusive { "<=" } else { "<" };
+        let big = matches!(ty.strip_refs(), Ty::Big(_));
         let header = match shape {
+            // BigInteger counters: `compareTo` and `add`, no `<` or `++`.
+            RangeShape::Plain if big => format!(
+                "{jt} {counter} = {s}; {counter}.compareTo({e}) {cmp} 0; {counter} = {counter}.add(BigInteger.ONE)"
+            ),
+            RangeShape::Rev if big => {
+                let first = if inclusive {
+                    e
+                } else {
+                    format!("{e}.subtract(BigInteger.ONE)")
+                };
+                format!(
+                    "{jt} {counter} = {first}; {counter}.compareTo({s}) >= 0; {counter} = {counter}.subtract(BigInteger.ONE)"
+                )
+            }
+            RangeShape::StepBy(_) if big => format!(
+                "{jt} {counter} = {s}; {counter}.compareTo({e}) {cmp} 0; {counter} = {counter}.add(BigInteger.valueOf({}))",
+                render(step.as_ref().unwrap())
+            ),
             RangeShape::Plain => format!("{jt} {counter} = {s}; {counter} {cmp} {e}; {counter}++"),
             RangeShape::Rev => {
                 let first = if inclusive {
@@ -2925,6 +2944,29 @@ pub(super) fn lower_sum_product(
                     Expr::raw(format!("({a}, {b}) -> {a} * {b}")),
                 ],
             )
+        }
+        Ty::Big(i) => {
+            let (unit, op) = if product {
+                ("ONE", ast::ArithOp::Mul)
+            } else {
+                ("ZERO", ast::ArithOp::Add)
+            };
+            let f = if crate::mode::simple() {
+                Expr::raw(if product {
+                    "BigInteger::multiply"
+                } else {
+                    "BigInteger::add"
+                })
+            } else {
+                lambda_params!(cx; a, b);
+                let v =
+                    super::std_map::big::arith(cx, op, *i, Expr::name(&a), Expr::name(&b), ret_ty);
+                Expr::Lambda {
+                    params: vec![a, b],
+                    body: LambdaBody::Expr(Box::new(v)),
+                }
+            };
+            call("reduce", vec![Expr::raw(format!("BigInteger.{unit}")), f])
         }
         // `Option<i32>` items: any `None` makes the whole result empty.
         Ty::Option(inner)

@@ -221,7 +221,13 @@ fn producer_ok(cx: &Cx, e: &ast::Expr) -> bool {
             match method_name(&m).as_str() {
                 "parse" => matches!(
                     ok.strip_refs(),
-                    Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Adt { .. }
+                    Ty::Int(_)
+                        | Ty::Big(_)
+                        | Ty::F32
+                        | Ty::F64
+                        | Ty::Bool
+                        | Ty::Str
+                        | Ty::Adt { .. }
                 ),
                 // `write_fmt` is a `write!` expansion; the macro call is checked in the file.
                 "read_line" | "read_to_string" | "read" | "flush" | "write_all" | "write_fmt"

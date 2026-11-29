@@ -776,7 +776,8 @@ pub(super) fn duration_fn(cx: &mut Cx, key: &str, mut args: Vec<Expr>) -> Option
         "from_secs" => d("ofSeconds", vec![x]),
         "from_millis" => d("ofMillis", vec![x]),
         "from_micros" => d("ofNanos", vec![Expr::bin(x, "*", Expr::raw("1000L"))]),
-        "from_nanos" | "from_nanos_u128" => d("ofNanos", vec![x]),
+        "from_nanos" => d("ofNanos", vec![x]),
+        "from_nanos_u128" => d("ofNanos", vec![super::big::to_long(x)]),
         "from_mins" => d("ofMinutes", vec![x]),
         "from_hours" => d("ofHours", vec![x]),
         "from_secs_f64" | "from_secs_f32" => {
@@ -807,9 +808,12 @@ pub(super) fn duration_method(cx: &mut Cx, name: &str, recv: Expr, args: &[Expr]
     }
     Some(match name {
         "as_secs" => call("toSeconds", vec![]),
-        "as_millis" => call("toMillis", vec![]),
-        "as_micros" => Expr::bin(call("toNanos", vec![]), "/", Expr::raw("1000")),
-        "as_nanos" => call("toNanos", vec![]),
+        // `u128` results.
+        "as_millis" => super::big::of_long(call("toMillis", vec![])),
+        "as_micros" => {
+            super::big::of_long(Expr::bin(call("toNanos", vec![]), "/", Expr::raw("1000")))
+        }
+        "as_nanos" => super::big::of_long(call("toNanos", vec![])),
         "as_secs_f64" => secs(recv.clone()),
         "as_secs_f32" => float(secs(recv.clone())),
         "as_millis_f64" => Expr::bin(secs(recv.clone()), "*", Expr::raw("1e3")),

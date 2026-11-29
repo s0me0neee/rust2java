@@ -317,6 +317,7 @@ pub fn literal_expr(cx: &mut Cx, l: &ast::Literal, ty: &Ty) -> Expr {
             match *ty {
                 Ty::F32 => Expr::raw(format!("{body}.0f")),
                 Ty::F64 => Expr::raw(format!("{body}.0")),
+                Ty::Big(_) => std_map::big::lit(&body).unwrap_or_else(|| Expr::raw(body)),
                 Ty::Int(i) if i.is_long() => Expr::raw(
                     std_map::unsigned_literal(i, &body).unwrap_or_else(|| format!("{body}L")),
                 ),
@@ -380,7 +381,7 @@ pub fn literal_expr(cx: &mut Cx, l: &ast::Literal, ty: &Ty) -> Expr {
     }
 }
 
-fn split_suffix(s: &str) -> (&str, &str) {
+pub(super) fn split_suffix(s: &str) -> (&str, &str) {
     for suf in [
         "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
         "f32", "f64",
@@ -537,9 +538,15 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
                 (ast::Ordering::Greater, true) => ">",
                 (ast::Ordering::Greater, false) => ">=",
             };
+            if let Ty::Big(_) = lt.strip_refs() {
+                return std_map::big::compare(l, sym, r);
+            }
             ordered(cx, &lhs, &lt, l, &rt, r, sym)
         }
         BinaryOp::ArithOp(a) => {
+            if let Ty::Big(i) = lt.strip_refs() {
+                return std_map::big::arith(cx, a, *i, l, r, &rt);
+            }
             if let Ty::Adt { .. } = lt.strip_refs() {
                 return Expr::call(l, op_trait_method(a), vec![r]);
             }
@@ -954,6 +961,15 @@ fn lower_assign(
         let v = duration_op(cx, a, cur, r, lhs.syntax());
         return place_assign(cx, lhs, "=", v, out);
     }
+    // `x += y` on an immutable BigInteger: `x = x.add(y)`.
+    if let Some(a) = op
+        && let Ty::Big(i) = lt.strip_refs()
+    {
+        let i = *i;
+        let cur = lower_expr(cx, lhs, out);
+        let v = std_map::big::arith(cx, a, i, cur, r, &cx.ty(rhs));
+        return place_assign(cx, lhs, "=", v, out);
+    }
     // `Wrapping<u8>` is a Java int, so `+=` would carry it past 255.
     if let Some(a) = op
         && wrapping_u8(cx, lhs)
@@ -1292,6 +1308,16 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
     let v = lower_expr(cx, &inner, out);
     match p.op_kind() {
         Some(ast::UnaryOp::Neg) => {
+            if let Ty::Big(i) = ty.strip_refs() {
+                // `-123i128` is one literal, not a negated one.
+                if let ast::Expr::Literal(l) = super::strip_parens(&inner)
+                    && let ast::LiteralKind::IntNumber(n) = l.kind()
+                    && let Some(e) = std_map::big::lit(&format!("-{}", split_suffix(n.text()).0))
+                {
+                    return e;
+                }
+                return std_map::big::neg(cx, *i, v);
+            }
             if let Ty::Adt { .. } = ty.strip_refs() {
                 Expr::call(v, "neg", vec![])
             } else if wrapping_u8(cx, &inner) {
@@ -1311,6 +1337,8 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
             }
             if ty.strip_refs() == &Ty::Bool {
                 Expr::Unary("!", Box::new(v))
+            } else if let Ty::Big(i) = ty.strip_refs() {
+                std_map::big::not(cx, *i, v)
             } else if matches!(ty.strip_refs(), Ty::Adt { .. }) {
                 Expr::call(v, "not", vec![])
             } else if ty.strip_refs() == &Ty::Int(crate::ty::Int::U8) {
@@ -1711,6 +1739,9 @@ fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
         e => e,
     };
     // `as` casts need the source type: `300i32 as u8` truncates even though both are Java `int`.
+    if let Some(e) = std_map::big::cast(cx, &from, &to, v.clone()) {
+        return e;
+    }
     if let Some(e) = std_map::num_cast(&from, &to, v.clone()) {
         return fix(e);
     }

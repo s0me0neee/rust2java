@@ -90,7 +90,7 @@ fn prim_size(ty: &Ty) -> Option<u64> {
         | Ty::Int(Int::U64)
         | Ty::Int(Int::Isize)
         | Ty::Int(Int::Usize) => 8,
-        Ty::Int(Int::I128) | Ty::Int(Int::U128) => 16,
+        Ty::Big(_) => 16,
         _ => return None,
     })
 }

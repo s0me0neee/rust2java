@@ -1,0 +1,19 @@
+static final BigInteger U128_MASK = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
+static final BigInteger I128_MAX = BigInteger.ONE.shiftLeft(127).subtract(BigInteger.ONE);
+static final BigInteger I128_MIN = BigInteger.ONE.shiftLeft(127).negate();
+// Rust's release-mode overflow: keep the low 128 bits.
+static BigInteger u128(BigInteger v) { return v.signum() >= 0 && v.bitLength() <= 128 ? v : v.and(U128_MASK); }
+static BigInteger i128(BigInteger v) {
+if (v.bitLength() <= 127) return v;
+BigInteger u = v.and(U128_MASK);
+return u.testBit(127) ? u.subtract(U128_MASK).subtract(BigInteger.ONE) : u; }
+static boolean fits128(BigInteger v, boolean signed) { return signed ? v.bitLength() <= 127 : v.signum() >= 0 && v.bitLength() <= 128; }
+static Optional<BigInteger> checked128(BigInteger v, boolean signed) { return fits128(v, signed) ? Optional.of(v) : Optional.empty(); }
+static BigInteger saturate128(BigInteger v, boolean signed) {
+BigInteger lo = signed ? I128_MIN : BigInteger.ZERO, hi = signed ? I128_MAX : U128_MASK;
+return v.compareTo(lo) < 0 ? lo : v.compareTo(hi) > 0 ? hi : v; }
+// `f as i128`: truncates toward zero, saturates, and NaN is 0.
+static BigInteger big_of(double d, boolean signed) {
+if (Double.isNaN(d)) return BigInteger.ZERO;
+if (Double.isInfinite(d)) return saturate128(d > 0 ? U128_MASK : I128_MIN, signed);
+return saturate128(new BigDecimal(d).toBigInteger(), signed); }

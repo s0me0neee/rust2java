@@ -3180,7 +3180,7 @@ fn compare_expr(ty: &Ty, a: &str, b: &str) -> Option<String> {
         Ty::F64 => format!("Double.compare({a}, {b})"),
         Ty::Bool => format!("Boolean.compare({a}, {b})"),
         Ty::Char => format!("Character.compare({a}, {b})"),
-        Ty::Str => format!("{a}.compareTo({b})"),
+        Ty::Str | Ty::Big(_) => format!("{a}.compareTo({b})"),
         Ty::Adt { .. } | Ty::Param(_) => format!("{a}.compareTo({b})"),
         _ => return None,
     })
@@ -3228,6 +3228,7 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
     match ty.strip_refs() {
         Ty::Int(i) if i.is_long() => "0L".into(),
         Ty::Int(_) => "0".into(),
+        Ty::Big(_) => "BigInteger.ZERO".into(),
         Ty::F32 => "0.0f".into(),
         Ty::F64 => "0.0".into(),
         Ty::Bool => "false".into(),

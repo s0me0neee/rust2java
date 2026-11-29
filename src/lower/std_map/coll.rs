@@ -734,7 +734,7 @@ fn and_modify(
     let key = expr::lower_expr(cx, &key_ast, out);
     if !matches!(
         v_ty.strip_refs(),
-        Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str
+        Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str
     ) && m
         .syntax()
         .parent()
@@ -1136,11 +1136,10 @@ pub fn lower_entry_assign(
             "get",
             vec![Expr::name(key.clone())],
         );
-        let value = Expr::bin(old, symbol, Expr::name(rhs));
-        if let Ty::Int(i) = v_ty.strip_refs() {
-            narrow(value, *i)
-        } else {
-            value
+        match (v_ty.strip_refs(), op) {
+            (Ty::Big(i), Some(a)) => super::big::arith(cx, a, *i, old, Expr::name(rhs), &v_ty),
+            (Ty::Int(i), _) => narrow(Expr::bin(old, symbol, Expr::name(rhs)), *i),
+            _ => Expr::bin(old, symbol, Expr::name(rhs)),
         }
     } else {
         Expr::name(rhs)
@@ -1474,7 +1473,7 @@ pub(super) fn lower_vec_method(
         "resize"
             if matches!(
                 elem.strip_refs(),
-                Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str
+                Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str
             ) && m
                 .syntax()
                 .parent()

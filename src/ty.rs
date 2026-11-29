@@ -37,6 +37,16 @@ impl Int {
         matches!(self, Int::I64 | Int::U64 | Int::I128 | Int::U128)
     }
 
+    // 128-bit integers are `java.math.BigInteger` objects, not primitives.
+    pub fn ty(self) -> Ty {
+        if matches!(self, Int::I128 | Int::U128) {
+            BIG_SEEN.with(|b| b.set(true));
+            Ty::Big(self)
+        } else {
+            Ty::Int(self)
+        }
+    }
+
     pub fn is_unsigned(self) -> bool {
         matches!(
             self,
@@ -63,6 +73,15 @@ impl Int {
     }
 }
 
+thread_local! {
+    // Any `Ty::Big` built while lowering a file: it needs `import java.math.BigInteger`.
+    static BIG_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn take_big_seen() -> bool {
+    BIG_SEEN.with(|b| b.replace(false))
+}
+
 // Simplified view of a Rust type, as far as Java emission cares.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -71,6 +90,8 @@ pub enum Ty {
     Bool,
     Char,
     Int(Int),
+    // `i128` / `u128`: a `BigInteger`, wrapped back into 128 bits where Rust would wrap.
+    Big(Int),
     F32,
     F64,
     // `String`, `&str`, `Box<str>`
@@ -170,6 +191,7 @@ impl Ty {
             Ty::Bool => "Boolean".into(),
             Ty::Char => "Character".into(),
             Ty::Int(i) => i.boxed().into(),
+            Ty::Big(_) => "BigInteger".into(),
             Ty::F32 => "Float".into(),
             Ty::F64 => "Double".into(),
             Ty::Ordering => "Integer".into(),

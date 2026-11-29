@@ -1,0 +1,6 @@
+385 43210 [0, 0, 0] 0
+zero digit negative large 
+[Big(-2, 9), Big(5, 0), Big(5, 1)] 3 Some(Big(5, 1))
+[300, 20, 1] {3: "three", 1267650600228229401496703205376: "huge"} Some(3)
+23 96 0
+ff 0b101 true true

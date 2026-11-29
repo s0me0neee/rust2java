@@ -362,10 +362,10 @@ fn printf_conv(
     {
         return Some((vec![Expr::str_lit("%s")], false));
     }
-    let numeric = matches!(t, Ty::Int(_) | Ty::F32 | Ty::F64);
+    let numeric = matches!(t, Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64);
     let text_ok = !spec.plus && !spec.zero;
     let (conv, value) = match (spec.kind.as_str(), t) {
-        ("" | "?", Ty::Int(_)) if !has_prec => ("d", true),
+        ("" | "?", Ty::Int(_) | Ty::Big(_)) if !has_prec => ("d", true),
         ("x", Ty::Int(_)) if !spec.plus => ("x", true),
         ("X" | "o", Ty::Int(_)) if !spec.plus && !spec.alternate => {
             (if spec.kind == "X" { "X" } else { "o" }, true)
@@ -676,7 +676,7 @@ pub fn is_target_typed(e: &Expr) -> bool {
 // `debug()`, and tuples (`Map.Entry` prints `a=1`) and `Ordering` (an int) keep the exact text.
 fn debug_via_to_string(cx: &Cx, ty: &Ty) -> bool {
     match ty.strip_refs() {
-        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Str => true,
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Str => true,
         Ty::Vec(t) | Ty::Deque(t) | Ty::Set { t, .. } | Ty::Heap(t) | Ty::Option(t) => {
             debug_via_to_string(cx, t)
         }
@@ -690,7 +690,7 @@ fn debug_via_to_string(cx: &Cx, ty: &Ty) -> bool {
 pub(crate) fn debug_is_to_string(ty: &Ty) -> bool {
     match ty.strip_refs() {
         Ty::Int(i) => !unsigned_display(*i),
-        Ty::Bool => true,
+        Ty::Bool | Ty::Big(_) => true,
         Ty::Vec(t) | Ty::Deque(t) => debug_is_to_string(t),
         _ => false,
     }
@@ -926,7 +926,7 @@ fn format_one(
     {
         return cx.unsupported(node, &format!("format argument type `{}`", ty.describe()));
     }
-    let numeric = matches!(ty.strip_refs(), Ty::Int(_) | Ty::F32 | Ty::F64);
+    let numeric = matches!(ty.strip_refs(), Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64);
     // Simple mode: `{:?}` is Java's `toString` (`[1, 2]`, `{a=1}`, `Optional[3]`, unquoted text).
     if crate::mode::simple()
         && spec.kind == "?"
@@ -1003,6 +1003,33 @@ fn format_one(
         } else {
             sci
         }
+    } else if !spec.kind.is_empty()
+        && let Ty::Big(i) = ty.strip_refs()
+    {
+        let radix = match spec.kind.as_str() {
+            "x" | "X" => "16",
+            "o" => "8",
+            _ => "2",
+        };
+        // A negative i128 prints its 128-bit two's complement, like Rust.
+        let bits = if i.is_unsigned() {
+            v
+        } else {
+            super::std_map::big::wrap_always(cx, crate::ty::Int::U128, v)
+        };
+        let mut digits = Expr::call(bits, "toString", vec![Expr::raw(radix)]);
+        if spec.kind == "X" {
+            digits = Expr::call(digits, "toUpperCase", vec![Expr::raw("Locale.ROOT")]);
+        }
+        if spec.alternate {
+            let prefix = match spec.kind.as_str() {
+                "x" | "X" => "0x",
+                "o" => "0o",
+                _ => "0b",
+            };
+            digits = Expr::bin(Expr::str_lit(prefix), "+", digits);
+        }
+        digits
     } else if !spec.kind.is_empty() {
         let Ty::Int(i) = ty.strip_refs() else {
             return cx.unsupported(node, "non-integer radix format");
@@ -1462,6 +1489,7 @@ pub fn debug_supported(ty: &Ty) -> bool {
         | Ty::Bool
         | Ty::Char
         | Ty::Int(_)
+        | Ty::Big(_)
         | Ty::F32
         | Ty::F64
         | Ty::Str

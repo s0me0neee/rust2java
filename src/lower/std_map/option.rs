@@ -18,7 +18,7 @@ pub(super) fn fn_call(
         && let Ty::Result(target, _) = ret.strip_refs()
         && matches!(
             target.strip_refs(),
-            Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char
+            Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char
         )
     {
         let target = (**target).clone();
@@ -929,7 +929,7 @@ fn parse_result_inner(
     out: &mut Vec<Stmt>,
 ) -> Expr {
     match target.strip_refs() {
-        Ty::Int(i) => {
+        Ty::Int(i) | Ty::Big(i) => {
             let exact = !error_discarded(node);
             parse_int(cx, input, ret, *i, None, exact, line, out)
         }
@@ -989,8 +989,10 @@ pub(super) fn parse_int(
     out: &mut Vec<Stmt>,
 ) -> Expr {
     cx.needs_result = true;
+    let big = matches!(i, Int::I128 | Int::U128);
     if !exact
         && radix.is_none()
+        && !big
         && let Some(f) = super::text::int_parser(i)
     {
         let ty = result_java(ret);
@@ -1026,6 +1028,13 @@ pub(super) fn parse_int(
     let res = cx.result_name();
     let raw = cx.fresh_param("num");
     let ex = cx.fresh_param("ex");
+    if big {
+        let e = parse_big(cx, &s, &ty, &res, &raw, &ex, i, radix, exact);
+        push_raw(out, line, e);
+        cx.release_param(&ex);
+        cx.release_param(&raw);
+        return Expr::name(res);
+    }
     let parsed = match (&radix, i) {
         (Some(r), Int::U64 | Int::U128) => format!("Long.parseUnsignedLong({s}, {})", render(r)),
         (Some(r), _) => format!("Long.parseLong({s}, {})", render(r)),
@@ -1136,6 +1145,51 @@ pub(super) fn parse_float(
     );
     cx.release_param(&ex);
     Expr::name(res)
+}
+
+// `s.parse::<i128>()`: BigInteger also takes non-ASCII digits, so the text is checked first.
+#[allow(clippy::too_many_arguments)]
+fn parse_big(
+    cx: &mut Cx,
+    s: &str,
+    ty: &str,
+    res: &str,
+    raw: &str,
+    ex: &str,
+    i: Int,
+    radix: Option<Expr>,
+    exact: bool,
+) -> String {
+    super::big::helpers(cx);
+    let radix_arg = radix
+        .as_ref()
+        .map(|r| format!(", {}", render(r)))
+        .unwrap_or_default();
+    if !exact {
+        return format!(
+            "{ty} {res}; try {{ {res} = new Ok<>(new BigInteger({s}{radix_arg})); }} catch (NumberFormatException {ex}) {{ {res} = new Err<>({ex}); }}"
+        );
+    }
+    let unsigned = i.is_unsigned();
+    let radix_val = radix.as_ref().and_then(|r| match r {
+        Expr::Raw(text) => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (2..=36).contains(v)),
+        _ => None,
+    });
+    let digits = match (radix_val, radix.is_some()) {
+        (Some(r), _) => digit_class(r),
+        (None, true) => "0-9a-zA-Z".to_string(),
+        (None, false) => "0-9".to_string(),
+    };
+    let sign = if unsigned { "[+]?" } else { "[+-]?" };
+    let failure = int_error(s, unsigned, radix_val, radix.is_some());
+    format!(
+        "{ty} {res}; try {{ BigInteger {raw} = new BigInteger({s}{radix_arg}); if ({s}.matches(\"{sign}[{digits}]+\") && fits128({raw}, {})) {{ {res} = new Ok<>({raw}); }} else {{ {res} = new Err<>(new NumberFormatException({failure})); }} }} catch (NumberFormatException {ex}) {{ {res} = new Err<>(new NumberFormatException({failure})); }}",
+        !unsigned
+    )
 }
 
 fn digit_class(radix: u32) -> String {
