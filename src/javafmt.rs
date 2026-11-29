@@ -726,6 +726,28 @@ fn is_value_of(n: Node, src: &str) -> bool {
             .is_some_and(|a| a.named_child_count() == 1)
 }
 
+// `c -> (char) c`: `c` is bound by an enclosing lambda without a type, so other `char c`
+// declarations say nothing about it (Java forbids a lambda parameter shadowing a local).
+fn untyped_lambda_param(n: Node, name: &str, src: &str) -> bool {
+    let mut cur = n.parent();
+    while let Some(a) = cur {
+        if a.kind() == "lambda_expression"
+            && let Some(p) = a.child_by_field_name("parameters")
+        {
+            let bound = match p.kind() {
+                "identifier" => &src[p.byte_range()] == name,
+                "inferred_parameters" => children(p).iter().any(|c| &src[c.byte_range()] == name),
+                _ => false,
+            };
+            if bound {
+                return true;
+            }
+        }
+        cur = a.parent();
+    }
+    false
+}
+
 // Names whose every declaration (local, parameter, for-each variable) has the same type text.
 fn declared_types(root: Node, src: &str) -> std::collections::HashMap<String, String> {
     let mut seen: std::collections::HashMap<String, Option<String>> = Default::default();
@@ -867,6 +889,70 @@ impl Fmt<'_> {
         out
     }
 
+    // Every use of `name` in `scope` works the same typed `ArrayList<T>` as `List<T>`: generics are
+    // invariant, so `x -> v` or `Optional.of(v)` would infer `ArrayList<T>` where `List<T>` is wanted.
+    fn type_free_uses(&self, scope: Node, name: &str) -> bool {
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            stack.extend(children(n));
+            if n.kind() != "identifier" || self.text(n) != name {
+                continue;
+            }
+            let Some(p) = n.parent() else { continue };
+            let is = |field: &str| p.child_by_field_name(field) == Some(n);
+            let ok = match p.kind() {
+                // `Optional.empty()`, `p.empty`, `empty -> ..`: the same text, another thing.
+                "method_invocation" if is("name") => true,
+                "field_access" if is("field") => true,
+                // `x -> v` returns it with an inferred type; a parameter named `v` is another variable.
+                "lambda_expression" => !is("body"),
+                "inferred_parameters" | "method_reference" => true,
+                "method_invocation" | "field_access" => is("object"),
+                "enhanced_for_statement" => is("value"),
+                "variable_declarator" => true,
+                "binary_expression" => true,
+                "assignment_expression" => is("right"),
+                // `Optional.of(v)` infers from its target, if it has a declared one.
+                "argument_list" => p.parent().is_some_and(|call| {
+                    call.child_by_field_name("name").is_none_or(|m| {
+                        !matches!(self.text(m), "of" | "ofNullable" | "entry" | "asList")
+                    }) || self.declared_target(call)
+                }),
+                "return_statement" => self.declared_target(n),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `e` lands in a slot with a written type: a typed local, an assignment, or a method's return
+    // (a lambda's return type is inferred).
+    fn declared_target(&self, e: Node) -> bool {
+        let Some(p) = e.parent() else { return false };
+        match p.kind() {
+            "variable_declarator" => p
+                .parent()
+                .and_then(|d| d.child_by_field_name("type"))
+                .is_some_and(|t| self.text(t) != "var"),
+            "assignment_expression" => p.child_by_field_name("right") == Some(e),
+            "return_statement" => {
+                let mut up = p.parent();
+                while let Some(a) = up {
+                    match a.kind() {
+                        "lambda_expression" => return false,
+                        "method_declaration" | "constructor_declaration" => return true,
+                        _ => up = a.parent(),
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     // `List<T> v = new ArrayList<>(..);` -> `var v = new ArrayList<T>(..);` when `v` is never
     // reassigned (a `Vec` stays a mutable `ArrayList`, typed as one).
     fn var_list(&self, n: Node, ind: usize) -> Option<String> {
@@ -878,6 +964,7 @@ impl Fmt<'_> {
         let decl = n.child_by_field_name("declarator")?;
         let name = self.render(decl.child_by_field_name("name")?, ind);
         let value = decl.child_by_field_name("value")?;
+        let raw_name = self.text(decl.child_by_field_name("name")?);
         if !targs.starts_with('<')
             || self
                 .assigned
@@ -886,6 +973,9 @@ impl Fmt<'_> {
             || value.kind() != "object_creation_expression"
             || value.child_by_field_name("type").map(|t| self.text(t)) != Some("ArrayList<>")
             || children(value).iter().any(|c| c.kind() == "class_body")
+            || !n
+                .parent()
+                .is_some_and(|scope| self.type_free_uses(scope, raw_name))
         {
             return None;
         }
@@ -1060,6 +1150,7 @@ impl Fmt<'_> {
                 };
                 let v = self.plain(v);
                 let same = v.kind() == "identifier"
+                    && !untyped_lambda_param(n, self.text(v), self.src)
                     && self.decl_types.get(self.text(v)).map(String::as_str) == Some(self.text(t));
                 if same { v } else { n }
             }

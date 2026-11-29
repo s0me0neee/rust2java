@@ -73,12 +73,57 @@ pub(super) fn fn_call(
 }
 
 // Std functions used as values (`map(String::from)`, `split(char::is_whitespace)`).
-pub(super) fn path(cx: &mut Cx, _path: &ast::Path, def: ModuleDef) -> Option<Expr> {
+pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr> {
     let ModuleDef::Function(f) = def else {
         return None;
     };
     let key = crate::lower::calls::std_fn_key(cx, f);
     Some(match key.as_str() {
+        // `filter_map(Result::ok)`: the Java Result class has these under the same names.
+        "Result::unwrap" | "Result::unwrap_err" | "Result::ok" | "Result::err"
+        | "Result::is_ok" | "Result::is_err" => {
+            cx.needs_result = true;
+            Expr::raw(key.clone())
+        }
+        // `.map(str::parse::<i32>)`: the parse statements go inside a block lambda.
+        "str::parse" => {
+            let pe = ast::PathExpr::cast(path.syntax().parent()?)?;
+            let Ty::Fn { ret, .. } = cx.ty(&ast::Expr::PathExpr(pe.clone())) else {
+                return None;
+            };
+            let Ty::Result(target, _) = ret.strip_refs().clone() else {
+                return None;
+            };
+            // RA leaves the error as `<T as FromStr>::Err` here; the method form sees the std type.
+            let err = match target.strip_refs() {
+                Ty::Int(_) => "ParseIntError",
+                Ty::F32 | Ty::F64 => "ParseFloatError",
+                Ty::Bool => "ParseBoolError",
+                Ty::Char => "ParseCharError",
+                _ => return None,
+            };
+            let ret = Ty::Result(target.clone(), Box::new(Ty::Other(err.into())));
+            let s = cx.fresh("s");
+            let line = cx.line(pe.syntax());
+            let mut stmts = Vec::new();
+            let v = super::option::parse_result(
+                cx,
+                pe.syntax(),
+                Expr::name(s.clone()),
+                &ret,
+                &target,
+                line,
+                &mut stmts,
+            );
+            stmts.push(Stmt::new(line, StmtKind::Return(Some(v))));
+            Expr::Lambda {
+                params: vec![s],
+                body: LambdaBody::Block(crate::jir::Block {
+                    stmts,
+                    close_line: line,
+                }),
+            }
+        }
         // `String::valueOf` covers `String::from`/`to_string` (a blanket impl, hence `?::`).
         k if k == "String::from" || k.ends_with("::to_string") || k.ends_with("::to_owned") => {
             Expr::raw("String::valueOf")

@@ -404,6 +404,18 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     if let Some((elem, _)) = ty.as_array(db) {
         return Ty::Vec(Box::new(convert(sema, from, &elem)));
     }
+    // `[T; N]` with a const-generic `N` has no known length; the walk visits `T` right after it.
+    if ty.is_array() {
+        let mut visits = Vec::new();
+        ty.walk(db, |t| {
+            if visits.len() < 2 {
+                visits.push(t);
+            }
+        });
+        if let Some(elem) = visits.get(1) {
+            return Ty::Vec(Box::new(convert(sema, from, elem)));
+        }
+    }
     if ty.is_tuple() {
         return Ty::Tuple(
             ty.tuple_fields(db)

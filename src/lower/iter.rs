@@ -2364,8 +2364,25 @@ fn lower_adaptor_core(
         }
         "filter_map" => {
             let f = lower_arg(cx, &args[0], out);
+            // A block returning a bare `Optional.empty()` (from `?`) leaves javac inferring Object.
+            let map = match ret_ty.strip_refs() {
+                Ty::Iter(out_item)
+                    if out_item.is_nameable()
+                        && matches!(
+                            &f,
+                            Expr::Lambda {
+                                body: LambdaBody::Block(_),
+                                ..
+                            }
+                        )
+                        && render(&f).contains("return Optional.empty()") =>
+                {
+                    format!("<Optional<{}>>map", out_item.boxed())
+                }
+                _ => "map".to_string(),
+            };
             Expr::call(
-                call("map", vec![f]),
+                call(&map, vec![f]),
                 "flatMap",
                 vec![Expr::raw("Optional::stream")],
             )
@@ -2906,6 +2923,33 @@ pub(super) fn lower_sum_product(
                 vec![
                     Expr::raw(one),
                     Expr::raw(format!("({a}, {b}) -> {a} * {b}")),
+                ],
+            )
+        }
+        // `Option<i32>` items: any `None` makes the whole result empty.
+        Ty::Option(inner)
+            if matches!(inner.java().as_str(), "int" | "long" | "double" | "float") =>
+        {
+            let java = inner.java();
+            let unit = match (java.as_str(), product) {
+                ("long", false) => "0L",
+                ("long", true) => "1L",
+                ("double", false) => "0.0",
+                ("double", true) => "1.0",
+                ("float", false) => "0.0f",
+                ("float", true) => "1.0f",
+                (_, false) => "0",
+                (_, true) => "1",
+            };
+            let op = if product { "*" } else { "+" };
+            lambda_params!(cx; a, b, x, y);
+            call(
+                "reduce",
+                vec![
+                    Expr::raw(format!("Optional.of({unit})")),
+                    Expr::raw(format!(
+                        "({a}, {b}) -> {a}.flatMap({x} -> {b}.map({y} -> {x} {op} {y}))"
+                    )),
                 ],
             )
         }
