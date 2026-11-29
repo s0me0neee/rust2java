@@ -326,49 +326,16 @@ pub(super) fn method(
 // Text helpers following Rust's definitions, each emitted only where used: ASCII-only case maps
 // and digits for chars, the same for strings plus trimming, pattern matches (a String, or a char
 // predicate) as `{start, end}` pairs, and the `escape_*` forms.
-pub(crate) const ASCII_CHAR_HELPERS: &str = "static char ascii_upper(char c) { return c >= 'a' && c <= 'z' ? (char) (c - 32) : c; } \
-static char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? (char) (c + 32) : c; } \
-static int ascii_upper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; } \
-static int ascii_lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; } \
-static int ascii_digit(int c, int radix) { return c < 128 ? Character.digit(c, radix) : -1; }";
+pub(crate) const ASCII_CHAR_HELPERS: &str =
+    include_str!("../../support/helpers/ascii_char_helpers.java");
 
-pub(crate) const ASCII_STR_HELPERS: &str = "static String ascii_upper(String s) { \
-StringBuilder b = new StringBuilder(s.length()); for (char c : s.toCharArray()) b.append(c >= 'a' && c <= 'z' ? (char) (c - 32) : c); return b.toString(); } \
-static String ascii_lower(String s) { \
-StringBuilder b = new StringBuilder(s.length()); for (char c : s.toCharArray()) b.append(c >= 'A' && c <= 'Z' ? (char) (c + 32) : c); return b.toString(); } \
-static String trim_ascii(String s, boolean start, boolean end) { \
-int a = 0, z = s.length(); while (start && a < z && \" \\t\\n\\f\\r\".indexOf(s.charAt(a)) >= 0) a++; \
-while (end && z > a && \" \\t\\n\\f\\r\".indexOf(s.charAt(z - 1)) >= 0) z--; return s.substring(a, z); }";
+pub(crate) const ASCII_STR_HELPERS: &str =
+    include_str!("../../support/helpers/ascii_str_helpers.java");
 
-pub(crate) const STR_MATCH_HELPERS: &str = "@SuppressWarnings(\"unchecked\") static List<int[]> str_matches(String s, Object pat, boolean rev) { \
-List<int[]> out = new ArrayList<>(); \
-if (pat instanceof String p) { \
-if (!rev) { int i = 0; while ((i = s.indexOf(p, i)) >= 0) { out.add(new int[] {i, i + p.length()}); i += Math.max(1, p.length()); } } \
-else { int i = s.length(); while (i >= 0 && (i = s.lastIndexOf(p, i - p.length())) >= 0) { out.add(new int[] {i, i + p.length()}); if (p.isEmpty()) i--; } } } \
-else { Predicate<Character> f = (Predicate<Character>) pat; \
-for (int k = 0; k < s.length(); k++) { int i = rev ? s.length() - 1 - k : k; if (f.test(s.charAt(i))) out.add(new int[] {i, i + 1}); } } \
-return out; } \
-static List<String> str_split(String s, Object pat, boolean inclusive) { \
-List<String> out = new ArrayList<>(); int start = 0; \
-for (int[] m : str_matches(s, pat, false)) { out.add(s.substring(start, inclusive ? m[1] : m[0])); start = m[1]; } \
-if (!inclusive || start < s.length()) out.add(s.substring(start)); return out; }";
+pub(crate) const STR_MATCH_HELPERS: &str =
+    include_str!("../../support/helpers/str_match_helpers.java");
 
-pub(crate) const ESC_HELPER: &str = "static String esc(String s, char mode) { \
-StringBuilder b = new StringBuilder(); \
-for (char c : s.toCharArray()) { \
-if (mode == 'u') { b.append(\"\\\\u{\").append(Integer.toHexString(c)).append('}'); continue; } \
-switch (c) { \
-case '\\t' -> b.append(\"\\\\t\"); case '\\r' -> b.append(\"\\\\r\"); case '\\n' -> b.append(\"\\\\n\"); \
-case '\\\\' -> b.append(\"\\\\\\\\\"); case '\\'' -> b.append(\"\\\\'\"); case '\"' -> b.append(\"\\\\\\\"\"); \
-default -> { \
-int t = Character.getType(c); \
-boolean hidden = Character.isISOControl(c) || t == Character.FORMAT || t == Character.UNASSIGNED || t == Character.SURROGATE \
-|| t == Character.PRIVATE_USE || t == Character.LINE_SEPARATOR || t == Character.PARAGRAPH_SEPARATOR \
-|| t == Character.NON_SPACING_MARK || t == Character.ENCLOSING_MARK || (t == Character.SPACE_SEPARATOR && c != ' '); \
-if (mode == 'd' && c == 0) b.append(\"\\\\0\"); \
-else if (mode == 'e' ? c >= 0x20 && c <= 0x7e : !hidden) b.append(c); \
-else b.append(\"\\\\u{\").append(Integer.toHexString(c)).append('}'); } } } \
-return b.toString(); }";
+pub(crate) const ESC_HELPER: &str = include_str!("../../support/helpers/esc_helper.java");
 
 pub(super) fn lower_small_method(
     cx: &mut Cx,

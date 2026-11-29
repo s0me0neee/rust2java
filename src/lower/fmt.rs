@@ -1390,8 +1390,15 @@ pub fn std_error_display(cx: &mut Cx, v: Expr, ty: &Ty) -> Option<Expr> {
 
 // Adds a static helper method to this file's trailer line once.
 pub(crate) fn file_helper(cx: &mut Cx, decl: &str) {
-    if !cx.file_trailer.iter().any(|t| t == decl) {
-        cx.file_trailer.insert(0, decl.to_string());
+    // Helpers from `src/support/helpers/*.java` span lines; the trailer keeps one line each.
+    let decl = decl
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !cx.file_trailer.contains(&decl) {
+        cx.file_trailer.insert(0, decl);
     }
 }
 

@@ -2159,14 +2159,9 @@ fn lower_adaptor(
 
 // Lexicographic comparison of two iterators; a `null` element comparison (NaN) makes the whole
 // comparison undefined, like Rust's `partial_cmp`.
-const LEX_CMP: &str = "static <T> Integer lex_cmp(List<T> a, List<T> b, BiFunction<T, T, Integer> c) { \
-int n = Math.min(a.size(), b.size()); \
-for (int i = 0; i < n; i++) { Integer r = c.apply(a.get(i), b.get(i)); if (r == null || r != 0) return r; } \
-return Integer.compare(a.size(), b.size()); }";
+const LEX_CMP: &str = include_str!("../support/helpers/lex_cmp.java");
 
-pub(crate) const IS_SORTED: &str = "static <T> boolean is_sorted(List<T> v, BiPredicate<T, T> le) { \
-for (int i = 1; i < v.size(); i++) if (!le.test(v.get(i - 1), v.get(i))) return false; \
-return true; }";
+pub(crate) const IS_SORTED: &str = include_str!("../support/helpers/is_sorted.java");
 
 // `is_sorted`'s `<=` on `t`; typed parameters, since an empty `Vec::new()` source is a `List<Object>`.
 pub(crate) fn sorted_le(cx: &mut Cx, t: &Ty) -> Expr {
@@ -2205,19 +2200,11 @@ pub(crate) fn closure_body_ty(cx: &Cx, e: &ast::Expr) -> Option<Ty> {
 }
 
 // `try_fold` stops at the first `None` / `Err` the closure returns.
-const TRY_FOLD_OPT: &str = "static <T, B> Optional<B> try_fold_some(Stream<T> s, B init, BiFunction<B, T, Optional<B>> f) { \
-B acc = init; \
-for (Iterator<T> it = s.iterator(); it.hasNext();) { Optional<B> r = f.apply(acc, it.next()); if (r.isEmpty()) return r; acc = r.get(); } \
-return Optional.of(acc); }";
+const TRY_FOLD_OPT: &str = include_str!("../support/helpers/try_fold_opt.java");
 
-const TRY_FOLD_RES: &str = "static <T, B, E> Result<B, E> try_fold_ok(Stream<T> s, B init, BiFunction<B, T, Result<B, E>> f) { \
-B acc = init; \
-for (Iterator<T> it = s.iterator(); it.hasNext();) { Result<B, E> r = f.apply(acc, it.next()); if (r instanceof Err) return r; acc = r.unwrap(); } \
-return new Ok<>(acc); }";
+const TRY_FOLD_RES: &str = include_str!("../support/helpers/try_fold_res.java");
 
-const TRY_FOR_EACH: &str = "static <T, E> Result<Void, E> try_for_each(Stream<T> s, Function<T, Result<Void, E>> f) { \
-for (Iterator<T> it = s.iterator(); it.hasNext();) { Result<Void, E> r = f.apply(it.next()); if (r instanceof Err) return r; } \
-return new Ok<>(null); }";
+const TRY_FOR_EACH: &str = include_str!("../support/helpers/try_for_each.java");
 
 // `(x, y) -> ..` comparing two items as `partial_cmp` would: an Integer, or null for NaN.
 fn partial_cmp_fn(cx: &mut Cx, item: &Ty) -> String {

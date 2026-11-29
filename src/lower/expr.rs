@@ -449,16 +449,7 @@ pub fn lower_path_expr(cx: &mut Cx, p: &ast::PathExpr) -> Expr {
 }
 
 // `a + b` on a generic `T` holding a boxed number.
-const GENERIC_ARITH: &str = "@SuppressWarnings(\"unchecked\") static <T> T arith(T a, char op, T b) { \
-Object r = switch (a) { \
-case Integer x -> { int y = (Integer) b; yield switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-case Long x -> { long y = (Long) b; yield switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-case Double x -> { double y = (Double) b; yield switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-case Float x -> { float y = (Float) b; yield switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-case Short x -> { short y = (Short) b; yield (short) switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-case Byte x -> { byte y = (Byte) b; yield (byte) switch (op) { case '+' -> x + y; case '-' -> x - y; case '*' -> x * y; case '/' -> x / y; default -> x % y; }; } \
-default -> throw new UnsupportedOperationException(op + \" on \" + a.getClass().getSimpleName()); }; \
-return (T) r; }";
+const GENERIC_ARITH: &str = include_str!("../support/helpers/generic_arith.java");
 
 fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
     use ast::{BinaryOp, CmpOp, LogicOp};

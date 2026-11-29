@@ -1155,56 +1155,13 @@ pub fn lower_entry_assign(
 // ---- Vec / slices ----------------------------------------------------------------------------
 
 // Slice views are `subList`s, so writes through them reach the list like Rust's `&mut [T]`.
-pub(crate) const SLICE_VIEW_HELPERS: &str = "static <T> List<List<T>> slice_split(List<T> v, Predicate<T> p, int n, boolean rev, boolean inclusive) { \
-List<List<T>> out = new ArrayList<>(); if (n == 0) return out; \
-if (inclusive) { int start = 0; for (int i = 0; i < v.size(); i++) if (p.test(v.get(i))) { out.add(v.subList(start, i + 1)); start = i + 1; } \
-if (start < v.size()) out.add(v.subList(start, v.size())); return out; } \
-if (!rev) { int start = 0; for (int i = 0; i < v.size() && (n < 0 || out.size() < n - 1); i++) if (p.test(v.get(i))) { out.add(v.subList(start, i)); start = i + 1; } \
-out.add(v.subList(start, v.size())); return out; } \
-int end = v.size(); for (int i = v.size() - 1; i >= 0 && (n < 0 || out.size() < n - 1); i--) if (p.test(v.get(i))) { out.add(v.subList(i + 1, end)); end = i; } \
-out.add(v.subList(0, end)); return out; } \
-static <T> List<List<T>> rchunks(List<T> v, int k, boolean exact) { \
-List<List<T>> out = new ArrayList<>(); int end = v.size(); for (; end >= k; end -= k) out.add(v.subList(end - k, end)); \
-if (!exact && end > 0) out.add(v.subList(0, end)); return out; } \
-static <T> List<List<T>> chunks_of(List<T> v, int from, int k) { \
-List<List<T>> out = new ArrayList<>(); for (int i = from; i + k <= v.size(); i += k) out.add(v.subList(i, i + k)); return out; } \
-static <T> List<List<T>> chunk_by(List<T> v, BiPredicate<T, T> same) { \
-List<List<T>> out = new ArrayList<>(); int start = 0; \
-for (int i = 1; i <= v.size(); i++) if (i == v.size() || !same.test(v.get(i - 1), v.get(i))) { if (i > start) out.add(v.subList(start, i)); start = i; } return out; } \
-static <T> List<T> flat_view(List<List<T>> v) { int k = v.isEmpty() ? 0 : v.get(0).size(); return new AbstractList<T>() { \
-public T get(int i) { return v.get(i / k).get(i % k); } public T set(int i, T x) { return v.get(i / k).set(i % k, x); } \
-public int size() { return v.size() * k; } }; }";
+pub(crate) const SLICE_VIEW_HELPERS: &str =
+    include_str!("../../support/helpers/slice_view_helpers.java");
 
-pub(crate) const SLICE_EDIT_HELPERS: &str = "static <T> void fill_with(List<T> v, Supplier<T> f) { for (int i = 0; i < v.size(); i++) v.set(i, f.get()); } \
-static <T> void copy_within(List<T> v, int from, int to, int dest) { List<T> part = new ArrayList<>(v.subList(from, to)); for (int k = 0; k < part.size(); k++) v.set(dest + k, part.get(k)); } \
-static <T> void swap_with_slice(List<T> a, List<T> b) { for (int i = 0; i < a.size(); i++) { T t = a.get(i); a.set(i, b.get(i)); b.set(i, t); } } \
-@SuppressWarnings(\"unchecked\") static <T> List<T> slice_join(List<List<T>> v, Object sep) { \
-List<T> out = new ArrayList<>(); for (int i = 0; i < v.size(); i++) { \
-if (i > 0) { if (sep instanceof List<?> s) out.addAll((List<T>) s); else out.add((T) sep); } out.addAll(v.get(i)); } return out; } \
-static <T> Optional<List<T>> slice_strip(List<T> v, List<T> pre, List<T> suf) { \
-int p = pre.size(), s = suf.size(); \
-if (v.size() < p + s || !v.subList(0, p).equals(pre) || !v.subList(v.size() - s, v.size()).equals(suf)) return Optional.empty(); \
-return Optional.of(v.subList(p, v.size() - s)); }";
+pub(crate) const SLICE_EDIT_HELPERS: &str =
+    include_str!("../../support/helpers/slice_edit_helpers.java");
 
-pub(crate) const BYTES_HELPERS: &str = "static List<Integer> trim_ascii_bytes(List<Integer> b, boolean start, boolean end) { \
-int a = 0, z = b.size(); while (start && a < z && \" \\t\\n\\f\\r\".indexOf(b.get(a)) >= 0) a++; \
-while (end && z > a && \" \\t\\n\\f\\r\".indexOf(b.get(z - 1)) >= 0) z--; return b.subList(a, z); } \
-static String esc_ascii(List<Integer> b) { StringBuilder s = new StringBuilder(); \
-for (int x : b) { int c = x & 0xFF; switch (c) { \
-case '\\t' -> s.append(\"\\\\t\"); case '\\r' -> s.append(\"\\\\r\"); case '\\n' -> s.append(\"\\\\n\"); \
-case '\\\\' -> s.append(\"\\\\\\\\\"); case '\\'' -> s.append(\"\\\\'\"); case '\"' -> s.append(\"\\\\\\\"\"); \
-default -> { if (c >= 0x20 && c < 0x7f) s.append((char) c); else s.append(String.format(\"\\\\x%02x\", c)); } } } return s.toString(); } \
-static List<Map.Entry<String, List<Integer>>> utf8_chunks(List<Integer> b) { \
-List<Map.Entry<String, List<Integer>>> out = new ArrayList<>(); byte[] a = new byte[b.size()]; for (int k = 0; k < a.length; k++) a[k] = (byte) (int) b.get(k); \
-int i = 0, n = a.length; while (i < n) { int start = i, bad = 0; \
-while (i < n) { int c = a[i] & 0xFF; int len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0; \
-int j = 1; boolean ok = len > 0; \
-for (; ok && j < len; j++) { if (i + j >= n) { ok = false; break; } int cc = a[i + j] & 0xFF, lo = 0x80, hi = 0xBF; \
-if (j == 1) { if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; } \
-if (cc < lo || cc > hi) { ok = false; break; } } \
-if (ok) { i += len; } else { bad = Math.max(1, j); break; } } \
-String valid = new String(a, start, i - start, java.nio.charset.StandardCharsets.UTF_8); \
-out.add(Map.entry(valid, new ArrayList<>(b.subList(i, Math.min(n, i + bad))))); i = Math.min(n, i + bad); } return out; }";
+pub(crate) const BYTES_HELPERS: &str = include_str!("../../support/helpers/bytes_helpers.java");
 
 // `a..b` / `a..=b` / `..` over list `v`, as Java `[from, to)` bounds.
 fn range_ends(cx: &mut Cx, r: &ast::RangeExpr, v: &Expr, out: &mut Vec<Stmt>) -> (Expr, Expr) {

@@ -929,27 +929,7 @@ pub(super) fn lower_int_method(
 
 // Exact integer arithmetic for the rarer methods: the operands' Rust values as BigIntegers, and
 // the result checked against, wrapped into or clamped to the type's range.
-const INT_HELPERS: &str = "static BigInteger int_val(long v, int bits, boolean signed) { \
-BigInteger b = BigInteger.valueOf(v); return signed ? b : b.and(BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE)); } \
-static BigInteger int_min(int bits, boolean signed) { return signed ? BigInteger.ONE.shiftLeft(bits - 1).negate() : BigInteger.ZERO; } \
-static BigInteger int_max(int bits, boolean signed) { return BigInteger.ONE.shiftLeft(signed ? bits - 1 : bits).subtract(BigInteger.ONE); } \
-static boolean int_fits(BigInteger r, int bits, boolean signed) { return r.compareTo(int_min(bits, signed)) >= 0 && r.compareTo(int_max(bits, signed)) <= 0; } \
-static long int_wrap(BigInteger r, int bits, boolean signed) { \
-BigInteger m = r.and(BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE)); \
-if (signed && m.testBit(bits - 1)) m = m.subtract(BigInteger.ONE.shiftLeft(bits)); return m.longValue(); } \
-static long int_sat(BigInteger r, int bits, boolean signed) { return r.max(int_min(bits, signed)).min(int_max(bits, signed)).longValue(); } \
-static long int_strict(BigInteger r, int bits, boolean signed) { \
-if (!int_fits(r, bits, signed)) throw new RuntimeException(\"arithmetic operation overflowed\"); return int_wrap(r, bits, signed); } \
-static <T> T int_panic(String m) { throw new RuntimeException(m); } \
-static BigInteger int_div_euclid(BigInteger x, BigInteger y) { \
-BigInteger q = x.divide(y); if (x.remainder(y).signum() < 0) q = y.signum() > 0 ? q.subtract(BigInteger.ONE) : q.add(BigInteger.ONE); return q; } \
-static int int_ilog(BigInteger v, long base) { \
-if (v.signum() <= 0) throw new RuntimeException(\"argument of integer logarithm must be positive\"); \
-BigInteger b = BigInteger.valueOf(base); int n = 0; while (v.compareTo(b) >= 0) { v = v.divide(b); n++; } return n; } \
-static BigInteger int_isqrt(BigInteger v) { \
-if (v.signum() < 0) throw new RuntimeException(\"argument of integer square root cannot be negative\"); return v.sqrt(); } \
-static BigInteger int_next_multiple(BigInteger x, BigInteger y) { BigInteger r = x.mod(y); return r.signum() == 0 ? x : x.add(y.subtract(r)); } \
-static BigInteger int_next_pow2(BigInteger x) { return x.compareTo(BigInteger.ONE) <= 0 ? BigInteger.ONE : BigInteger.ONE.shiftLeft(x.subtract(BigInteger.ONE).bitLength()); }";
+const INT_HELPERS: &str = include_str!("../../support/helpers/int_helpers.java");
 
 // The width a value of `i` really has here (`usize` lives in a Java int).
 // Java's width, unlike `bit_width`: isize/usize are stored as `int`.
@@ -2029,27 +2009,10 @@ pub(super) fn wrapping_int(recv: Expr, b: Expr, i: Int, name: &str) -> Expr {
 
 // ---- floats ----------------------------------------------------------------------------------
 
-const FLOAT_MIN_MAX: &str = "static double fmin(double a, double b) { return Double.isNaN(a) ? b : Double.isNaN(b) ? a : Math.min(a, b); } \
-static double fmax(double a, double b) { return Double.isNaN(a) ? b : Double.isNaN(b) ? a : Math.max(a, b); } \
-static float fmin(float a, float b) { return Float.isNaN(a) ? b : Float.isNaN(b) ? a : Math.min(a, b); } \
-static float fmax(float a, float b) { return Float.isNaN(a) ? b : Float.isNaN(b) ? a : Math.max(a, b); }";
+const FLOAT_MIN_MAX: &str = include_str!("../../support/helpers/float_min_max.java");
 
 // Float operations Java's Math lacks, following Rust's definitions (f32 goes through double).
-const FLOAT_HELPERS: &str = "static double float_rem_euclid(double a, double b) { double r = a % b; return r < 0 ? r + Math.abs(b) : r; } \
-static double float_div_euclid(double a, double b) { \
-double q = a / b; q = q < 0 ? Math.ceil(q) : Math.floor(q); if (a % b < 0) return b > 0 ? q - 1 : q + 1; return q; } \
-static double float_asinh(double x) { double a = Math.abs(x), i = 1 / a; return Math.copySign(Math.log1p(a + a / (Math.hypot(1, i) + i)), x); } \
-static double float_acosh(double x) { return x < 1 ? Double.NaN : Math.log(x + Math.sqrt(x - 1) * Math.sqrt(x + 1)); } \
-static double float_atanh(double x) { return 0.5 * Math.log1p(2 * x / (1 - x)); } \
-static double float_log2(double x) { \
-if (x > 0 && x < Double.POSITIVE_INFINITY && (Double.doubleToRawLongBits(x) & 0xFFFFFFFFFFFFFL) == 0 && x >= Double.MIN_NORMAL) return Math.getExponent(x); \
-return Math.log(x) / Math.log(2); } \
-static String float_classify(double x, double minNormal) { \
-return Double.isNaN(x) ? \"Nan\" : Double.isInfinite(x) ? \"Infinite\" : x == 0 ? \"Zero\" : Math.abs(x) < minNormal ? \"Subnormal\" : \"Normal\"; } \
-static double float_midpoint(double a, double b) { \
-double lo = Double.MIN_NORMAL * 2, hi = Double.MAX_VALUE / 2; \
-if (Math.abs(a) <= hi && Math.abs(b) <= hi) return (a + b) / 2; \
-if (Math.abs(a) < lo) return a + b / 2; if (Math.abs(b) < lo) return a / 2 + b; return a / 2 + b / 2; }";
+const FLOAT_HELPERS: &str = include_str!("../../support/helpers/float_helpers.java");
 
 pub(super) fn lower_float_method(
     cx: &mut Cx,
