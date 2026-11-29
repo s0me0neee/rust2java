@@ -12,6 +12,15 @@ fn total<const N: usize>(a: [i32; N]) -> i32 {
     a.iter().sum::<i32>() + a.len() as i32
 }
 
+// `N`, `R`, `C` used as values: the lengths of the array parameters.
+fn weighted<const N: usize>(a: [i32; N]) -> i32 {
+    (0..N).map(|i| a[i] * i as i32).sum::<i32>() + N as i32
+}
+
+fn cells<const R: usize, const C: usize>(g: &[[u8; C]; R]) -> usize {
+    R * C + g.len()
+}
+
 fn rows(text: &str) -> Vec<Row> {
     text.lines()
         .filter_map(|l| {
@@ -44,6 +53,7 @@ fn main() {
     }
 
     println!("{} {}", total([1, 2, 3]), total([5; 4]));
+    println!("{} {}", weighted([4, 5, 6]), cells(&[[1, 2], [3, 4], [5, 6]]));
 
     // A `char c2` elsewhere must not make the stream's `(char)` cast look redundant.
     let c2 = 'z';

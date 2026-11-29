@@ -445,8 +445,44 @@ pub fn lower_path_expr(cx: &mut Cx, p: &ast::PathExpr) -> Expr {
         }
         Some(PathResolution::Def(def)) => items::lower_def_path(cx, &path, def),
         Some(PathResolution::SelfType(_)) => Expr::raw(cx.self_ty_java.clone()),
+        Some(PathResolution::ConstParam(_)) => match const_param_value(cx, p, &text) {
+            Some(e) => e,
+            None => cx.unsupported(
+                p.syntax(),
+                &format!(
+                    "const generic `{text}` without a `[T; {text}]` parameter to read it from"
+                ),
+            ),
+        },
         _ => cx.unsupported(p.syntax(), &format!("path `{text}`")),
     }
+}
+
+// Java has no const generics: `N` is the length of a `[T; N]` parameter (`a.get(0).size()` when
+// it is an inner length).
+fn const_param_value(cx: &mut Cx, p: &ast::PathExpr, name: &str) -> Option<Expr> {
+    fn depth(ty: &ast::Type, name: &str) -> Option<usize> {
+        match ty {
+            ast::Type::RefType(r) => depth(&r.ty()?, name),
+            ast::Type::ParenType(t) => depth(&t.ty()?, name),
+            ast::Type::ArrayType(a) if a.const_arg()?.syntax().text() == name => Some(0),
+            ast::Type::ArrayType(a) => depth(&a.ty()?, name).map(|d| d + 1),
+            ast::Type::SliceType(s) => depth(&s.ty()?, name).map(|d| d + 1),
+            _ => None,
+        }
+    }
+    let f = p.syntax().ancestors().find_map(ast::Fn::cast)?;
+    f.param_list()?.params().find_map(|param| {
+        let ast::Pat::IdentPat(ip) = param.pat()? else {
+            return None;
+        };
+        let d = depth(&param.ty()?, name)?;
+        let mut e = Expr::name(cx.lookup(&ip.name()?.text()));
+        for _ in 0..d {
+            e = Expr::call(e, "get", vec![Expr::raw("0")]);
+        }
+        Some(Expr::call(e, "size", vec![]))
+    })
 }
 
 // `a + b` on a generic `T` holding a boxed number.
