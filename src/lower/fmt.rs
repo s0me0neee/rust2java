@@ -1393,12 +1393,47 @@ pub(crate) fn file_helper(cx: &mut Cx, decl: &str) {
     // Helpers from `src/support/helpers/*.java` span lines; the trailer keeps one line each.
     let decl = decl
         .lines()
-        .map(str::trim)
+        .map(|l| strip_line_comment(l).trim())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     if !cx.file_trailer.contains(&decl) {
         cx.file_trailer.insert(0, decl);
+    }
+}
+
+// Joined onto one line, a `//` comment would swallow the code after it.
+fn strip_line_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut chars = line.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '/') if line[i + 1..].starts_with('/') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_line_comment;
+
+    #[test]
+    fn helper_comments_are_dropped_outside_literals() {
+        assert_eq!(strip_line_comment("int x = 1; // why"), "int x = 1; ");
+        assert_eq!(strip_line_comment("// whole line"), "");
+        assert_eq!(strip_line_comment(r#"s = "a//b"; // c"#), r#"s = "a//b"; "#);
+        assert_eq!(
+            strip_line_comment(r#"s = "\"//"; c = '/';"#),
+            r#"s = "\"//"; c = '/';"#
+        );
+        assert_eq!(strip_line_comment("return a / b;"), "return a / b;");
     }
 }
 
