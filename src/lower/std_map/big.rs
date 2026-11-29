@@ -413,6 +413,7 @@ pub(crate) fn convert(cx: &mut Cx, try_from: bool, from: &Ty, ret: &Ty, v: Expr)
         Ty::Big(_) => v.clone(),
         _ => cast(cx, from, &Ty::Big(Int::I128), v.clone())?,
     };
+    let signed_value = big.clone();
     let cond = match t.strip_refs() {
         Ty::Big(b) => {
             helpers(cx);
@@ -434,14 +435,11 @@ pub(crate) fn convert(cx: &mut Cx, try_from: bool, from: &Ty, ret: &Ty, v: Expr)
         ty: format!("Ok<{args}>"),
         args: vec![cast(cx, from, t, v)?],
     };
-    let fail = Expr::New {
-        ty: format!("Err<{args}>"),
-        args: vec![Expr::New {
-            ty: "RuntimeException".into(),
-            args: vec![Expr::str_lit(
-                "out of range integral type conversion attempted",
-            )],
-        }],
-    };
+    let negative = Expr::bin(
+        Expr::call(signed_value, "signum", vec![]),
+        "<",
+        Expr::raw("0"),
+    );
+    let fail = num::try_from_err(&args, Some(negative));
     Some(Expr::Ternary(Box::new(cond), Box::new(ok), Box::new(fail)))
 }

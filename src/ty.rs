@@ -281,6 +281,7 @@ pub fn is_parse_error_name(name: &str) -> bool {
         "ParseFloatError",
         "ParseBoolError",
         "ParseCharError",
+        "TryFromIntError",
     ]
     .iter()
     .any(|e| name.contains(e))

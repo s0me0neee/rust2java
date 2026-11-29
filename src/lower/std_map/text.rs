@@ -79,6 +79,30 @@ pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr
     };
     let key = crate::lower::calls::std_fn_key(cx, f);
     Some(match key.as_str() {
+        // `.map(i64::from)`: the numeric conversion as a lambda.
+        k if k.ends_with("::from")
+            && (k == "?::from"
+                || matches!(k.split("::").next(), Some(o) if Int::from_name(o).is_some() || matches!(o, "f32" | "f64"))) =>
+        {
+            let pe = ast::PathExpr::cast(path.syntax().parent()?)?;
+            let Ty::Fn { params, ret } = cx.ty(&ast::Expr::PathExpr(pe)) else {
+                return None;
+            };
+            let [from] = params.as_slice() else {
+                return None;
+            };
+            lambda_params!(cx; x);
+            let body = match (from.strip_refs(), ret.strip_refs()) {
+                (Ty::Big(_), _) | (_, Ty::Big(_)) => {
+                    super::big::cast(cx, from, &ret, Expr::name(&x))?
+                }
+                _ => super::num::num_from(from, &ret, Expr::name(&x))?,
+            };
+            Expr::Lambda {
+                params: vec![x],
+                body: LambdaBody::Expr(Box::new(body)),
+            }
+        }
         // `filter_map(Result::ok)`: the Java Result class has these under the same names.
         "Result::unwrap" | "Result::unwrap_err" | "Result::ok" | "Result::err"
         | "Result::is_ok" | "Result::is_err" => {

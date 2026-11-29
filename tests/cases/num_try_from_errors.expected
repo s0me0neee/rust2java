@@ -1,0 +1,4 @@
+Err(TryFromIntError(PosOverflow)) Err(TryFromIntError(NegOverflow)) Err(TryFromIntError(PosOverflow)) Err(TryFromIntError(NegOverflow)) Err(TryFromIntError(PosOverflow))
+error: number too large to fit in target type
+error: number too small to fit in target type
+Ok(7) 1

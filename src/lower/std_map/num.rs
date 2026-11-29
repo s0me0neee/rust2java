@@ -12,8 +12,11 @@ pub(super) fn fn_call(
 ) -> Option<Expr> {
     let owner = key.split("::").next().unwrap_or("");
     let num_owner = Int::from_name(owner).is_some() || matches!(owner, "f32" | "f64" | "char");
-    let from_call = key == "From::from" || (num_owner && key.ends_with("::from"));
-    let try_from_call = key == "TryFrom::try_from" || (num_owner && key.ends_with("::try_from"));
+    // `?::try_from`: the blanket `impl<T, U: Into<T>> TryFrom<U> for T` (infallible widening).
+    let from_call =
+        matches!(key, "From::from" | "?::from") || (num_owner && key.ends_with("::from"));
+    let try_from_call = matches!(key, "TryFrom::try_from" | "?::try_from")
+        || (num_owner && key.ends_with("::try_from"));
     if !from_call && !try_from_call {
         return None;
     }
@@ -171,7 +174,7 @@ fn masked(v: Expr, mask: &'static str, bits: u32) -> Expr {
     }
 }
 
-fn num_from(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
+pub(super) fn num_from(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
     let (from, to) = (from.strip_refs(), to.strip_refs());
     match (from, to) {
         (Ty::Int(a), Ty::Int(b)) => Some(int_convert(*a, *b, v)),
@@ -258,16 +261,25 @@ fn try_from_num(cx: &mut Cx, from: &Ty, ret: &Ty, v: Expr) -> Option<Expr> {
     let Some(cond) = range_check(*a, *b, &v) else {
         return Some(ok);
     };
-    let fail = Expr::New {
+    // An unsigned value can only be too large; a signed one is too small when negative.
+    let negative = (!a.is_unsigned()).then(|| Expr::bin(v.clone(), "<", Expr::raw("0")));
+    Some(conditional(cond, ok, try_from_err(&args, negative)))
+}
+
+// `TryFromIntError`: Rust's Display text in a NumberFormatException, like the parse errors.
+pub(crate) fn try_from_err(args: &str, negative: Option<Expr>) -> Expr {
+    let err = |msg: &str| Expr::New {
         ty: format!("Err<{args}>"),
         args: vec![Expr::New {
-            ty: "RuntimeException".into(),
-            args: vec![Expr::str_lit(
-                "out of range integral type conversion attempted",
-            )],
+            ty: "NumberFormatException".into(),
+            args: vec![Expr::str_lit(msg)],
         }],
     };
-    Some(conditional(cond, ok, fail))
+    let large = err("number too large to fit in target type");
+    match negative {
+        Some(cond) => conditional(cond, err("number too small to fit in target type"), large),
+        None => large,
+    }
 }
 
 pub(crate) fn int_bounds(i: Int) -> (i128, i128) {

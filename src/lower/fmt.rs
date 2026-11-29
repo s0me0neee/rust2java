@@ -1300,8 +1300,18 @@ fn parse_debug_switch(msg: Expr, error: &str) -> Expr {
             "too many characters in string",
             "ParseCharError { kind: TooManyChars }",
         ),
+        (
+            "number too large to fit in target type",
+            "TryFromIntError(PosOverflow)",
+        ),
+        (
+            "number too small to fit in target type",
+            "TryFromIntError(NegOverflow)",
+        ),
     ];
-    let kinds: &[&str] = if error.contains("ParseBoolError") {
+    let kinds: &[&str] = if error.contains("TryFromIntError") {
+        &["TryFromInt"]
+    } else if error.contains("ParseBoolError") {
         &["ParseBool"]
     } else if error.contains("ParseCharError") {
         &["ParseChar"]
@@ -1485,6 +1495,8 @@ pub(crate) fn display_float(cx: &mut Cx, v: Expr, f32: bool) -> Expr {
 
 pub fn debug_supported(ty: &Ty) -> bool {
     match ty.strip_refs() {
+        // `Infallible`: never printed, as no value of it exists.
+        Ty::Never => true,
         Ty::Unit
         | Ty::Bool
         | Ty::Char
@@ -1873,6 +1885,13 @@ pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
                     value,
                     Expr::str_lit(")"),
                 ])
+            };
+            // `new Ok<>(..)` has static type Ok, which makes javac reject the `Err` arm.
+            let v = match &v {
+                Expr::New { ty: t, .. } if t.starts_with("Ok<") || t.starts_with("Err<") => {
+                    Expr::Cast(ty.strip_refs().boxed(), Box::new(v))
+                }
+                _ => v,
             };
             Expr::Switch {
                 scrut: Box::new(v),
