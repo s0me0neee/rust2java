@@ -12,6 +12,8 @@ pub struct TraitImpls {
     pub iter_item: Option<Ty>,
     // `impl Deref for W { type Target = Vec<T>; }`
     pub deref_target: Option<Ty>,
+    // `impl IntoIterator for &R { type IntoIter = RIter<'_, T>; }`
+    pub into_iter: Option<Ty>,
 }
 
 // One pre-pass over the whole file so `main` can use impls declared after it.
@@ -52,6 +54,11 @@ fn collect_impl(cx: &mut Cx, imp: &ast::Impl) {
                 cx.local_traits.entry(key).or_default().deref_target = Some(ty);
             }
         }
+        "IntoIterator" => {
+            if let Some(ty) = impl_assoc_type(cx, imp, "IntoIter") {
+                cx.local_traits.entry(key).or_default().into_iter = Some(ty);
+            }
+        }
         _ => {}
     }
 }
@@ -87,6 +94,15 @@ pub fn deref_target(cx: &Cx, ty: &Ty) -> Option<Ty> {
     };
     let target = cx.local_traits.get(name)?.deref_target.clone()?;
     Some(substitute(&target, args))
+}
+
+// The item type when a local type's `IntoIterator` gives one of its own iterators.
+pub fn into_iter_item(cx: &Cx, ty: &Ty) -> Option<Ty> {
+    let Ty::Adt { name, args, .. } = ty.strip_refs() else {
+        return None;
+    };
+    let it = substitute(&cx.local_traits.get(name)?.into_iter.clone()?, args);
+    iter_item(cx, &it)
 }
 
 // Replaces type parameters of a stored target type with the use site's arguments.

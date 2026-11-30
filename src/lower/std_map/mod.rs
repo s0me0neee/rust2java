@@ -848,10 +848,20 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
         }
         "char::from_u32" => {
             let n = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
+            // Surrogates (0xD800..=0xDFFF) are not `char`s in Rust.
+            let surrogate = Expr::call(
+                Expr::raw("Character"),
+                "isSurrogate",
+                vec![Expr::Cast("char".into(), Box::new(n.clone()))],
+            );
             let cond = Expr::bin(
-                Expr::bin(n.clone(), ">=", Expr::raw("0")),
+                Expr::bin(
+                    Expr::bin(n.clone(), ">=", Expr::raw("0")),
+                    "&&",
+                    Expr::bin(n.clone(), "<=", Expr::raw("0xFFFF")),
+                ),
                 "&&",
-                Expr::bin(n.clone(), "<=", Expr::raw("0xFFFF")),
+                Expr::Unary("!", Box::new(surrogate)),
             );
             optional(cond, Expr::Cast("char".into(), Box::new(n)), &ret)
         }
@@ -1125,6 +1135,8 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
         "Nan" | "Infinite" | "Zero" | "Subnormal" | "Normal" if text.contains("FpCategory") => {
             return Expr::str_lit(last);
         }
+        // A zero-sized marker: nothing to hold at runtime.
+        "PhantomData" => return Expr::raw("null"),
         "Less" if text.contains("Ordering") => return Expr::raw("-1"),
         "Equal" if text.contains("Ordering") => return Expr::raw("0"),
         "Greater" if text.contains("Ordering") => return Expr::raw("1"),
@@ -1377,8 +1389,8 @@ pub fn lower_std_ctor(
                 args: args.to_vec(),
             })
         }
-        // Newtypes are erased.
-        "Reverse" | "Wrapping" | "Saturating" => args.first().cloned(),
+        // Newtypes are erased; so is `Cow`, as the value it holds either way.
+        "Reverse" | "Wrapping" | "Saturating" | "Borrowed" | "Owned" => args.first().cloned(),
         _ => None,
     }
 }
@@ -1457,6 +1469,10 @@ pub fn lower_std_method(
         && let Some(e) = duration_method(cx, &name, recv.clone(), &args)
     {
         return e;
+    }
+    // `Cow` is erased to the value it holds.
+    if key == "Cow::into_owned" {
+        return recv;
     }
     if let Some(i) = match key {
         "Utf8Chunk::valid" => Some(0),

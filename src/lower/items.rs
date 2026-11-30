@@ -2105,6 +2105,19 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                         if let Some(e) = trait_const_via_value(cx, path, &n) {
                             return e;
                         }
+                        // `U::PER_METER` with no `U` value in scope: Java erases `U`, so there
+                        // is nothing to read the impl's constant from.
+                        if let Some(q) = path.qualifier()
+                            && matches!(
+                                cx.sema.resolve_path(&q),
+                                Some(ra_ap_hir::PathResolution::TypeParam(_))
+                            )
+                        {
+                            return cx.unsupported(
+                                path.syntax(),
+                                "associated const through a type parameter with no value of that type",
+                            );
+                        }
                         return Expr::raw(format!("{}.{n}", trait_java_name(db, cx.module, tr)));
                     }
                 }
@@ -2119,6 +2132,14 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                 && let AssocItemContainer::Impl(imp) = assoc.container(db)
             {
                 return Expr::raw(format!("{}::{name}", impl_owner_java(cx, imp)));
+            }
+            // `.map(Shape::area)`: an instance method of the trait's interface.
+            if let Some(assoc) = f.as_assoc_item(db)
+                && let AssocItemContainer::Trait(tr) = assoc.container(db)
+                && tr.module(db).krate(db).origin(db).is_local()
+                && f.self_param(db).is_some()
+            {
+                return Expr::raw(format!("{}::{name}", trait_java_name(db, cx.module, tr)));
             }
             let owner = match def.module(db) {
                 Some(m) if m != cx.module && m.name(db).is_some() => {

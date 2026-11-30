@@ -726,6 +726,16 @@ fn for_each_source(
         let cty = cx.ty(&c);
         if !matches!(cty.strip_refs(), Ty::Iter(_)) {
             let v = expr::lower_expr(cx, &c, out);
+            // `for x in &ring` through a user `IntoIterator`: its iterator's `stream()`.
+            if matches!(iterable, ast::Expr::RefExpr(_))
+                && traits::into_iter_item(cx, &cty).is_some()
+            {
+                let stream = Expr::call(Expr::call(v, "into_iter", vec![]), "stream", vec![]);
+                return Expr::Cast(
+                    format!("Iterable<{}>", elem_ty.boxed()),
+                    Box::new(Expr::raw(format!("{}::iterator", render(&stream)))),
+                );
+            }
             // A Deref newtype iterates its target (`for x in w.iter()`).
             if let Some(target) = traits::deref_target(cx, &cty) {
                 return collection_iterable(Expr::call(v, "deref", vec![]), &target);
@@ -1350,6 +1360,10 @@ fn lower_source(
             Expr::call(Expr::call(recv, "keySet", vec![]), "stream", vec![])
         }
         (Ty::Map { .. }, "values" | "into_values") => {
+            Expr::call(Expr::call(recv, "values", vec![]), "stream", vec![])
+        }
+        // Objects are changed in place through the stream; numbers and Strings would need put().
+        (Ty::Map { v, .. }, "values_mut") if !super::is_cell_value_ty(v) => {
             Expr::call(Expr::call(recv, "values", vec![]), "stream", vec![])
         }
         (
@@ -2427,7 +2441,11 @@ fn lower_adaptor_core(
                 ast::Expr::ClosureExpr(c) => {
                     c.body().map(|b| cx.ty(&b)).unwrap_or(Ty::Other("?".into()))
                 }
-                _ => Ty::Other("?".into()),
+                // `flat_map(leaves)`: a function's return type.
+                f => match cx.ty(&f) {
+                    Ty::Fn { ret, .. } => *ret,
+                    _ => Ty::Other("?".into()),
+                },
             };
             let f = lower_arg(cx, &args[0], out);
             match to_stream_fn(cx, &inner_ty) {
@@ -2974,6 +2992,35 @@ pub(super) fn lower_sum_product(
                 }
             };
             call("reduce", vec![Expr::raw(format!("BigInteger.{unit}")), f])
+        }
+        // `Result<i64, E>` items: the first `Err` wins, like Rust's short-circuiting sum.
+        Ty::Result(inner, _)
+            if matches!(inner.java().as_str(), "int" | "long" | "double" | "float")
+                && !crate::mode::throws() =>
+        {
+            let java = inner.java();
+            let unit = match (java.as_str(), product) {
+                ("long", false) => "0L",
+                ("long", true) => "1L",
+                ("double", false) => "0.0",
+                ("double", true) => "1.0",
+                ("float", false) => "0.0f",
+                ("float", true) => "1.0f",
+                (_, false) => "0",
+                (_, true) => "1",
+            };
+            let op = if product { "*" } else { "+" };
+            cx.needs_result = true;
+            lambda_params!(cx; a, b);
+            call(
+                "reduce",
+                vec![
+                    Expr::raw(format!("new Ok<>({unit})")),
+                    Expr::raw(format!(
+                        "({a}, {b}) -> {a}.is_err() ? {a} : {b}.is_err() ? {b} : new Ok<>({a}.unwrap() {op} {b}.unwrap())"
+                    )),
+                ],
+            )
         }
         // `Option<i32>` items: any `None` makes the whole result empty.
         Ty::Option(inner)

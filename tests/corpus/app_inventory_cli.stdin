@@ -1,0 +1,11 @@
+add tools hammer 4 1299
+add tools screwdriver 10 350
+add garden hose 2 2599
+add garden seeds x 99
+sell hammer 1
+sell hose 5
+sell rake 1
+fly away
+
+report
+quit 3

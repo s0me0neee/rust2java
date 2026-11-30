@@ -4,7 +4,7 @@
 # `{:?}` is Java's toString: strings and chars unquoted and unescaped, Optional[..], {k=v}, sets as [..].
 basics coll_deque_heap coll_edge_cases coll_entry_modify coll_get_wrapped_index
 coll_map_edge_cases coll_map_mut coll_map_ordered coll_mut_vec coll_ordered_defaults
-coll_ordered_ranges coll_sets coll_slot_alias coll_slot_write coll_vec_mutators corpus_gaps
+coll_ordered_ranges coll_sets coll_slot_alias coll_slot_write coll_vec_mutators corpus_gaps corpus_gaps2
 err_app_errors err_option_misc err_result_misc fmt_basics fmt_printf io_files
 io_lines_errors io_lock_append io_read_line_eof items_generated_names items_thread_local
 iter_basic iter_chains iter_pulled iter_std_basic iter_std_chains iter_std_pulled

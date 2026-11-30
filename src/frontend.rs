@@ -566,7 +566,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                 }
                 "Result" => return Ty::Result(arg(0), arg(1)),
                 "Box" | "Rc" | "Arc" | "Weak" | "RefCell" | "Cell" | "Reverse" | "Wrapping"
-                | "Ref" | "RefMut" | "Pin" | "ManuallyDrop" => {
+                | "Ref" | "RefMut" | "Pin" | "ManuallyDrop" | "Cow" => {
                     return *arg(0);
                 }
                 "Ordering" => return Ty::Ordering,
