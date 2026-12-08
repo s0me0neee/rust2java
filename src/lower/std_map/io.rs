@@ -967,12 +967,17 @@ pub(crate) fn lines_stream(cx: &mut Cx, recv: Expr, line_mode: bool, plain: bool
 }
 
 // Raw byte reads must not pass through a character decoder, even for invalid UTF-8 input.
-pub(crate) fn bytes_stream(cx: &mut Cx, recv: Expr) -> Expr {
-    cx.needs_result = true;
+pub(crate) fn bytes_stream(cx: &mut Cx, recv: Expr, plain: bool) -> Expr {
     cx.import("java.io.*");
     let r = input_stream(&recv);
     let ex = cx.fresh("ex");
     let b = cx.fresh("b");
+    if plain {
+        return Expr::raw(format!(
+            "Stream.generate(() -> {{ try {{ return {r}.read(); }} catch (IOException {ex}) {{ throw new UncheckedIOException({ex}); }} }}).takeWhile({b} -> {b} != -1)"
+        ));
+    }
+    cx.needs_result = true;
     Expr::raw(format!(
         "Stream.<Result<Integer, Object>>generate(() -> {{ try {{ return new Ok<>({r}.read()); }} catch (IOException {ex}) {{ return new Err<>({ex}); }} }}).takeWhile({b} -> {b}.is_err() || {b}.unwrap() != -1)"
     ))
@@ -992,6 +997,28 @@ fn lines_call(cx: &Cx, e: &ast::Expr) -> Option<ast::MethodCallExpr> {
     match strip_parens(e) {
         ast::Expr::MethodCallExpr(m) if is_lines_call(cx, &m) => Some(m),
         _ => None,
+    }
+}
+
+fn is_bytes_call(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
+    method_name(m) == "bytes" && m.receiver().is_some_and(|r| is_reader_source(&cx.ty(&r)))
+}
+
+// Reader `bytes()` items are plain bytes when the next adaptor only unwraps them.
+pub(crate) fn plain_bytes(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
+    is_bytes_call(cx, m)
+        && m.syntax()
+            .parent()
+            .and_then(ast::MethodCallExpr::cast)
+            .is_some_and(|c| unwrapping_adaptor(cx, &c))
+}
+
+fn unwrapping_adaptor(cx: &Cx, c: &ast::MethodCallExpr) -> bool {
+    match method_name(c).as_str() {
+        "flatten" => true,
+        "map" | "inspect" => first_arg(c).is_some_and(|a| closure_unwraps_param(cx, &a)),
+        "map_while" => first_arg(c).is_some_and(|a| is_result_ok(&a)),
+        _ => false,
     }
 }
 
@@ -1143,6 +1170,11 @@ pub(crate) fn plain_adaptor(
     m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
 ) -> bool {
+    if let ast::Expr::MethodCallExpr(b) = strip_parens(recv_ast)
+        && plain_bytes(cx, &b)
+    {
+        return true;
+    }
     let Some(lines) = lines_call(cx, recv_ast) else {
         return false;
     };
@@ -1226,12 +1258,27 @@ pub(crate) fn phantom_line_result(cx: &Cx, e: &ast::Expr) -> bool {
             let Some(local) = cx.local_of_path(&ast::Expr::PathExpr(pe.clone())) else {
                 return false;
             };
-            if !matches!(cx.ty(e).strip_refs(), Ty::Result(ok, _) if ok.is_str()) {
-                return false;
-            }
             let Some(ip) = local_ident(cx, local) else {
                 return false;
             };
+            // `|b| b.unwrap()` handed straight to a plain `bytes()`.
+            if matches!(cx.ty(e).strip_refs(), Ty::Result(ok, _) if matches!(**ok, Ty::Int(crate::ty::Int::U8)))
+            {
+                return ip
+                    .syntax()
+                    .parent()
+                    .filter(|p| ast::Param::can_cast(p.kind()))
+                    .and_then(|p| p.ancestors().find_map(ast::ClosureExpr::cast))
+                    .and_then(|c| c.syntax().parent()?.parent())
+                    .and_then(ast::MethodCallExpr::cast)
+                    .and_then(|call| call.receiver())
+                    .is_some_and(|r| {
+                        matches!(strip_parens(&r), ast::Expr::MethodCallExpr(b) if plain_bytes(cx, &b))
+                    });
+            }
+            if !matches!(cx.ty(e).strip_refs(), Ty::Result(ok, _) if ok.is_str()) {
+                return false;
+            }
             match ip.syntax().parent() {
                 Some(p) if ast::ForExpr::can_cast(p.kind()) => ast::ForExpr::cast(p)
                     .and_then(|f| f.iterable())

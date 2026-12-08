@@ -1862,6 +1862,9 @@ fn lower_fn_sig(
 
 pub fn param_type(cx: &mut Cx, ty: &Ty) -> String {
     let _ = cx;
+    if let Some(t) = super::iter::mut_iter_param(ty) {
+        return format!("ListIterator<{}>", t.boxed());
+    }
     if is_cell_param(ty) {
         return format!("{}[]", ty.strip_refs().java());
     }
@@ -2073,7 +2076,8 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
         return std_map::lower_std_path(cx, path, def);
     }
     let qualify = |cx: &Cx, name: String| -> Expr {
-        match def.module(cx.db) {
+        // An item declared inside a function body belongs to that body's block module.
+        match def.module(cx.db).map(|m| m.nearest_non_block_module(cx.db)) {
             Some(m) if m != cx.module => {
                 Expr::raw(format!("{}.{name}", module_class_from(cx.db, cx.module, m)))
             }
@@ -2603,6 +2607,23 @@ fn generic_param_decls(
         let name = tp.name().map(|n| n.text().to_string()).unwrap_or_default();
         // `A: AsRef<[T]>` is spelled `List<T>` where it's used.
         if crate::frontend::as_ref_target(&tp).is_some() {
+            continue;
+        }
+        // `I: Iterator<Item = T>` is spelled `Stream<T>` / `ListIterator<T>` where it's used.
+        let is_iter = |b: &ast::TypeBound| {
+            b.ty().is_some_and(|t| {
+                let text = t.syntax().text().to_string();
+                let head = text.split('<').next().unwrap_or("").trim();
+                head == "Iterator" || head.ends_with("::Iterator")
+            })
+        };
+        if tp
+            .type_bound_list()
+            .is_some_and(|bl| bl.bounds().any(|b| is_iter(&b)))
+            || extra
+                .iter()
+                .any(|(n, bs)| *n == name && bs.iter().any(is_iter))
+        {
             continue;
         }
         let mut bounds: Vec<String> = Vec::new();

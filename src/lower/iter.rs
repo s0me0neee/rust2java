@@ -88,13 +88,43 @@ fn lower_for_kind(
     if let Some(name) = simple_ident(p).or_else(|| wildcard.then(|| "i".to_string()))
         && let Some((r, shape)) = range_loop_shape(iterable)
     {
-        let (start, end, inclusive) = range_bounds(cx, &r, out);
-        let step = match &shape {
+        use ast::RangeItem;
+        let (mut start, mut end, inclusive) = range_bounds(cx, &r, out);
+        let mut step = match &shape {
             RangeShape::StepBy(k) => Some(expr::lower_expr(cx, k, out)),
             _ => None,
         };
         let ty = cx.pat_ty(p);
         let jt = ty.java();
+        // Rust evaluates the bounds once; the Java loop condition re-reads them every iteration.
+        let body_ast = f.loop_body().map(|b| b.syntax().clone());
+        let mut hoist = |cx: &mut Cx, e: Expr, bound: Option<ast::Expr>, base: &str| match bound {
+            Some(b)
+                if !body_ast
+                    .as_ref()
+                    .is_none_or(|body| loop_stable(cx, &b, body)) =>
+            {
+                let name = cx.fresh(base);
+                out.push(Stmt::new(
+                    line,
+                    StmtKind::Local {
+                        ty: jt.clone(),
+                        name: name.clone(),
+                        init: Some(e),
+                    },
+                ));
+                Expr::name(name)
+            }
+            _ => e,
+        };
+        match &shape {
+            RangeShape::Rev => start = hoist(cx, start, r.start(), "start"),
+            RangeShape::Plain => end = hoist(cx, end, r.end(), "end"),
+            RangeShape::StepBy(k) => {
+                end = hoist(cx, end, r.end(), "end");
+                step = step.map(|e| hoist(cx, e, Some(k.clone()), "step"));
+            }
+        }
         let captured = matches!(p, ast::Pat::IdentPat(ip) if cx.binding_captured(ip));
         // Lambdas can't capture a mutating loop counter: count with a temp, rebind per iteration.
         // `for _ in` gets a Java-only counter, so it can't capture a Rust `i` from outside.
@@ -235,6 +265,27 @@ fn lower_for_kind(
         return ForStmt::Counted { header, body };
     }
 
+    // `for (a, b) in v.iter_mut()` over tuples: index loop, each field naming its part of `v[i]`.
+    if let ast::Pat::TuplePat(tp) = p
+        && let Some(list_ast) = iter_mut_of_list(cx, iterable)
+        && let Ty::Vec(t) = cx.ty(&list_ast).strip_refs()
+        && let Ty::Tuple(ts) = t.strip_refs().clone()
+        && plain_fields(tp, &ts)
+    {
+        let list = expr::lower_expr(cx, &list_ast, out);
+        let list_ty = cx.ty(&list_ast);
+        let list = ensure_simple(cx, list, &list_ty, line, out);
+        let idx = cx.fresh("i");
+        let header = format!("int {idx} = 0; {idx} < {}.size(); {idx}++", render(&list));
+        let mut binds = Vec::new();
+        let slot = super::ElemAliasKind::List;
+        bind_slot_fields(cx, tp, &ts, &render(&list), &idx, slot, &mut binds);
+        let mut body = loop_body(cx, f);
+        binds.append(&mut body.stmts);
+        body.stmts = binds;
+        return ForStmt::Counted { header, body };
+    }
+
     if let ast::Expr::MethodCallExpr(call) = iterable
         && matches!(method_name(call).as_str(), "values_mut" | "iter_mut")
         && let Some(map_ast) = call.receiver()
@@ -253,6 +304,35 @@ fn lower_for_kind(
         } else {
             (None, p.clone())
         };
+        // `for (k, (a, b)) in m.iter_mut()`: each field names its part of the entry's value.
+        if let ast::Pat::TuplePat(tp) = &value_pat
+            && let Ty::Map { v, .. } = cx.ty(&map_ast).strip_refs()
+            && let Ty::Tuple(ts) = v.strip_refs().clone()
+            && plain_fields(tp, &ts)
+        {
+            let map = expr::lower_expr(cx, &map_ast, out);
+            let entry = cx.fresh("entry");
+            let mut binds = Vec::new();
+            if let Some(key) = key_pat {
+                super::pat::bind_pattern(
+                    cx,
+                    &key,
+                    Expr::call(Expr::name(entry.clone()), "getKey", vec![]),
+                    &mut binds,
+                );
+            }
+            let slot = super::ElemAliasKind::Entry;
+            bind_slot_fields(cx, tp, &ts, &entry, "", slot, &mut binds);
+            let mut body = loop_body(cx, f);
+            binds.append(&mut body.stmts);
+            body.stmts = binds;
+            return ForStmt::Each {
+                ty: "var".into(),
+                name: entry,
+                iter: Expr::call(map, "entrySet", vec![]),
+                body,
+            };
+        }
         let ast::Pat::IdentPat(value) = &value_pat else {
             return unsupported_for(cx, f, "map mutable value pattern");
         };
@@ -566,6 +646,8 @@ fn iter_mut_of_list(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
     };
     match cx.ty(&target).strip_refs() {
         Ty::Vec(t) if super::is_cell_value_ty(t) => Some(target),
+        // A tuple field write rebuilds the tuple, so it goes back through `v.set(i, ..)`.
+        Ty::Vec(t) if matches!(t.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2) => Some(target),
         _ => None,
     }
 }
@@ -971,6 +1053,56 @@ fn collection_iterable(v: Expr, ty: &Ty) -> Expr {
     }
 }
 
+// A tuple pattern of plain names and `_`, one per field.
+fn plain_fields(tp: &ast::TuplePat, ts: &[Ty]) -> bool {
+    let fields: Vec<_> = tp.fields().collect();
+    fields.len() == ts.len()
+        && fields.iter().all(|p| match p {
+            ast::Pat::IdentPat(ip) => ip.pat().is_none() && ip.ref_token().is_none(),
+            ast::Pat::WildcardPat(_) => true,
+            _ => false,
+        })
+}
+
+// Binds each field of a `&mut` tuple in a slot: values Java can't change in place alias the
+// slot's field (writes rebuild the tuple), the rest are plain locals read from it.
+fn bind_slot_fields(
+    cx: &mut Cx,
+    tp: &ast::TuplePat,
+    ts: &[Ty],
+    list: &str,
+    idx: &str,
+    slot: super::ElemAliasKind,
+    binds: &mut Vec<Stmt>,
+) {
+    for (index, field) in tp.fields().enumerate() {
+        let ast::Pat::IdentPat(ip) = &field else {
+            continue;
+        };
+        if super::is_mut_ref_cell_ty(&ts[index])
+            && let Some(local) = cx.sema.to_def(ip)
+        {
+            if let Some(n) = simple_ident(&field) {
+                cx.declare(&n);
+            }
+            let kind = super::ElemAliasKind::Field {
+                slot: Box::new(slot.clone()),
+                index,
+                ts: ts.to_vec(),
+            };
+            cx.elem_aliases
+                .insert(local, (list.to_string(), idx.to_string(), kind));
+            continue;
+        }
+        let value = Expr::call(
+            expr::alias_read(list, idx, &slot),
+            crate::tuples::accessor(ts, index),
+            vec![],
+        );
+        super::pat::bind_pattern(cx, &field, value, binds);
+    }
+}
+
 fn simple_ident(p: &ast::Pat) -> Option<String> {
     match p {
         ast::Pat::IdentPat(ip) if ip.pat().is_none() => ip.name().map(|n| n.text().to_string()),
@@ -997,6 +1129,116 @@ fn range_bounds(cx: &mut Cx, r: &ast::RangeExpr, out: &mut Vec<Stmt>) -> (Expr, 
         .unwrap_or(Expr::raw("Integer.MAX_VALUE"));
     let inclusive = r.op_kind() == Some(ast::RangeOp::Inclusive);
     (start, end, inclusive)
+}
+
+// Whether a loop bound reads the same on every iteration of `body`: literals, constants, and
+// locals (or their fields and `len()`) that the body never writes.
+fn loop_stable(cx: &Cx, e: &ast::Expr, body: &ra_ap_syntax::SyntaxNode) -> bool {
+    bound_stable(cx, e, body, false)
+}
+
+// `shallow`: only a write to the value itself counts (`v[i] = x` keeps `v.len()`).
+fn bound_stable(cx: &Cx, e: &ast::Expr, body: &ra_ap_syntax::SyntaxNode, shallow: bool) -> bool {
+    let deep = |x: &ast::Expr| bound_stable(cx, x, body, false);
+    match strip_parens(e) {
+        ast::Expr::Literal(_) => true,
+        ast::Expr::PrefixExpr(p) => p.expr().is_some_and(|x| deep(&x)),
+        ast::Expr::BinExpr(b) => {
+            !matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+                && b.lhs().is_some_and(|x| deep(&x))
+                && b.rhs().is_some_and(|x| deep(&x))
+        }
+        ast::Expr::CastExpr(c) => c.expr().is_some_and(|x| deep(&x)),
+        ast::Expr::FieldExpr(fe) => fe.expr().is_some_and(|x| deep(&x)),
+        ast::Expr::IndexExpr(ix) => {
+            ix.base().is_some_and(|x| deep(&x)) && ix.index().is_some_and(|x| deep(&x))
+        }
+        ast::Expr::MethodCallExpr(m) => {
+            let name = method_name(&m);
+            matches!(name.as_str(), "len" | "count_ones" | "abs" | "min" | "max")
+                && m.receiver()
+                    .is_some_and(|x| bound_stable(cx, &x, body, name == "len"))
+                && m.arg_list().is_some_and(|a| a.args().all(|x| deep(&x)))
+        }
+        e @ ast::Expr::PathExpr(_) => match cx.local_of_path(&e) {
+            Some(local) => !local_written(cx, local, body, shallow),
+            None => {
+                let ast::Expr::PathExpr(pe) = &e else {
+                    return false;
+                };
+                matches!(
+                    pe.path().and_then(|p| cx.sema.resolve_path(&p)),
+                    Some(ra_ap_hir::PathResolution::Def(
+                        ra_ap_hir::ModuleDef::Const(_) | ra_ap_hir::ModuleDef::Static(_)
+                    ))
+                )
+            }
+        },
+        _ => false,
+    }
+}
+
+// Whether `body` assigns `local` (or a field or element of it), borrows it mutably, or calls a
+// `&mut self` method on it.
+fn local_written(
+    cx: &Cx,
+    local: ra_ap_hir::Local,
+    body: &ra_ap_syntax::SyntaxNode,
+    shallow: bool,
+) -> bool {
+    for pe in cx
+        .expanded_descendants(body)
+        .into_iter()
+        .filter_map(ast::PathExpr::cast)
+    {
+        if cx.local_of_path(&ast::Expr::PathExpr(pe.clone())) != Some(local) {
+            continue;
+        }
+        let place = pe
+            .syntax()
+            .ancestors()
+            .take_while(|a| {
+                a == pe.syntax()
+                    || ast::FieldExpr::can_cast(a.kind())
+                    || ast::IndexExpr::cast(a.clone())
+                        .and_then(|i| i.base())
+                        .is_some_and(|b| {
+                            b.syntax()
+                                .text_range()
+                                .contains_range(pe.syntax().text_range())
+                        })
+            })
+            .last()
+            .unwrap_or_else(|| pe.syntax().clone());
+        if shallow && &place != pe.syntax() {
+            continue;
+        }
+        let Some(parent) = place.parent() else {
+            continue;
+        };
+        if let Some(b) = ast::BinExpr::cast(parent.clone())
+            && matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+            && b.lhs().is_some_and(|l| l.syntax() == &place)
+        {
+            return true;
+        }
+        if ast::RefExpr::cast(parent.clone()).is_some_and(|r| r.mut_token().is_some()) {
+            return true;
+        }
+        if let Some(m) = ast::MethodCallExpr::cast(parent)
+            && m.receiver().is_some_and(|r| r.syntax() == &place)
+        {
+            let access = cx
+                .sema
+                .resolve_method_call(&m)
+                .and_then(|f| f.self_param(cx.db))
+                .map(|s| s.access(cx.db));
+            if access.is_none_or(|a| a == ra_ap_hir::Access::Exclusive) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn range_is_long(cx: &Cx, r: &ast::RangeExpr) -> bool {
@@ -1089,15 +1331,24 @@ pub fn lower_iter_let(
     let Some(scope) = cx.enclosing_fn(ip.syntax()) else {
         return false;
     };
-    let pulled = cx
-        .expanded_descendants(&scope)
-        .into_iter()
+    let descendants = cx.expanded_descendants(&scope);
+    let pulled = descendants
+        .iter()
+        .cloned()
         .filter_map(ast::MethodCallExpr::cast)
         .any(|m| {
             matches!(
                 method_name(&m).as_str(),
                 "next" | "peek" | "next_if" | "next_if_eq"
             ) && m.receiver().and_then(|r| cx.local_of_path(&r)) == Some(local)
+        })
+        // `read(&mut it)`: the callee pulls from it, and the rest stays for later calls.
+        || descendants.iter().cloned().filter_map(ast::RefExpr::cast).any(|r| {
+            r.mut_token().is_some()
+                && r.syntax()
+                    .parent()
+                    .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
+                && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
         });
     if !pulled {
         return false;
@@ -1273,7 +1524,7 @@ pub fn lower_iter_method(
             out,
         ));
     }
-    if is_iter_field(cx, &recv_ast) {
+    if is_iter_field(cx, &recv_ast) || is_mut_iter_param(cx, &recv_ast) {
         return Some(lower_pulled(cx, m, &name, &recv_ast, None, recv_ty, out));
     }
     // Set algebra streams: std_map builds the stream from the two sets.
@@ -1590,7 +1841,8 @@ fn lower_source(
         (Ty::Str, "lines") => Expr::call(recv, "lines", vec![]),
         (Ty::Other(_), "lines" | "bytes") if super::std_map::is_reader_source(&recv_ty) => {
             if name == "bytes" {
-                super::std_map::bytes_stream(cx, recv)
+                let plain = super::std_map::io::plain_bytes(cx, m);
+                super::std_map::bytes_stream(cx, recv, plain)
             } else {
                 let line_mode = super::std_map::io::is_line_stdin(cx, &recv_ast);
                 let plain = super::std_map::io::plain_lines(cx, m);
@@ -3347,6 +3599,42 @@ fn is_iter_field(cx: &Cx, e: &ast::Expr) -> bool {
         && matches!(cx.ty(e).strip_refs(), Ty::Iter(_))
 }
 
+// The item type of a `&mut impl Iterator<Item = T>` parameter, which Java takes as a
+// `ListIterator<T>` so the caller sees what the callee pulled.
+pub fn mut_iter_param(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Ref {
+            mutable: true,
+            inner,
+        } => match inner.strip_refs() {
+            Ty::Iter(t) => Some(t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_mut_iter_param(cx: &Cx, e: &ast::Expr) -> bool {
+    cx.local_of_path(e).is_some_and(|l| {
+        l.is_param(cx.db)
+            && !cx.pulled_iters.contains_key(&l)
+            && mut_iter_param(&cx.ty(e)).is_some()
+    })
+}
+
+// `f(&mut s.split_whitespace())`: a stream handed to a `&mut` iterator parameter.
+pub fn needs_list_iterator_arg(cx: &Cx, r: &ast::RefExpr, inner: &ast::Expr) -> bool {
+    r.mut_token().is_some()
+        && r.syntax()
+            .parent()
+            .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
+        && matches!(cx.ty(inner), Ty::Iter(_))
+        && !cx
+            .local_of_path(inner)
+            .is_some_and(|l| cx.pulled_iters.contains_key(&l))
+        && !is_iter_field(cx, inner)
+}
+
 // `it.next().unwrap()` on a pulled iterator: `ListIterator.next()` already throws when empty.
 pub fn is_unwrapped_next(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
     method_name(m) == "next"
@@ -3354,6 +3642,7 @@ pub fn is_unwrapped_next(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
             cx.local_of_path(&r)
                 .is_some_and(|l| cx.pulled_iters.contains_key(&l))
                 || is_iter_field(cx, &r)
+                || is_mut_iter_param(cx, &r)
         })
         && m.syntax()
             .parent()
@@ -3406,6 +3695,19 @@ fn lower_pulled(
                 ))
             }
             "by_ref" | "peekable" => Expr::raw(it),
+            // `it.take(n).collect()`, `it.sum()`: stream the items not yet pulled.
+            _ if !matches!(
+                name,
+                "nth" | "any" | "all" | "find" | "find_map" | "position"
+            ) =>
+            {
+                let src = Expr::raw(format!(
+                    "StreamSupport.stream(Spliterators.spliteratorUnknownSize({it}, Spliterator.ORDERED), false)"
+                ));
+                let ret_ty = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+                let line = cx.line(m.syntax());
+                lower_adaptor_core(cx, m, name, src, item, &ret_ty, line, out)
+            }
             _ => cx.unsupported(
                 m.syntax(),
                 &format!("`{name}` on an iterator kept in a struct field"),

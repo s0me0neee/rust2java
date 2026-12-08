@@ -151,7 +151,9 @@ fn mut_element_condition(
     else {
         return None;
     };
-    if !super::is_cell_value_ty(&inner) {
+    // A tuple is rebuilt on a field write, so it needs the slot to write back to as well.
+    let tuple = matches!(inner.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2);
+    if !super::is_cell_value_ty(&inner) && !tuple {
         return None;
     }
     let ast::Expr::MethodCallExpr(call) = super::strip_parens(init) else {

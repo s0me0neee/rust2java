@@ -700,6 +700,23 @@ pub(super) fn written_through(cx: &Cx, ip: &ast::IdentPat) -> bool {
         if ast::ArgList::can_cast(parent.kind()) {
             return true;
         }
+        // `w.1 += 5`: a field write rebuilds the value in the slot.
+        let place = pe
+            .syntax()
+            .ancestors()
+            .take_while(|a| a == pe.syntax() || ast::FieldExpr::can_cast(a.kind()))
+            .last();
+        if let Some(place) = place.filter(|p| p != pe.syntax())
+            && place
+                .parent()
+                .and_then(ast::BinExpr::cast)
+                .is_some_and(|b| {
+                    matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+                        && b.lhs().is_some_and(|l| l.syntax() == &place)
+                })
+        {
+            return true;
+        }
         if let Some(p) = ast::PrefixExpr::cast(parent.clone())
             && p.op_kind() == Some(ast::UnaryOp::Deref)
             && p.syntax()

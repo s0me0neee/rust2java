@@ -48,6 +48,10 @@ fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
                     ),
                 }
             }
+            Some(inner) if super::iter::needs_list_iterator_arg(cx, r, &inner) => {
+                let v = lower_expr(cx, &inner, out);
+                Expr::call(Expr::call(v, "toList", vec![]), "listIterator", vec![])
+            }
             Some(inner) => {
                 // Simple mode: `&[1, 2]` / `&vec![..]` is only read, so `List.of(1, 2)`.
                 cx.read_only_literal = crate::mode::simple()
@@ -412,21 +416,7 @@ pub fn lower_path_expr(cx: &mut Cx, p: &ast::PathExpr) -> Expr {
     match cx.sema.resolve_path(&path) {
         Some(PathResolution::Local(local)) => {
             if let Some((list, idx, kind)) = cx.elem_aliases.get(&local) {
-                return match kind {
-                    super::ElemAliasKind::Entry => {
-                        Expr::call(Expr::name(list.clone()), "getValue", vec![])
-                    }
-                    super::ElemAliasKind::Char => Expr::call(
-                        Expr::name(list.clone()),
-                        "charAt",
-                        vec![Expr::name(idx.clone())],
-                    ),
-                    _ => Expr::call(
-                        Expr::name(list.clone()),
-                        "get",
-                        vec![Expr::name(idx.clone())],
-                    ),
-                };
+                return alias_read(list, idx, kind);
             }
             let name = cx.lookup(local.name(cx.db).as_str());
             if let Some(view) = cx.views.get(&local) {
@@ -1091,27 +1081,19 @@ pub fn place_assign(
     if let Some(local) = alias_place.and_then(|e| cx.local_of_path(&e))
         && let Some((list, idx, kind)) = cx.elem_aliases.get(&local).cloned()
     {
-        let (list, idx) = (Expr::name(list), Expr::name(idx));
         let value = if sym == "=" {
             r
         } else {
             let elem_ty = cx.ty(lhs);
-            let cur = match kind {
-                super::ElemAliasKind::Entry => Expr::call(list.clone(), "getValue", vec![]),
-                _ => Expr::call(list.clone(), "get", vec![idx.clone()]),
-            };
+            let cur = alias_read(&list, &idx, &kind);
             narrow_if_needed(
                 Expr::bin(cur, static_op(sym.trim_end_matches('=')), r),
                 &elem_ty,
             )
         };
-        return match kind {
-            super::ElemAliasKind::Entry => Expr::call(list, "setValue", vec![value]),
-            super::ElemAliasKind::Map => Expr::call(list, "put", vec![idx, value]),
-            super::ElemAliasKind::List => Expr::call(list, "set", vec![idx, value]),
-            super::ElemAliasKind::Char => {
-                cx.unsupported(lhs.syntax(), "assignment to a string's char")
-            }
+        return match alias_write(cx, &list, &idx, &kind, value) {
+            Some(e) => e,
+            None => cx.unsupported(lhs.syntax(), "assignment to a string's char"),
         };
     }
     match lhs {
@@ -1488,6 +1470,51 @@ pub fn tuple_expr(cx: &mut Cx, ty: &Ty, args: Vec<Expr>) -> Expr {
             }
         }
     }
+}
+
+// The current value behind an element alias.
+pub(super) fn alias_read(list: &str, idx: &str, kind: &super::ElemAliasKind) -> Expr {
+    use super::ElemAliasKind as K;
+    let (l, i) = (Expr::name(list.to_string()), Expr::name(idx.to_string()));
+    match kind {
+        K::Entry => Expr::call(l, "getValue", vec![]),
+        K::Char => Expr::call(l, "charAt", vec![i]),
+        K::List | K::Map => Expr::call(l, "get", vec![i]),
+        K::Field { slot, index, ts } => Expr::call(
+            alias_read(list, idx, slot),
+            crate::tuples::accessor(ts, *index),
+            vec![],
+        ),
+    }
+}
+
+// Stores `value` through an element alias; `None` for a read-only one.
+fn alias_write(
+    cx: &mut Cx,
+    list: &str,
+    idx: &str,
+    kind: &super::ElemAliasKind,
+    value: Expr,
+) -> Option<Expr> {
+    use super::ElemAliasKind as K;
+    let (l, i) = (Expr::name(list.to_string()), Expr::name(idx.to_string()));
+    Some(match kind {
+        K::Entry => Expr::call(l, "setValue", vec![value]),
+        K::Map => Expr::call(l, "put", vec![i, value]),
+        K::List => Expr::call(l, "set", vec![i, value]),
+        K::Char => return None,
+        K::Field { slot, index, ts } => {
+            let cur = alias_read(list, idx, slot);
+            let fields = (0..ts.len())
+                .map(|j| match j {
+                    _ if j == *index => value.clone(),
+                    _ => Expr::call(cur.clone(), crate::tuples::accessor(ts, j), vec![]),
+                })
+                .collect();
+            let rebuilt = tuple_expr(cx, &Ty::Tuple(ts.clone()), fields);
+            return alias_write(cx, list, idx, slot, rebuilt);
+        }
+    })
 }
 
 // True for an index expression of the shape `v[v.len() - 1]`.

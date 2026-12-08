@@ -69,6 +69,13 @@ pub fn eligible(cx: &Cx, root: &SyntaxNode) -> Result<(), (SyntaxNode, &'static 
             return Err((node, "a Result inside another type"));
         }
         if let ast::Expr::MethodCallExpr(m) = &e
+            && method_name(m) == "bytes"
+            && matches!(ty.strip_refs(), Ty::Iter(t) if matches!(**t, Ty::Result(..)))
+            && !super::std_map::io::plain_bytes(cx, m)
+        {
+            return Err((node, "reader bytes used as Results"));
+        }
+        if let ast::Expr::MethodCallExpr(m) = &e
             && method_name(m) == "lines"
             && matches!(ty.strip_refs(), Ty::Iter(t) if matches!(**t, Ty::Result(..)))
             && !super::std_map::io::plain_lines(cx, m)
@@ -111,7 +118,8 @@ fn nested_result(ty: &Ty, inner: bool) -> bool {
     let here = |t: &Ty| nested_result(t, true);
     match ty {
         Ty::Result(ok, err) => {
-            (inner && !(ok.is_str() && is_io_error(err))) || here(ok) || here(err)
+            let item = ok.is_str() || matches!(**ok, Ty::Int(crate::ty::Int::U8));
+            (inner && !(item && is_io_error(err))) || here(ok) || here(err)
         }
         Ty::Vec(t)
         | Ty::Set { t, .. }

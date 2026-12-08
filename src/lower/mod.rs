@@ -166,13 +166,19 @@ pub struct NestedState<'db> {
     macro_lines: Option<(SyntaxNode, HashMap<u32, u32>)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ElemAliasKind {
     List,
     Map,
     Entry,
     // A string's char, `s.charAt(i)`: read-only.
     Char,
+    // One field of a tuple in a slot (`for (a, b) in v.iter_mut()`): writes rebuild the tuple.
+    Field {
+        slot: Box<ElemAliasKind>,
+        index: usize,
+        ts: Vec<Ty>,
+    },
 }
 
 #[derive(Clone, Debug)]
