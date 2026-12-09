@@ -1379,7 +1379,14 @@ fn compare_to_method(
     ));
     Some(Method {
         line,
-        header: format!("public int compareTo({other_ty} {other})"),
+        header: format!(
+            "{} int compareTo({other_ty} {other})",
+            if target.interface {
+                "default"
+            } else {
+                "public"
+            }
+        ),
         body: Some(crate::jir::Block {
             stmts: vec![Stmt::new(line, StmtKind::Return(Some(call)))],
             close_line: cx.end_line(f.syntax()),

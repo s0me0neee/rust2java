@@ -39,6 +39,17 @@ fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
                 r.syntax(),
                 "reference to a `Cell`/`RefCell` field (its Java field is a plain value)",
             ),
+            // `&mut 0`: a temporary nobody reads back, so a fresh one-slot array.
+            Some(inner)
+                if r.mut_token().is_some()
+                    && super::is_mut_ref_cell_ty(&cx.ty(&inner))
+                    && is_temporary(&inner) =>
+            {
+                let elem = cx.ty(&inner).strip_refs().java();
+                let raw = elem.split('<').next().unwrap_or(&elem).to_string();
+                let v = lower_expr(cx, &inner, out);
+                Expr::raw(format!("new {raw}[]{{{}}}", crate::emit::render_expr(&v)))
+            }
             Some(inner) if r.mut_token().is_some() && super::is_mut_ref_cell_ty(&cx.ty(&inner)) => {
                 match write_back_cell(cx, r, &inner, out) {
                     Some(cell) => cell,
@@ -946,6 +957,11 @@ fn lower_assign(
     op: Option<ast::ArithOp>,
     out: &mut Vec<Stmt>,
 ) -> Expr {
+    if op.is_none()
+        && let Some(e) = destructuring_assign(cx, lhs, rhs, out)
+    {
+        return e;
+    }
     // `*m.entry(k).or_insert(v) += x` is a map update, not an assignment to a value.
     if let Some(e) = std_map::lower_entry_assign(cx, lhs, op, rhs, out) {
         return e;
@@ -1005,6 +1021,131 @@ fn lower_assign(
         return place_assign(cx, lhs, "=", v, out);
     }
     place_assign(cx, lhs, sym, r, out)
+}
+
+// `(a, b) = (b, a + b)` / `[x, y] = arr`: one assignment per place, all values read first.
+fn destructuring_assign(
+    cx: &mut Cx,
+    lhs: &ast::Expr,
+    rhs: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
+    let places: Vec<ast::Expr> = match super::strip_parens(lhs) {
+        ast::Expr::TupleExpr(t) => t.fields().collect(),
+        ast::Expr::ArrayExpr(a) => a.exprs().collect(),
+        _ => return None,
+    };
+    let line = cx.line(lhs.syntax());
+    let is_hole = |p: &ast::Expr| matches!(p, ast::Expr::UnderscoreExpr(_));
+    let values: Vec<ast::Expr> = match super::strip_parens(rhs) {
+        ast::Expr::TupleExpr(t) => t.fields().collect(),
+        ast::Expr::ArrayExpr(a) => a.exprs().collect(),
+        _ => Vec::new(),
+    };
+    let mut lowered: Vec<Option<Expr>> = Vec::new();
+    if values.len() == places.len() {
+        let names = |e: &ast::Expr| -> Vec<String> {
+            e.syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .map(|n| n.text().to_string())
+                .collect()
+        };
+        let calls = |e: &ast::Expr| {
+            e.syntax().descendants().any(|n| {
+                ast::CallExpr::can_cast(n.kind()) || ast::MethodCallExpr::can_cast(n.kind())
+            })
+        };
+        // A value reading a place assigned before it is read into a temporary first; so is an
+        // earlier call, to keep Rust's evaluation order.
+        let mut temp: Vec<bool> = (0..values.len())
+            .map(|i| {
+                let read = names(&values[i]);
+                places[..i]
+                    .iter()
+                    .any(|q| !is_hole(q) && names(q).iter().any(|n| read.contains(n)))
+            })
+            .collect();
+        for i in 0..temp.len() {
+            if temp[i + 1..].contains(&true) && calls(&values[i]) {
+                temp[i] = true;
+            }
+        }
+        for (i, (p, v)) in places.iter().zip(&values).enumerate() {
+            if is_hole(p) {
+                let e = lower_expr(cx, v, out);
+                if calls(v) {
+                    stmt::push_discard(out, line, e);
+                }
+                lowered.push(None);
+                continue;
+            }
+            let ty = cx.ty(p);
+            let e = lower_expr_as(cx, v, &ty, out);
+            if !temp[i] {
+                lowered.push(Some(e));
+                continue;
+            }
+            let base = match super::strip_parens(p) {
+                ast::Expr::PathExpr(pe) => format!("next_{}", pe.syntax().text()),
+                ast::Expr::FieldExpr(f) => {
+                    format!(
+                        "next_{}",
+                        f.name_ref()
+                            .map(|n| n.text().to_string())
+                            .unwrap_or_default()
+                    )
+                }
+                _ => "next".to_string(),
+            };
+            let t = cx.fresh(&base);
+            out.push(Stmt::new(
+                line,
+                StmtKind::Local {
+                    ty: stmt::decl_type(&ty),
+                    name: t.clone(),
+                    init: Some(e),
+                },
+            ));
+            lowered.push(Some(Expr::name(t)));
+        }
+    } else {
+        // Any other value: evaluate it once, then take it apart.
+        let rt = cx.ty(rhs);
+        let v = lower_expr(cx, rhs, out);
+        let t = cx.fresh("parts");
+        out.push(Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: stmt::decl_type(&rt),
+                name: t.clone(),
+                init: Some(v),
+            },
+        ));
+        for (i, p) in places.iter().enumerate() {
+            if is_hole(p) {
+                lowered.push(None);
+                continue;
+            }
+            lowered.push(Some(match rt.strip_refs() {
+                Ty::Tuple(ts) => tuple_field(Expr::name(t.clone()), i, ts),
+                Ty::Vec(_) => {
+                    Expr::call(Expr::name(t.clone()), "get", vec![Expr::raw(i.to_string())])
+                }
+                _ => {
+                    return cx
+                        .unsupported(rhs.syntax(), "destructuring assignment from this value")
+                        .into();
+                }
+            }));
+        }
+    }
+    for (p, v) in places.iter().zip(lowered) {
+        let Some(v) = v else { continue };
+        let e = place_assign(cx, p, "=", v, out);
+        out.push(Stmt::new(line, StmtKind::Expr(e)));
+    }
+    Some(Expr::raw(""))
 }
 
 pub(super) fn is_duration(t: &Ty) -> bool {
@@ -1545,6 +1686,20 @@ pub fn is_empty_string_expr(e: &Expr) -> bool {
 
 // `f(&mut node.left)` as a whole statement: the field goes into a one-element array for the call
 // and is written back right after the statement (Rust's borrow keeps everything else off it).
+// A value with no place behind it (`0`, `x + 1`, `f()`).
+fn is_temporary(e: &ast::Expr) -> bool {
+    match super::strip_parens(e) {
+        ast::Expr::Literal(_)
+        | ast::Expr::BinExpr(_)
+        | ast::Expr::CallExpr(_)
+        | ast::Expr::MethodCallExpr(_)
+        | ast::Expr::MacroExpr(_)
+        | ast::Expr::CastExpr(_) => true,
+        ast::Expr::PrefixExpr(p) => p.op_kind() != Some(ast::UnaryOp::Deref),
+        _ => false,
+    }
+}
+
 fn write_back_cell(
     cx: &mut Cx,
     r: &ast::RefExpr,

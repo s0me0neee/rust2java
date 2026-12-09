@@ -770,6 +770,26 @@ pub fn lower_let_else(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
 
 // `let (a, b) = e;` and other irrefutable destructuring lets.
 pub fn lower_destructuring_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
+    // `let (a, b);`: each name is declared now and assigned later.
+    if let (Some(ast::Pat::TuplePat(tp)), None) = (l.pat(), l.initializer())
+        && tp.fields().all(|f| matches!(f, ast::Pat::IdentPat(_)))
+    {
+        let line = cx.line(l.syntax());
+        for f in tp.fields() {
+            let ast::Pat::IdentPat(ip) = &f else { continue };
+            let ty = cx.pat_ty(&f);
+            let name = cx.declare(&ip.name().map(|n| n.text().to_string()).unwrap_or_default());
+            out.push(Stmt::new(
+                line,
+                StmtKind::Local {
+                    ty: stmt::decl_type_explicit(&ty),
+                    name,
+                    init: None,
+                },
+            ));
+        }
+        return;
+    }
     let (Some(p), Some(init)) = (l.pat(), l.initializer()) else {
         cx.unsupported(l.syntax(), "destructuring `let` without a value");
         return;

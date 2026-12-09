@@ -3219,9 +3219,14 @@ pub(super) fn lower_sum_product(
             )
         }
         Ty::Int(i) => {
-            let one = if i.is_long() { "1L" } else { "1" };
-            let (a, b) = (cx.fresh("a"), cx.fresh("b"));
-            call(
+            let (to, one) = if i.is_long() {
+                ("mapToLong", "1L")
+            } else {
+                ("mapToInt", "1")
+            };
+            let (x, a, b) = (cx.fresh("x"), cx.fresh("a"), cx.fresh("b"));
+            Expr::call(
+                call(to, vec![Expr::raw(format!("{x} -> {x}"))]),
                 "reduce",
                 vec![
                     Expr::raw(one),

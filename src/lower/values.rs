@@ -50,44 +50,46 @@ fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
         }
         let root = cx.sema.parse(src.file_id.original_file(cx.db));
         for node in root.syntax().descendants() {
-            // `a.f = x`, `a.f += x`, `&mut a.f`: the struct owning `f` changes.
-            let written = if let Some(b) = ast::BinExpr::cast(node.clone())
-                && matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
-            {
-                b.lhs()
+            // `a.f = x`, `a.f += x`, `&mut a.f`, `(a.f, b) = ..`: the struct owning `f` changes.
+            let assign = ast::BinExpr::cast(node.clone())
+                .filter(|b| matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. })));
+            let written = if let Some(b) = &assign {
+                b.lhs().map(destructured_places).unwrap_or_default()
             } else if let Some(r) = ast::RefExpr::cast(node.clone())
                 && r.mut_token().is_some()
             {
-                r.expr()
+                r.expr().into_iter().collect()
             } else {
-                None
+                Vec::new()
             };
-            if let Some(ast::Expr::FieldExpr(f)) = written.map(|w| super::strip_parens(&w))
-                && let Some(ra_ap_hir::Variant::Struct(s)) = cx
-                    .sema
-                    .resolve_field(&f)
-                    .and_then(|r| r.left())
-                    .map(|fd| fd.parent_def(cx.db))
-            {
-                found.field_written.insert(s);
+            for w in &written {
+                if let ast::Expr::FieldExpr(f) = super::strip_parens(w)
+                    && let Some(ra_ap_hir::Variant::Struct(s)) = cx
+                        .sema
+                        .resolve_field(&f)
+                        .and_then(|r| r.left())
+                        .map(|fd| fd.parent_def(cx.db))
+                {
+                    found.field_written.insert(s);
+                }
             }
-            if let Some(b) = ast::BinExpr::cast(node.clone())
-                && matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
-            {
+            if assign.is_some() {
                 // `a.b.c = x` changes `a.b` (and so `a`) in place.
-                let mut place = b.lhs();
-                while let Some(p) = place {
-                    place = match &p {
-                        ast::Expr::FieldExpr(f) => f.expr(),
-                        ast::Expr::IndexExpr(i) => i.base(),
-                        ast::Expr::PrefixExpr(d) => d.expr(),
-                        ast::Expr::ParenExpr(e) => e.expr(),
-                        _ => None,
-                    };
-                    if let Some(base) = &place
-                        && let Some(t) = cx.sema.type_of_expr(base)
-                    {
-                        note(cx, &t.original, &mut found);
+                for lhs in written {
+                    let mut place = Some(lhs);
+                    while let Some(p) = place {
+                        place = match &p {
+                            ast::Expr::FieldExpr(f) => f.expr(),
+                            ast::Expr::IndexExpr(i) => i.base(),
+                            ast::Expr::PrefixExpr(d) => d.expr(),
+                            ast::Expr::ParenExpr(e) => e.expr(),
+                            _ => None,
+                        };
+                        if let Some(base) = &place
+                            && let Some(t) = cx.sema.type_of_expr(base)
+                        {
+                            note(cx, &t.original, &mut found);
+                        }
                     }
                 }
             } else if let Some(e) = ast::Expr::cast(node)
@@ -104,6 +106,15 @@ fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
 }
 
 // Simple mode: a struct nothing changes in place becomes a Java record.
+// The places an assignment writes: `(a.x, v[0]) = ..` writes each element.
+fn destructured_places(lhs: ast::Expr) -> Vec<ast::Expr> {
+    match super::strip_parens(&lhs) {
+        ast::Expr::TupleExpr(t) => t.fields().flat_map(destructured_places).collect(),
+        ast::Expr::ArrayExpr(a) => a.exprs().flat_map(destructured_places).collect(),
+        _ => vec![lhs],
+    }
+}
+
 pub fn record_ok(cx: &mut Cx, s: ra_ap_hir::Struct) -> bool {
     if cx.mutated.is_none() {
         cx.mutated = Some(mutated_types(cx));
