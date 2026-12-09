@@ -210,6 +210,8 @@ fn producer_ok(cx: &Cx, e: &ast::Expr) -> bool {
                 Some(PathResolution::Def(ModuleDef::Function(f))) => {
                     is_local_fn(cx, f)
                         || matches!(f.name(cx.db).as_str(), "from_str_radix" | "from_utf8")
+                        || (f.name(cx.db).as_str() == "from_str"
+                            && matches!(cx.ty(e), Ty::Result(ok, _) if matches!(*ok, Ty::Param(_))))
                 }
                 _ => false,
             }
@@ -236,6 +238,7 @@ fn producer_ok(cx: &Cx, e: &ast::Expr) -> bool {
                         | Ty::Bool
                         | Ty::Str
                         | Ty::Adt { .. }
+                        | Ty::Param(_)
                 ),
                 // `write_fmt` is a `write!` expansion; the macro call is checked in the file.
                 "read_line" | "read_to_string" | "read" | "flush" | "write_all" | "write_fmt"

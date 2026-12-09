@@ -3,6 +3,7 @@
 use ra_ap_syntax::ast::RangeItem;
 
 use super::*;
+use crate::lower::generics::Need;
 use crate::lower::strip_parens;
 
 // Hook for std free functions (`key` as built by `calls::std_fn_key`, e.g. `Rc::new`).
@@ -1412,6 +1413,8 @@ pub(super) enum DirectParse {
     Call(&'static str),
     // u8/u16: no exact Java parser, so parse as int and reject what's out of range.
     Bounded(u32),
+    // Into a type parameter: the parser the function was handed (simple mode).
+    Apply(String),
 }
 
 pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
@@ -1420,20 +1423,14 @@ pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
     };
     // Simple mode: every parse throws on bad input, like a person would write it.
     if crate::mode::throws() {
-        return match t.strip_refs() {
-            // Simple mode has no unsigned types, so the signed parsers read as intended.
-            Ty::Int(Int::U64) => Some(DirectParse::Call("Long.parseLong")),
-            Ty::Int(i) if i.is_long() => Some(DirectParse::Call(int_parser(*i)?)),
-            Ty::Int(Int::U32 | Int::Usize) => Some(DirectParse::Call("Integer.parseInt")),
-            Ty::Int(i @ (Int::I8 | Int::I16)) => Some(DirectParse::Call(int_parser(*i)?)),
-            Ty::Int(Int::U16) => Some(DirectParse::Bounded(65535)),
-            Ty::Int(_) => Some(DirectParse::Call("Integer.parseInt")),
-            Ty::F64 => Some(DirectParse::Call("Double.parseDouble")),
-            Ty::F32 => Some(DirectParse::Call("Float.parseFloat")),
-            Ty::Bool => Some(DirectParse::Call("Boolean.parseBoolean")),
-            Ty::Str => Some(DirectParse::Identity),
-            _ => None,
-        };
+        if let Ty::Param(p) = t.strip_refs() {
+            return cx
+                .suppliers
+                .get(&(p.clone(), Need::Parse))
+                .cloned()
+                .map(DirectParse::Apply);
+        }
+        return simple_parser(&t);
     }
     let parent = ast::MethodCallExpr::cast(e.syntax().parent()?)?;
     if !matches!(method_name(&parent).as_str(), "unwrap" | "expect")
@@ -1450,6 +1447,24 @@ pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
     }
 }
 
+// Simple mode's throwing parser for a concrete type.
+fn simple_parser(t: &Ty) -> Option<DirectParse> {
+    match t.strip_refs() {
+        // Simple mode has no unsigned types, so the signed parsers read as intended.
+        Ty::Int(Int::U64) => Some(DirectParse::Call("Long.parseLong")),
+        Ty::Int(i) if i.is_long() => Some(DirectParse::Call(int_parser(*i)?)),
+        Ty::Int(Int::U32 | Int::Usize) => Some(DirectParse::Call("Integer.parseInt")),
+        Ty::Int(i @ (Int::I8 | Int::I16)) => Some(DirectParse::Call(int_parser(*i)?)),
+        Ty::Int(Int::U16) => Some(DirectParse::Bounded(65535)),
+        Ty::Int(_) => Some(DirectParse::Call("Integer.parseInt")),
+        Ty::F64 => Some(DirectParse::Call("Double.parseDouble")),
+        Ty::F32 => Some(DirectParse::Call("Float.parseFloat")),
+        Ty::Bool => Some(DirectParse::Call("Boolean.parseBoolean")),
+        Ty::Str => Some(DirectParse::Identity),
+        _ => None,
+    }
+}
+
 pub(super) fn lower_direct_parse(
     cx: &mut Cx,
     d: DirectParse,
@@ -1460,6 +1475,7 @@ pub(super) fn lower_direct_parse(
     match d {
         DirectParse::Identity => args.remove(0),
         DirectParse::Call(f) => Expr::static_call(f, args),
+        DirectParse::Apply(f) => Expr::call(Expr::name(f), "apply", args),
         // Simple mode skips the range check, like the other integer widths.
         DirectParse::Bounded(max) if crate::mode::simple() => {
             let n = Expr::static_call("Integer.parseInt", args);
@@ -1514,6 +1530,9 @@ pub(super) fn parse_expr(
         Ty::Result(t, _) => (**t).clone(),
         _ => Ty::Other("?".into()),
     };
+    if let Some(e) = generic_parse(cx, &target, recv.clone()) {
+        return e;
+    }
     // A user `FromStr` already returns the Result; the caller's unwrap/expect/? applies to it.
     if let Ty::Adt { java, .. } = target.strip_refs() {
         return Expr::static_call(format!("{java}.from_str"), vec![recv]);
@@ -1539,4 +1558,72 @@ fn supplied(f: Expr, value: &Ty) -> Expr {
         "get",
         vec![],
     )
+}
+
+// Exact mode's `parse::<T>()` into a type parameter: the handed-down parser builds the Result.
+pub(super) fn generic_parse(cx: &Cx, target: &Ty, input: Expr) -> Option<Expr> {
+    let Ty::Param(p) = target.strip_refs() else {
+        return None;
+    };
+    let f = cx.suppliers.get(&(p.clone(), Need::Parse))?;
+    Some(Expr::call(Expr::name(f.clone()), "apply", vec![input]))
+}
+
+// The parser a caller hands a generic `parse::<T>()` for a concrete `T`: Java's throwing parser in
+// simple mode, a lambda building the exact Result otherwise.
+pub(crate) fn parser_arg(cx: &mut Cx, ty: &Ty, node: &ra_ap_syntax::SyntaxNode) -> Option<Expr> {
+    let ty = ty.strip_refs();
+    let s = cx.fresh_param("s");
+    let line = cx.line(node);
+    let mut body = Vec::new();
+    let value = if crate::mode::throws() {
+        match ty {
+            Ty::Char => Expr::call(Expr::name(s.clone()), "charAt", vec![Expr::raw("0")]),
+            t => {
+                let d = simple_parser(t)?;
+                if let DirectParse::Call(f) = d {
+                    cx.release_param(&s);
+                    return Some(Expr::raw(f.replacen('.', "::", 1)));
+                }
+                lower_direct_parse(cx, d, vec![Expr::name(s.clone())], line, &mut body)
+            }
+        }
+    } else {
+        match ty {
+            Ty::Str => {
+                cx.needs_result = true;
+                Expr::raw(format!("new Ok<>({s})"))
+            }
+            Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char => {
+                let ret = Ty::Result(
+                    Box::new(ty.clone()),
+                    Box::new(Ty::Other("ParseIntError".into())),
+                );
+                super::option::parse_value(
+                    cx,
+                    node,
+                    Expr::name(s.clone()),
+                    &ret,
+                    ty,
+                    line,
+                    &mut body,
+                )
+            }
+            _ => return None,
+        }
+    };
+    cx.release_param(&s);
+    let body = if body.is_empty() {
+        LambdaBody::Expr(Box::new(value))
+    } else {
+        body.push(Stmt::new(line, StmtKind::Return(Some(value))));
+        LambdaBody::Block(crate::jir::Block {
+            stmts: body,
+            close_line: line,
+        })
+    };
+    Some(Expr::Lambda {
+        params: vec![s],
+        body,
+    })
 }

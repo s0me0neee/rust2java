@@ -78,7 +78,7 @@ pub fn lower_condition(
         }
         let first = i == 0;
         let value = if first {
-            match mut_element_condition(cx, &p, &init, out) {
+            match mut_element_condition(cx, &p, &init, false, out) {
                 Some((test, true)) => {
                     tests.push(test);
                     continue;
@@ -124,6 +124,7 @@ fn mut_element_condition(
     cx: &mut Cx,
     pat: &ast::Pat,
     init: &ast::Expr,
+    want_value: bool,
     out: &mut Vec<Stmt>,
 ) -> Option<(Expr, bool)> {
     use ra_ap_syntax::ast::HasArgList;
@@ -186,7 +187,7 @@ fn mut_element_condition(
         None
     };
     let source = place(cx, &source, out);
-    let simple = crate::mode::simple();
+    let simple = crate::mode::simple() && !want_value;
     let index = if let Some(index) = index_ast {
         // A literal index reads as itself; anything else is evaluated once.
         match super::strip_parens(&index) {
@@ -227,7 +228,7 @@ fn mut_element_condition(
     };
     let get = Expr::call(source.clone(), "get", vec![index.clone()]);
     // Simple mode: the binding only names the slot, so the test is the slot's existence.
-    if crate::mode::simple() {
+    if simple {
         let test = if map {
             Expr::call(source.clone(), "containsKey", vec![index.clone()])
         } else if name != "get_mut" || matches!(&index, Expr::Raw(r) if r == "0") {
@@ -1153,7 +1154,15 @@ fn lower_chain(
         bound_match(cx, scrut, &arms[0], dest, out);
         return;
     }
-    let value = place(cx, scrut, out);
+    // `match v.last_mut() { Some(x) if .. => x.1 = .., _ => .. }`: `x` names the slot.
+    let slot = arms
+        .first()
+        .and_then(|a| a.pat())
+        .and_then(|p| mut_element_condition(cx, &p, scrut, true, out));
+    let value = match slot {
+        Some((v, _)) => v,
+        None => place(cx, scrut, out),
+    };
     // `A(x) | B(x) => body` binds in each alternative: one test per alternative, same body.
     let alts: Vec<(Option<ast::Pat>, &ast::MatchArm)> = arms
         .iter()
@@ -2002,6 +2011,13 @@ fn path_pat(cx: &mut Cx, p: &ast::Pat, pp: &ast::PathPat, value: Expr) -> Vec<Ex
         return Vec::new();
     };
     match cx.sema.resolve_path(&path) {
+        // `usize::MAX`: a std constant reads as it does in an expression.
+        Some(PathResolution::Def(def @ ModuleDef::Const(c)))
+            if c.module(cx.db).krate(cx.db) != cx.module.krate(cx.db) =>
+        {
+            let ty = cx.pat_ty(p);
+            vec![equality(value, items::lower_def_path(cx, &path, def), &ty)]
+        }
         Some(PathResolution::Def(def)) => def_pat(cx, p, def, value),
         _ => {
             cx.unsupported(p.syntax(), "path pattern");

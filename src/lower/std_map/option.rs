@@ -13,6 +13,14 @@ pub(super) fn fn_call(
     ret: &Ty,
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
+    if key.ends_with("::from_str")
+        && let Ty::Result(target, _) = ret.strip_refs()
+        && matches!(target.strip_refs(), Ty::Param(_))
+    {
+        let target = (**target).clone();
+        let input = expr::call_args(cx, c, out).into_iter().next()?;
+        return super::text::generic_parse(cx, &target, input);
+    }
     // `i32::from_str(s)` is `s.parse::<i32>()`.
     if key.ends_with("::from_str")
         && let Ty::Result(target, _) = ret.strip_refs()
@@ -917,6 +925,19 @@ pub(super) fn parse_result(
     let e = parse_result_inner(cx, node, input, ret, target, line, out);
     cx.pending_name = None;
     e
+}
+
+// The parse alone, without naming its Result after a `let` (for a parser lambda's body).
+pub(super) fn parse_value(
+    cx: &mut Cx,
+    node: &SyntaxNode,
+    input: Expr,
+    ret: &Ty,
+    target: &Ty,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    parse_result_inner(cx, node, input, ret, target, line, out)
 }
 
 fn parse_result_inner(

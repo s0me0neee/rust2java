@@ -282,7 +282,8 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 | `Display`, `Debug`, `PartialEq`, `Hash`, `Clone` | no bound needed (methods dispatch through `Object`) |
 | `Fn*` | functional interface |
 | arithmetic (`T: Add`) on generic `T` | `arith(a, '+', b)`: one generated static helper switching on the boxed number. Bit operations on a generic `T` are unsupported. |
-| `T::default()` | a `Supplier<T>` parameter (`def_t`) passed down from the call sites; `() -> 0` / `() -> ""` … where the type is concrete. Instantiations with no default literal (a struct, a list) are unsupported. |
+| `T::default()`, `unwrap_or_default()` into `T` | a `Supplier<T>` parameter (`def_t`) passed down from the call sites; `() -> 0` / `() -> 0L` / `() -> ""` … where the type is concrete. Instantiations with no default literal (a struct, a list) are unsupported. |
+| `s.parse::<T>()`, `T::from_str(s)` (`T: FromStr`) | a parser parameter (`parse_t`) passed down the same way. Exact mode: `Function<String, Result<T, Object>>`, a lambda building the exact Result per concrete type. Simple mode: `Function<String, T>`, e.g. `sc.next(Integer::parseInt)`. `T` is found from the call's arguments or its result type (`let n: usize = sc.next()`). User `FromStr` types as `T` are unsupported. |
 
 ---
 
@@ -949,7 +950,7 @@ Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` 
 - **Tests.**
   - `SIMPLE=1 cargo nextest run --test cases --no-capture`: every case must compile and fail or succeed like Rust (`tests/cases/simple-skip` lists exceptions), and print like Rust unless listed in `tests/cases/simple-diffs`. That list has 119 cases, grouped by reason: `{:?}` as `toString` (102), unsigned values past the signed range (14), Java double formatting (2) and Java's parse error text (1). A listed case that starts matching is reported for removal.
   - `tests/simple/*.rs` are golden files: the §22.2 program, user errors, lookups (records, null lookups, heap loop), counters (`&mut` parameters), a contest-style `read_token!` reader, index loops, `StringBuilder` parameters and tuple records. Each also prints what rustc prints.
-  - All 22 Codeforces programs print the same output in simple mode.
+  - All 22 Codeforces programs (`tests/corpus/cf_*`) pass in exact mode; in simple mode 17 print the same output and 5 differ only in `{:?}` text or Java's parse error text.
 
 Not yet:
 - Stages other than `filter` between a `zip`/`enumerate` and its `map` still pair items with `Map.entry`; `zip` of non-lists still pulls two iterators.

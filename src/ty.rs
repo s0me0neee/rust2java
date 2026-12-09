@@ -276,15 +276,17 @@ pub fn fn_call_method(params: usize, ret_unit: bool) -> &'static str {
 
 // The std `FromStr` errors: a `NumberFormatException` holding rustc's Display text.
 pub fn is_parse_error_name(name: &str) -> bool {
-    [
-        "ParseIntError",
-        "ParseFloatError",
-        "ParseBoolError",
-        "ParseCharError",
-        "TryFromIntError",
-    ]
-    .iter()
-    .any(|e| name.contains(e))
+    // A generic parse's error is handed down from a std type's parser.
+    name.ends_with(" as FromStr>::Err")
+        || [
+            "ParseIntError",
+            "ParseFloatError",
+            "ParseBoolError",
+            "ParseCharError",
+            "TryFromIntError",
+        ]
+        .iter()
+        .any(|e| name.contains(e))
 }
 
 // A parse error in simple mode, spelled as Java's `NumberFormatException`.

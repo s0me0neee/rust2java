@@ -110,8 +110,11 @@ fn read_into(cx: &mut Cx, m: &ast::MethodCallExpr, to_string: bool, out: &mut Ve
     let place = line_arg(cx, m, out).unwrap_or_else(|| Expr::raw("null"));
     let ps = render(&place);
     cx.import("java.io.*");
-    if m.receiver().is_some_and(|r| is_line_stdin(cx, &r)) {
-        let rs = render(&rdr);
+    if let Some(r) = m.receiver().filter(|r| is_line_stdin(cx, r)) {
+        let rs = match cx.ty(&r).strip_refs() {
+            Ty::Param(_) => format!("((BufferedReader) {})", render(&rdr)),
+            _ => render(&rdr),
+        };
         return read_line_mode(cx, m, to_string, &rs, &ps, line, out);
     }
     cx.import("java.nio.charset.StandardCharsets");
@@ -1363,9 +1366,22 @@ pub(crate) fn has_byte_reads(cx: &Cx, root: &ra_ap_syntax::SyntaxNode) -> bool {
         })
 }
 
+pub(crate) fn opens_files(cx: &Cx, root: &ra_ap_syntax::SyntaxNode) -> bool {
+    cx.expanded_descendants(root)
+        .into_iter()
+        .filter_map(ast::PathExpr::cast)
+        .any(|p| {
+            let t = p.syntax().text().to_string();
+            t.ends_with("File::open") || t.contains("OpenOptions")
+        })
+}
+
 // A reader over stdin in line mode (`stdin()`, its lock, a BufReader around either), which is the
 // BufferedReader `STDIN`; files stay byte streams.
 pub(crate) fn is_line_stdin(cx: &Cx, e: &ast::Expr) -> bool {
+    if cx.stdin_lines && cx.generic_reader_stdin && matches!(cx.ty(e).strip_refs(), Ty::Param(_)) {
+        return true;
+    }
     cx.stdin_lines
         && cx.sema.type_of_expr(e).is_some_and(|t| {
             use ra_ap_hir::HirDisplay;

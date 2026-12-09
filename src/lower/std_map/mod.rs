@@ -15,7 +15,7 @@ mod mem;
 pub(crate) mod num;
 mod option;
 pub(crate) mod ptr;
-mod text;
+pub(crate) mod text;
 
 use coll::{
     entry_method, is_entry_recv, lower_deque_method, lower_heap_method, lower_map_method,
@@ -765,7 +765,11 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             let Ty::Param(p) = ret.strip_refs() else {
                 unreachable!()
             };
-            match cx.suppliers.get(p).cloned() {
+            match cx
+                .suppliers
+                .get(&(p.clone(), super::generics::Need::Default))
+                .cloned()
+            {
                 Some(java) => Expr::call(Expr::name(java), "get", vec![]),
                 None => cx.unsupported(c.syntax(), "`T::default()` for a generic type parameter"),
             }

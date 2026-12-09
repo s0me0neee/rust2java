@@ -1,6 +1,7 @@
-// `T::default()` has no Java spelling: no static call on a type variable. A function that needs
-// one takes a `Supplier<T>` per type parameter, and its callers pass it down (a `() -> 0` literal
-// where the type is concrete), so this pre-pass decides which functions need which suppliers.
+// `T::default()` and `s.parse::<T>()` have no Java spelling: no static call on a type variable. A
+// function that needs one takes a `Supplier<T>` / parser per type parameter, and its callers pass
+// it down (a `() -> 0` literal where the type is concrete), so this pre-pass decides which
+// functions need which.
 
 use std::collections::HashMap;
 
@@ -11,20 +12,34 @@ use super::Cx;
 use crate::jir::Expr;
 use crate::ty::Ty;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Need {
+    Default,
+    Parse,
+}
+
 pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     let fns: Vec<(Function, ast::Fn)> = root
         .descendants()
         .filter_map(ast::Fn::cast)
         .filter_map(|f| Some((cx.sema.to_def(&f)?, f)))
         .collect();
-    // `T::default()` where `T` is the function's own type parameter.
-    let mut need: HashMap<Function, Vec<String>> = HashMap::new();
+    // `T::default()` / `parse::<T>()` where `T` is the function's own type parameter.
+    let mut need: HashMap<Function, Vec<(String, Need)>> = HashMap::new();
     for (def, f) in &fns {
         let params = type_params(f);
-        for name in default_params(&params, f) {
+        let found = default_params(cx, &params, f)
+            .into_iter()
+            .map(|n| (n, Need::Default))
+            .chain(
+                parse_params(cx, &params, f)
+                    .into_iter()
+                    .map(|n| (n, Need::Parse)),
+            );
+        for n in found {
             let slot = need.entry(*def).or_default();
-            if !slot.contains(&name) {
-                slot.push(name);
+            if !slot.contains(&n) {
+                slot.push(n);
             }
         }
     }
@@ -34,12 +49,12 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
         for (def, f) in &fns {
             let mine = type_params(f);
             let Some(body) = f.body() else { continue };
-            for (callee, arg_tys) in calls(cx, body.syntax()) {
+            for (callee, arg_tys, ret) in calls(cx, body.syntax()) {
                 let Some(theirs) = need.get(&callee).cloned() else {
                     continue;
                 };
-                let subst = substitute(cx, callee, &arg_tys);
-                for name in theirs {
+                let subst = substitute(cx, callee, &arg_tys, &ret);
+                for (name, kind) in theirs {
                     let Some(Ty::Param(to)) = subst.get(&name).map(|t| t.strip_refs().clone())
                     else {
                         continue;
@@ -48,8 +63,8 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                         continue;
                     }
                     let slot = need.entry(*def).or_default();
-                    if !slot.contains(&to) {
-                        slot.push(to);
+                    if !slot.contains(&(to.clone(), kind)) {
+                        slot.push((to, kind));
                         changed = true;
                     }
                 }
@@ -87,12 +102,30 @@ fn type_params(f: &ast::Fn) -> Vec<String> {
     out
 }
 
-// Which of `params` the body asks `default()` for.
-fn default_params(params: &[String], f: &ast::Fn) -> Vec<String> {
+// Which of `params` the body asks `default()` for, directly or through `unwrap_or_default()`.
+fn default_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
     let Some(body) = f.body() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for m in body
+        .syntax()
+        .descendants()
+        .filter_map(ast::MethodCallExpr::cast)
+    {
+        if !matches!(
+            super::iter::method_name(&m).as_str(),
+            "unwrap_or_default" | "or_default"
+        ) {
+            continue;
+        }
+        if let Ty::Param(p) = cx.ty(&ast::Expr::MethodCallExpr(m)).strip_refs()
+            && params.contains(p)
+            && !out.contains(p)
+        {
+            out.push(p.clone());
+        }
+    }
     for p in body.syntax().descendants().filter_map(ast::PathExpr::cast) {
         let Some(path) = p.path() else { continue };
         let text = path.syntax().text().to_string();
@@ -109,8 +142,43 @@ fn default_params(params: &[String], f: &ast::Fn) -> Vec<String> {
     out
 }
 
-// Calls in a body with the argument types at the call site (a method's receiver first).
-fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>)> {
+// Which of `params` the body parses text into: `s.parse()` / `T::from_str(s)`.
+fn parse_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
+    let Some(body) = f.body() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for n in body.syntax().descendants() {
+        let target = if let Some(m) = ast::MethodCallExpr::cast(n.clone()) {
+            if super::iter::method_name(&m) != "parse" {
+                continue;
+            }
+            cx.ty(&ast::Expr::MethodCallExpr(m))
+        } else if let Some(c) = ast::CallExpr::cast(n) {
+            let is_from_str = c
+                .expr()
+                .is_some_and(|e| e.syntax().text().to_string().ends_with("::from_str"));
+            if !is_from_str {
+                continue;
+            }
+            cx.ty(&ast::Expr::CallExpr(c))
+        } else {
+            continue;
+        };
+        if let Ty::Result(t, _) = target
+            && let Ty::Param(p) = t.strip_refs()
+            && params.contains(p)
+            && !out.contains(p)
+        {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+// Calls in a body with the argument types at the call site (a method's receiver first) and the
+// call's own type.
+fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty)> {
     let mut out = Vec::new();
     for n in body.descendants() {
         if let Some(c) = ast::CallExpr::cast(n.clone()) {
@@ -126,7 +194,7 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>)> {
                 .arg_list()
                 .map(|a| a.args().map(|x| cx.ty(&x)).collect())
                 .unwrap_or_default();
-            out.push((f, tys));
+            out.push((f, tys, cx.ty(&ast::Expr::CallExpr(c))));
         } else if let Some(m) = ast::MethodCallExpr::cast(n) {
             let Some(f) = cx.sema.resolve_method_call(&m) else {
                 continue;
@@ -137,18 +205,20 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>)> {
                     .map(|a| a.args().map(|x| cx.ty(&x)).collect::<Vec<_>>())
                     .unwrap_or_default(),
             );
-            out.push((f, tys));
+            out.push((f, tys, cx.ty(&ast::Expr::MethodCallExpr(m))));
         }
     }
     out
 }
 
-// The callee's type parameters as inferred from the call's argument types.
-pub(super) fn substitute(cx: &Cx, f: Function, arg_tys: &[Ty]) -> HashMap<String, Ty> {
+// The callee's type parameters as inferred from the call's argument types and its own type
+// (`let n: usize = sc.next()` names `T` only through the result).
+pub(super) fn substitute(cx: &Cx, f: Function, arg_tys: &[Ty], ret: &Ty) -> HashMap<String, Ty> {
     let mut subst = HashMap::new();
     for (param, arg) in f.assoc_fn_params(cx.db).iter().zip(arg_tys) {
         unify(&cx.convert(&param.ty()), arg, &mut subst);
     }
+    unify(&cx.convert(&f.ret_type(cx.db)), ret, &mut subst);
     subst
 }
 
@@ -184,7 +254,13 @@ fn unify(pattern: &Ty, actual: &Ty, out: &mut HashMap<String, Ty>) {
 // A supplier literal for a concrete type, as the extra argument at a call site.
 pub(super) fn default_supplier(ty: &Ty) -> Option<String> {
     Some(match ty.strip_refs() {
-        Ty::Int(_) => "() -> 0".to_string(),
+        // The literal must box to the parameter's own class: `Long`, not `Integer`.
+        Ty::Int(i) => match i.java() {
+            "long" => "() -> 0L".to_string(),
+            "short" | "byte" => format!("() -> ({}) 0", i.java()),
+            _ => "() -> 0".to_string(),
+        },
+        Ty::Big(_) => "() -> BigInteger.ZERO".to_string(),
         Ty::F64 => "() -> 0.0".to_string(),
         Ty::F32 => "() -> 0.0f".to_string(),
         Ty::Bool => "() -> false".to_string(),
@@ -194,28 +270,33 @@ pub(super) fn default_supplier(ty: &Ty) -> Option<String> {
     })
 }
 
-// The extra arguments a call to `f` needs: a `Supplier<T>` per type parameter it asks for.
+// The extra arguments a call to `f` needs: a `Supplier<T>` or parser per type parameter it asks for.
 pub(super) fn supplier_args(
     cx: &mut Cx,
     f: Function,
     arg_tys: &[Ty],
+    ret: &Ty,
     node: &SyntaxNode,
 ) -> Vec<Expr> {
     let Some(names) = cx.supplier_fns.get(&f).cloned() else {
         return Vec::new();
     };
-    let subst = substitute(cx, f, arg_tys);
+    let subst = substitute(cx, f, arg_tys, ret);
     let mut out = Vec::new();
-    for name in names {
+    for (name, need) in names {
         let java = match subst.get(&name).map(|t| t.strip_refs().clone()) {
-            Some(Ty::Param(p)) => cx.suppliers.get(&p).map(|j| Expr::raw(j.clone())),
-            Some(t) => default_supplier(&t).map(Expr::raw),
+            Some(Ty::Param(p)) => cx.suppliers.get(&(p, need)).map(|j| Expr::raw(j.clone())),
+            Some(t) if need == Need::Default => default_supplier(&t).map(Expr::raw),
+            Some(t) => super::std_map::text::parser_arg(cx, &t, node),
             None => None,
         };
         match java {
             Some(e) => out.push(e),
-            None => {
+            None if need == Need::Default => {
                 cx.unsupported(node, "`default()` on a type parameter with no known type");
+            }
+            None => {
+                cx.unsupported(node, "`parse()` into a type parameter with no known type");
             }
         }
     }

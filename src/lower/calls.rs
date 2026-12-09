@@ -112,7 +112,14 @@ fn lower_fn_call(
         .map(|a| a.args().map(|x| cx.ty(&x)).collect())
         .unwrap_or_default();
     let mut args = expr::call_args(cx, c, out);
-    args.extend(super::generics::supplier_args(cx, f, &arg_tys, c.syntax()));
+    let ret = cx.ty(&ast::Expr::CallExpr(c.clone()));
+    args.extend(super::generics::supplier_args(
+        cx,
+        f,
+        &arg_tys,
+        &ret,
+        c.syntax(),
+    ));
     if let Some(assoc) = f.as_assoc_item(db) {
         if let AssocItemContainer::Impl(imp) = assoc.container(db)
             && let Some(e) = items::lower_foreign_static_call(cx, imp, &name, args.clone())
@@ -219,7 +226,14 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
                     .map(|a| a.args().map(|x| cx.ty(&x)).collect::<Vec<_>>())
                     .unwrap_or_default(),
             );
-            args.extend(super::generics::supplier_args(cx, f, &tys, m.syntax()));
+            let ret = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+            args.extend(super::generics::supplier_args(
+                cx,
+                f,
+                &tys,
+                &ret,
+                m.syntax(),
+            ));
         }
         // Derived comparison impls have no Rust-named method in Java: derives emit compareTo/equals.
         if is_derived(cx, f) {

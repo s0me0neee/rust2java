@@ -9,6 +9,7 @@ use ra_ap_syntax::{
     ast::HasModuleItem, ast::HasName, ast::HasTypeBounds, ast::HasVisibility,
 };
 
+use super::generics::Need;
 use super::stmt::{self, Dest};
 use super::{Cx, escape_keyword, expr, std_map, traits};
 use crate::frontend::{module_class_from, pascal_case, trait_java_name};
@@ -1812,13 +1813,22 @@ fn lower_fn_sig(
             }
         }
     }
-    // `T::default()`: one `Supplier<T>` per type parameter the body needs a value of.
+    // `T::default()` / `parse::<T>()`: a `Supplier<T>` / parser per type parameter the body needs.
     if let Some(names) = def.and_then(|d| cx.supplier_fns.get(&d)).cloned() {
-        for name in names {
-            let jty = format!("Supplier<{}>", escape_keyword(&name));
-            let java = cx.declare(&format!("def_{}", name.to_lowercase()));
+        for (name, need) in names {
+            let t = escape_keyword(&name);
+            let (jty, prefix) = match need {
+                Need::Default => (format!("Supplier<{t}>"), "def"),
+                Need::Parse if crate::mode::throws() => (format!("Function<String, {t}>"), "parse"),
+                Need::Parse => {
+                    cx.needs_result = true;
+                    let err = Ty::Other("ParseIntError".into()).boxed();
+                    (format!("Function<String, Result<{t}, {err}>>"), "parse")
+                }
+            };
+            let java = cx.declare(&format!("{prefix}_{}", name.to_lowercase()));
             params.push(format!("{jty} {java}"));
-            cx.suppliers.insert(name, java);
+            cx.suppliers.insert((name, need), java);
         }
     }
     let mut generics = generic_param_decls(cx, f.generic_param_list(), f.where_clause());
@@ -3293,6 +3303,9 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
         Ty::Heap(_) => "new PriorityQueue<>()".into(),
         Ty::Option(_) => "Optional.empty()".into(),
         Ty::Adt { java, .. } => format!("{java}.default_()"),
+        Ty::Param(p) if let Some(j) = cx.suppliers.get(&(p.clone(), Need::Default)) => {
+            format!("{j}.get()")
+        }
         Ty::Tuple(ts) if let Some(n) = crate::tuples::named(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| default_value(cx, t)).collect();
             format!("new {}({})", n.name, parts.join(", "))

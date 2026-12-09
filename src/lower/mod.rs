@@ -124,6 +124,8 @@ pub struct Cx<'a, 'db> {
     pub uses_args: bool,
     // No byte-level reads anywhere in the file: stdin is a `BufferedReader` read by lines.
     pub stdin_lines: bool,
+    // No file is opened: a reader typed by a type parameter (`Scanner<R: BufRead>`) is stdin.
+    pub generic_reader_stdin: bool,
     // The array literal being lowered initializes a binding that is only ever read: `List.of`.
     pub read_only_literal: bool,
     // `let x = <init>;` where lowering `init` ends in a fresh local (`?`, `parse`): that local is
@@ -140,8 +142,8 @@ pub struct Cx<'a, 'db> {
     pub builder_params: HashSet<(ra_ap_hir::Function, usize)>,
     pub builder_locals: HashSet<ra_ap_hir::Local<'db>>,
     // Functions needing a `Supplier<T>` per type parameter (`T::default()`), and this method's.
-    pub supplier_fns: HashMap<ra_ap_hir::Function, Vec<String>>,
-    pub suppliers: HashMap<String, String>,
+    pub supplier_fns: HashMap<ra_ap_hir::Function, Vec<(String, generics::Need)>>,
+    pub suppliers: HashMap<(String, generics::Need), String>,
     // Their parameters, while lowering those functions: `*n` is just `n`.
     pub returned_params: HashSet<ra_ap_hir::Local<'db>>,
     // Every identifier in the Rust file: generated names never take one of these.
@@ -303,6 +305,7 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
         macro_lines: None,
         uses_args: false,
         stdin_lines: false,
+        generic_reader_stdin: false,
         read_only_literal: false,
         try_let: None,
         try_let_declared: None,
@@ -349,6 +352,7 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
     };
     report_external_crates(&mut cx, file.syntax());
     cx.stdin_lines = !std_map::io::has_byte_reads(&cx, file.syntax());
+    cx.generic_reader_stdin = !std_map::io::opens_files(&cx, file.syntax());
     if crate::mode::simple() {
         crate::mode::set_throws(true);
         let verdict = throws::eligible(&cx, file.syntax());

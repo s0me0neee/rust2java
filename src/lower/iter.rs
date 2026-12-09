@@ -1511,6 +1511,11 @@ pub fn lower_iter_method(
             "{vs}.subList({vs}.size() - {vs}.size() % {ks}, {vs}.size())"
         )));
     }
+    if name == "take"
+        && let Some(inner) = borrowed_pulled(cx, &recv_ast)
+    {
+        return Some(take_from_pulled(cx, m, &inner, out));
+    }
     if let Some(local) = cx.local_of_path(&recv_ast)
         && let Some(items) = cx.pulled_iters.get(&local).cloned()
     {
@@ -3654,6 +3659,47 @@ pub fn is_unwrapped_next(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
 }
 
 // Methods on an iterator materialized as `ListIterator` (`items` is the backing list).
+// `it.by_ref()` / `&mut it` where `it` is a ListIterator also pulled with next().
+fn borrowed_pulled(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
+    let inner = match strip_parens(e) {
+        ast::Expr::MethodCallExpr(b) if method_name(&b) == "by_ref" => b.receiver()?,
+        ast::Expr::RefExpr(r) if r.mut_token().is_some() => r.expr()?,
+        _ => return None,
+    };
+    let pulled = cx
+        .local_of_path(&inner)
+        .is_some_and(|l| cx.pulled_iters.contains_key(&l))
+        || is_iter_field(cx, &inner)
+        || is_mut_iter_param(cx, &inner);
+    pulled.then_some(inner)
+}
+
+// `it.by_ref().take(n)`: pull up to `n` items now, so `it` keeps the rest.
+fn take_from_pulled(
+    cx: &mut Cx,
+    m: &ast::MethodCallExpr,
+    inner: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    let line = cx.line(m.syntax());
+    let t = item_of(&cx.ty(inner)).boxed();
+    let it = render(&expr::lower_expr(cx, inner, out));
+    let Some(n) = arg_exprs(m).into_iter().next() else {
+        return cx.unsupported(m.syntax(), "`take` without a count");
+    };
+    let n = lower_arg(cx, &n, out);
+    let n = render(&ensure_simple(cx, n, &Ty::Int(Int::Usize), line, out));
+    let taken = cx.fresh("taken");
+    let k = cx.fresh("k");
+    out.push(Stmt::new(
+        line,
+        StmtKind::Raw(format!(
+            "List<{t}> {taken} = new ArrayList<>(); for (int {k} = 0; {k} < {n} && {it}.hasNext(); {k}++) {taken}.add({it}.next());"
+        )),
+    ));
+    Expr::call(Expr::name(taken), "stream", vec![])
+}
+
 fn lower_pulled(
     cx: &mut Cx,
     m: &ast::MethodCallExpr,

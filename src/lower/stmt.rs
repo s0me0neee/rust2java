@@ -528,6 +528,9 @@ fn lower_slot_let(
     let (Some(init), Some(local)) = (l.initializer(), cx.sema.to_def(ip)) else {
         return false;
     };
+    if list_slot_let(cx, &init, ip, out) {
+        return true;
+    }
     // `m.get_mut(&k)?` / `m.get_mut(&k).ok_or(e)?`: the `?` check runs first, then the alias.
     let (outer, call, checked) = match super::strip_parens(&init) {
         ast::Expr::TryExpr(t) => {
@@ -659,6 +662,69 @@ fn lower_slot_let(
     cx.elem_aliases.insert(
         local,
         (render(&map), render(&key), super::ElemAliasKind::Map),
+    );
+    true
+}
+
+// `let q = v.last_mut().unwrap();`: the binding names the list slot, read with `get`, written with
+// `set` (a tuple field write rebuilds the tuple there).
+fn list_slot_let(cx: &mut Cx, init: &ast::Expr, ip: &ast::IdentPat, out: &mut Vec<Stmt>) -> bool {
+    use ast::HasArgList;
+    let Some(local) = cx.sema.to_def(ip) else {
+        return false;
+    };
+    let ast::Expr::MethodCallExpr(outer) = super::strip_parens(init) else {
+        return false;
+    };
+    let Some(ast::Expr::MethodCallExpr(call)) = outer.receiver().map(|r| super::strip_parens(&r))
+    else {
+        return false;
+    };
+    let name = super::iter::method_name(&call);
+    if !matches!(
+        super::iter::method_name(&outer).as_str(),
+        "unwrap" | "expect"
+    ) || !matches!(name.as_str(), "first_mut" | "last_mut" | "get_mut")
+    {
+        return false;
+    }
+    let Some(list_ast) = call.receiver() else {
+        return false;
+    };
+    if !matches!(cx.ty(&list_ast).strip_refs(), Ty::Vec(_)) {
+        return false;
+    }
+    let line = cx.line(init.syntax());
+    let list = super::pat::place(cx, &list_ast, out);
+    let index = match name.as_str() {
+        "first_mut" => Expr::raw("0"),
+        "last_mut" => {
+            let last = Expr::bin(
+                Expr::call(list.clone(), "size", vec![]),
+                "-",
+                Expr::raw("1"),
+            );
+            let index = cx.fresh("index");
+            out.push(Stmt::new(
+                line,
+                StmtKind::Local {
+                    ty: "int".into(),
+                    name: index.clone(),
+                    init: Some(last),
+                },
+            ));
+            Expr::name(index)
+        }
+        _ => match call.arg_list().and_then(|a| a.args().next()) {
+            Some(i) if matches!(cx.ty(&i).strip_refs(), Ty::Int(_)) => {
+                super::pat::place(cx, &i, out)
+            }
+            _ => return false,
+        },
+    };
+    cx.elem_aliases.insert(
+        local,
+        (render(&list), render(&index), super::ElemAliasKind::List),
     );
     true
 }
