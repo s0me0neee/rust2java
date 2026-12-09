@@ -108,9 +108,9 @@ fn default_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
-    for m in body
-        .syntax()
-        .descendants()
+    for m in cx
+        .expanded_descendants(body.syntax())
+        .into_iter()
         .filter_map(ast::MethodCallExpr::cast)
     {
         if !matches!(
@@ -126,7 +126,11 @@ fn default_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
             out.push(p.clone());
         }
     }
-    for p in body.syntax().descendants().filter_map(ast::PathExpr::cast) {
+    for p in cx
+        .expanded_descendants(body.syntax())
+        .into_iter()
+        .filter_map(ast::PathExpr::cast)
+    {
         let Some(path) = p.path() else { continue };
         let text = path.syntax().text().to_string();
         let Some(q) = text
@@ -148,7 +152,7 @@ fn parse_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
-    for n in body.syntax().descendants() {
+    for n in cx.expanded_descendants(body.syntax()) {
         let target = if let Some(m) = ast::MethodCallExpr::cast(n.clone()) {
             if super::iter::method_name(&m) != "parse" {
                 continue;
@@ -180,7 +184,7 @@ fn parse_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
 // call's own type.
 fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty)> {
     let mut out = Vec::new();
-    for n in body.descendants() {
+    for n in cx.expanded_descendants(body) {
         if let Some(c) = ast::CallExpr::cast(n.clone()) {
             let Some(ast::Expr::PathExpr(pe)) = c.expr() else {
                 continue;

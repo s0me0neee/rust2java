@@ -618,6 +618,8 @@ fn ok_pat_inner(p: &ast::Pat) -> Option<ast::Pat> {
 // The Java exception an `Err` of this type travels as.
 pub fn exception_class(cx: &mut Cx, err: &Ty) -> String {
     match err.strip_refs() {
+        // A generic parse may run a user `from_str`, whose error isn't a NumberFormatException.
+        Ty::Other(n) if n.ends_with(" as FromStr>::Err") => "RuntimeException".into(),
         Ty::Other(n) if crate::ty::is_parse_error_name(n) => "NumberFormatException".into(),
         t if is_io_error(t) => {
             cx.import("java.io.*");

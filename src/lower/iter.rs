@@ -1349,6 +1349,17 @@ pub fn lower_iter_let(
                     .parent()
                     .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
                 && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
+        })
+        // `it.by_ref().take(n)` / `(&mut it).take(n)`: an adaptor that leaves the rest in `it`.
+        || descendants.iter().cloned().filter_map(ast::MethodCallExpr::cast).any(|m| {
+            m.receiver().is_some_and(|r| {
+                let inner = match strip_parens(&r) {
+                    ast::Expr::MethodCallExpr(b) if method_name(&b) == "by_ref" => b.receiver(),
+                    ast::Expr::RefExpr(b) if b.mut_token().is_some() => b.expr(),
+                    _ => None,
+                };
+                inner.and_then(|e| cx.local_of_path(&e)) == Some(local)
+            })
         });
     if !pulled {
         return false;
@@ -1844,6 +1855,11 @@ fn lower_source(
             ))
         }
         (Ty::Str, "lines") => Expr::call(recv, "lines", vec![]),
+        (Ty::Param(_), "lines") if super::std_map::io::is_line_stdin(cx, &recv_ast) => {
+            let recv = Expr::raw(format!("((BufferedReader) {})", render(&recv)));
+            let plain = super::std_map::io::plain_lines(cx, m);
+            super::std_map::lines_stream(cx, recv, true, plain)
+        }
         (Ty::Other(_), "lines" | "bytes") if super::std_map::is_reader_source(&recv_ty) => {
             if name == "bytes" {
                 let plain = super::std_map::io::plain_bytes(cx, m);
@@ -3795,11 +3811,16 @@ fn lower_pulled(
             ))
         }
         // These take `&mut self` and leave the rest of the iterator usable afterwards.
-        "nth" | "any" | "all" | "find" | "find_map" | "position" | "try_fold" | "try_for_each"
-        | "by_ref" => cx.unsupported(
-            m.syntax(),
-            &format!("`{name}` on an iterator that is also pulled with next()"),
-        ),
+        // Sequential streams pull only as far as the pipeline needs, like Rust's adaptors.
+        "by_ref" => Expr::raw(format!(
+            "StreamSupport.stream(Spliterators.spliteratorUnknownSize({it}, Spliterator.ORDERED), false)"
+        )),
+        "nth" | "any" | "all" | "find" | "find_map" | "position" | "try_fold" | "try_for_each" => {
+            cx.unsupported(
+                m.syntax(),
+                &format!("`{name}` on an iterator that is also pulled with next()"),
+            )
+        }
         // `chars.as_str()`: the text not yet pulled.
         "as_str" => Expr::raw(format!(
             "{items}.subList({it}.nextIndex(), {items}.size()).stream().map(String::valueOf).collect(Collectors.joining())"

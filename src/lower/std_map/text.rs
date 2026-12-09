@@ -1573,6 +1573,23 @@ pub(super) fn generic_parse(cx: &Cx, target: &Ty, input: Expr) -> Option<Expr> {
 // simple mode, a lambda building the exact Result otherwise.
 pub(crate) fn parser_arg(cx: &mut Cx, ty: &Ty, node: &ra_ap_syntax::SyntaxNode) -> Option<Expr> {
     let ty = ty.strip_refs();
+    // A user `FromStr`: its own `from_str`, throwing in throws mode.
+    if let Ty::Adt { java, .. } = ty {
+        if crate::mode::throws() {
+            return Some(Expr::raw(format!("{java}::from_str")));
+        }
+        let err = Ty::Other("ParseIntError".into()).boxed();
+        if err != "Object" {
+            return None;
+        }
+        let s = cx.fresh_param("s");
+        cx.release_param(&s);
+        let e = cx.fresh_param("e");
+        cx.release_param(&e);
+        return Some(Expr::raw(format!(
+            "{s} -> {java}.from_str({s}).<Object>map_err({e} -> {e})"
+        )));
+    }
     let s = cx.fresh_param("s");
     let line = cx.line(node);
     let mut body = Vec::new();

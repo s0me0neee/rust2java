@@ -1713,7 +1713,9 @@ pub fn lower_std_method(
         (t, "to_string") if t.is_primitive() => {
             Expr::call(Expr::raw("String"), "valueOf", vec![recv])
         }
-        (Ty::Adt { .. } | Ty::Param(_), "to_string") => Expr::call(recv, "toString", vec![]),
+        // A generic value may be a float: Display text, not Java's `2.0`.
+        (Ty::Param(_), "to_string") => super::fmt::display(cx, m.syntax(), recv, recv_ty, out),
+        (Ty::Adt { .. }, "to_string") => Expr::call(recv, "toString", vec![]),
         (Ty::Adt { .. } | Ty::Param(_), "eq") => Expr::call(recv, "equals", args),
         (Ty::Adt { .. } | Ty::Param(_), "ne") => {
             Expr::Unary("!", Box::new(Expr::call(recv, "equals", args)))
