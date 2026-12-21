@@ -88,7 +88,8 @@ fn main() {
     let same = Pt(1, 2) == Pt(1, 2);
     println!("{same} {}", Pt(1, 2) != Pt(2, 1));
 
-    // assert_eq! against an `Err(..)` whose Ok type comes only from the other side
+    // assert_eq!/assert_ne! where one side's type comes only from the other
     assert_eq!(half(3), Err("odd 3".to_string()));
+    assert_ne!(Ok(2), half(4).map(|x| x * 2));
     println!("asserts ok");
 }

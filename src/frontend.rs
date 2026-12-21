@@ -576,11 +576,11 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     }
     if let Some(c) = ty.as_callable(db) {
         let params = c
-            .params()
+            .params(db)
             .iter()
             .map(|p| convert(sema, from, p.ty()))
             .collect();
-        let ret = convert(sema, from, &c.return_type());
+        let ret = convert(sema, from, &c.return_type(db));
         return Ty::Fn {
             params,
             ret: Box::new(ret),

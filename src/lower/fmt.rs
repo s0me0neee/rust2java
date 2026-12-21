@@ -866,14 +866,14 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
                 && n.as_str() == name
                 && let ScopeDef::Local(l) = def
             {
-                found = Some((l, cx.cells.contains(&l)));
+                found = Some((l.ty(cx.db), cx.cells.contains(&l)));
             }
         });
     }
     let java = cx.lookup(name);
     match found {
-        Some((l, is_cell)) => {
-            if super::std_map::ptr::cell_value_type(cx, &l.ty(cx.db)) {
+        Some((t, is_cell)) => {
+            if super::std_map::ptr::cell_value_type(cx, &t) {
                 cx.unsupported(node, "Debug/Display of a `Cell`/`RefCell` value");
             }
             let e = if is_cell {
@@ -881,7 +881,7 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
             } else {
                 Expr::name(java)
             };
-            (e, cx.local_ty(l))
+            (e, cx.convert(&t))
         }
         None => (Expr::name(java), Ty::Other("?".into())),
     }
