@@ -237,12 +237,73 @@ pub(crate) fn key_comparator(cx: &mut Cx, body: &ast::Expr, ty: &Ty) -> Option<S
     }
 }
 
+// The order a type spells out, with its `Reverse<..>` wrappers, as `key_comparator` does for values.
+pub(crate) fn type_comparator(cx: &mut Cx, t: &ast::Type, ty: &Ty) -> Option<String> {
+    match t {
+        ast::Type::ParenType(p) => type_comparator(cx, &p.ty()?, ty),
+        ast::Type::PathType(_) if generic_arg(t, "Reverse").is_some() => {
+            let inner = generic_arg(t, "Reverse")?;
+            Some(reversed_comparator(type_comparator(cx, &inner, ty)))
+        }
+        ast::Type::TupleType(tt) => match ty.strip_refs() {
+            Ty::Tuple(fields) if tt.fields().count() == fields.len() && fields.len() >= 2 => {
+                let cmps = tt
+                    .fields()
+                    .zip(fields.iter())
+                    .map(|(e, f)| type_comparator(cx, &e, f))
+                    .collect();
+                Some(tuple_comparator(cx, ty, cmps))
+            }
+            _ => ord_comparator(cx, ty),
+        },
+        _ => ord_comparator(cx, ty),
+    }
+}
+
+// `T` of a written `Name<T>` type.
+pub(crate) fn generic_arg(t: &ast::Type, name: &str) -> Option<ast::Type> {
+    use ra_ap_syntax::ast::HasGenericArgs;
+    let ast::Type::PathType(p) = t else { return None };
+    let seg = p.path()?.segment()?;
+    if seg.name_ref()?.text() != name {
+        return None;
+    }
+    match seg.generic_arg_list()?.generic_args().next()? {
+        ast::GenericArg::TypeArg(a) => a.ty(),
+        _ => None,
+    }
+}
+
 pub(crate) fn reversed_comparator(cmp: Option<String>) -> String {
     match cmp {
         None => "Comparator.reverseOrder()".into(),
+        Some(c) if c == "Comparator.reverseOrder()" => "Comparator.naturalOrder()".into(),
+        Some(c) if c.starts_with("Comparator.") && c.ends_with(".reversed()") => {
+            c.trim_end_matches(".reversed()").to_string()
+        }
+        Some(c) if unwrap_call(&c, "Collections.reverseOrder(").is_some() => {
+            unwrap_call(&c, "Collections.reverseOrder(").unwrap_or_default().to_string()
+        }
         Some(c) if c.starts_with("Comparator.") => format!("{c}.reversed()"),
         Some(c) => format!("Collections.reverseOrder({c})"),
     }
+}
+
+// The argument of `c` when all of `c` is one `prefix...)` call.
+fn unwrap_call<'a>(c: &'a str, prefix: &str) -> Option<&'a str> {
+    let inner = c.strip_prefix(prefix)?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for ch in inner.chars() {
+        depth += match ch {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0).then_some(inner)
 }
 
 pub(crate) fn clone_list(cx: &mut Cx, value: Expr, elem: &Ty) -> Expr {
@@ -1288,6 +1349,25 @@ pub(super) fn lower_vec_method(
             );
             Some(Expr::name(tail))
         }
+        "swap_remove" => {
+            let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
+            let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let (ps, ns) = (render(&p), render(&n));
+            let removed = push_local(
+                cx,
+                line,
+                elem.boxed(),
+                Some(Expr::raw(format!("{ps}.get({ns})"))),
+                out,
+                "removed",
+            );
+            push_raw(
+                out,
+                line,
+                format!("{ps}.set({ns}, {ps}.getLast()); {ps}.removeLast();"),
+            );
+            Some(Expr::name(removed))
+        }
         "truncate" => {
             let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
@@ -2295,6 +2375,24 @@ pub(super) fn lower_set_method(
             ty: if ordered { "TreeSet<>" } else { "HashSet<>" }.into(),
             args: vec![recv],
         }),
+        "split_off" if ordered => {
+            let set_ty = Ty::Set {
+                ordered,
+                t: Box::new(elem.clone()),
+            };
+            let s = render(&simple(cx, recv, &set_ty, line, out));
+            let k = render(&simple(cx, b0, elem, line, out));
+            let tail = push_local(
+                cx,
+                line,
+                format!("TreeSet<{}>", elem.boxed()),
+                Some(Expr::raw(format!("new TreeSet<>({s}.tailSet({k}, true))"))),
+                out,
+                "tail",
+            );
+            push_raw(out, line, format!("{s}.tailSet({k}, true).clear();"));
+            Some(Expr::name(tail))
+        }
         _ => {
             let _ = (elem, line, out);
             None
@@ -2316,7 +2414,7 @@ pub(super) fn lower_deque_method(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
-    let _ = (cx, ret, line, out);
+    let _ = ret;
     let b0 = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
     let opt_nullable = |f: &str| {
         Expr::call(
@@ -2353,6 +2451,35 @@ pub(super) fn lower_deque_method(
             ty: "ArrayDeque<>".into(),
             args: vec![recv],
         }),
+        "retain" => Some(Expr::call(recv, "removeIf", vec![negate_lambda(b0)])),
+        // ArrayDeque has no rotate: move n elements from one end to the other.
+        "rotate_left" | "rotate_right" => {
+            if cx.lambda_depth > 0 {
+                return Some(cx.unsupported(m.syntax(), "deque rotation inside a closure"));
+            }
+            let d = render(&simple(
+                cx,
+                recv,
+                &Ty::Deque(Box::new(_elem.clone())),
+                line,
+                out,
+            ));
+            let n = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
+            let k = cx.fresh("k");
+            let (to, from) = if name == "rotate_left" {
+                ("addLast", "pollFirst")
+            } else {
+                ("addFirst", "pollLast")
+            };
+            push_raw(
+                out,
+                line,
+                format!(
+                    "if ({n} > {d}.size()) throw new IndexOutOfBoundsException(); for (int {k} = 0; {k} < {n}; {k}++) {d}.{to}({d}.{from}());"
+                ),
+            );
+            Some(Expr::raw("null"))
+        }
         "iter" | "into_iter" => Some(Expr::call(recv, "stream", vec![])),
         _ => {
             let _ = m;
@@ -2470,7 +2597,9 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
     };
     let factory = if let Some(t) = cell_elem {
         (factory.0, format!("<{t}>{}", factory.1))
-    } else if elem_ty.boxed().contains('<') && items.iter().any(untyped_empty) {
+    } else if elem_ty.boxed().contains('<')
+        && (items.iter().any(untyped_empty) || mixed_diamonds(&items))
+    {
         (factory.0, format!("<{}>{}", elem_ty.boxed(), factory.1))
     } else {
         factory
@@ -2483,6 +2612,16 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         ty: "ArrayList<>".into(),
         args: vec![list],
     }
+}
+
+// `List.of(new Ok<>(1), new Err<>("e"))` infers an intersection type, not `Result`.
+fn mixed_diamonds(items: &[Expr]) -> bool {
+    let ty = |e: &Expr| match e {
+        Expr::New { ty, .. } => Some(ty.clone()),
+        _ => None,
+    };
+    items.iter().any(|e| ty(e).is_some_and(|t| t.ends_with("<>")))
+        && items.iter().any(|e| ty(e) != ty(&items[0]))
 }
 
 // `[x; n]` / `vec![x; n]`.
@@ -2758,11 +2897,16 @@ fn binary_search_loop(
     };
     let cmp = match key {
         // Simple mode has no comparator for ints: a primitive key compares statically.
-        Some((k, kty)) if crate::mode::simple() && kty.strip_refs().is_primitive() => Expr::call(
-            Expr::raw(kty.strip_refs().boxed()),
-            "compare",
-            vec![applied, k],
-        ),
+        Some((k, kty))
+            if kty.strip_refs().is_primitive()
+                && (crate::mode::simple() || ord_comparator(cx, kty.strip_refs()).is_none()) =>
+        {
+            Expr::call(
+                Expr::raw(kty.strip_refs().boxed()),
+                "compare",
+                vec![applied, k],
+            )
+        }
         Some((k, kty)) => ord_compare(cx, &kty, applied, k),
         None => applied,
     };

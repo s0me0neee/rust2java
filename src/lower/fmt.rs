@@ -394,7 +394,11 @@ fn printf_conv(
         flags.push('0');
     }
     let mut segs = vec![Expr::str_lit(&flags)];
-    segs.extend(width);
+    // Java reads a width of 0 as the `0` flag, so a runtime 0 leaves the width out.
+    segs.extend(width.map(|w| match &w {
+        _ if crate::emit::render_expr(&w).parse::<u32>().is_ok() => w,
+        _ => Expr::raw(format!("({0} == 0 ? \"\" : {0})", crate::emit::render_expr(&w))),
+    }));
     if let Some(p) = precision {
         segs.push(Expr::str_lit("."));
         segs.push(p);
@@ -862,14 +866,14 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
                 && n.as_str() == name
                 && let ScopeDef::Local(l) = def
             {
-                found = Some((l.ty(cx.db), cx.cells.contains(&l)));
+                found = Some((l, cx.cells.contains(&l)));
             }
         });
     }
     let java = cx.lookup(name);
     match found {
-        Some((t, is_cell)) => {
-            if super::std_map::ptr::cell_value_type(cx, &t) {
+        Some((l, is_cell)) => {
+            if super::std_map::ptr::cell_value_type(cx, &l.ty(cx.db)) {
                 cx.unsupported(node, "Debug/Display of a `Cell`/`RefCell` value");
             }
             let e = if is_cell {
@@ -877,7 +881,7 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
             } else {
                 Expr::name(java)
             };
-            (e, cx.convert(&t))
+            (e, cx.local_ty(l))
         }
         None => (Expr::name(java), Ty::Other("?".into())),
     }

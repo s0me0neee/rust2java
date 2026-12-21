@@ -80,7 +80,7 @@ Line-aware printer → .java files + lines.json
 
 - **Version.** Pin every `ra_ap_*` crate to the same exact version (`=0.0.N`), choosing a release from after Rust 1.95 so the parser and type checker understand 1.95+ syntax (let chains and edition 2024 rules). Bump the pin deliberately whenever newer Rust syntax needs to be supported.
 - **Isolation.** Only `src/frontend/` imports `ra_ap_*`. It exposes a façade (`ty_of`, `method_target`, `path_target`, `line_of`, `expand`, …), so an upgrade touches one module.
-- **Unknown types.** If the frontend reports `{unknown}`, emit a diagnostic and stop. Never guess.
+- **Unknown types.** If the frontend reports `{unknown}`, emit a diagnostic and stop. Never guess. One exception is a fact, not a guess: a comparison or `&&`/`||` (and a local bound to one) is `bool`. Rust 1.102 nightly renamed `PartialEq`'s lang item from `eq` to `partial_eq`; ra_ap 0.0.358 still looks up `eq`, so against a 1.102 sysroot every overloaded `==` is untyped. ra_ap 0.0.373 handles the rename.
 
 ### 3.2 JIR (Java IR)
 
@@ -170,7 +170,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 | `HashMap`/`HashSet` | `HashMap`/`HashSet` |
 | `BTreeMap`/`BTreeSet` | `TreeMap`/`TreeSet` |
 | `VecDeque<T>` | `ArrayDeque<T>` |
-| `BinaryHeap<T>` | `PriorityQueue<T>(Comparator.reverseOrder())`; for `BinaryHeap<Reverse<T>>`, natural order with the `Reverse` wrapper dropped |
+| `BinaryHeap<T>` | `PriorityQueue<T>(Comparator.reverseOrder())`; for `BinaryHeap<Reverse<T>>`, natural order with the `Reverse` wrapper dropped. A `Reverse` inside a tuple (`(usize, Reverse<&str>)`, from the let type or the mapped value) reverses that field's comparator. |
 | `Option<T>` | `Optional<T>` |
 | `Result<T, E>` | generated `Result<T, E>`: a sealed interface with records `Ok(T value)` and `Err(E error)` (§13). Java has no equivalent. |
 | pairs `(A, B)` | `Map.Entry<A, B>`, built with `Map.entry(a, b)`. `t.0` and `t.1` become `getKey()` and `getValue()`. This also lines up with map iteration, which already yields entries. |
@@ -481,6 +481,7 @@ Iterator chains become `java.util.stream` pipelines. Both are lazy and process o
 | `insert`, `remove`, `swap`, `clear`, `truncate`, `extend`, `retain`, `dedup` | `add(i, x)`, `remove(i)`, `Collections.swap`, `clear`, `subList(n, size).clear()`, `addAll`, `removeIf(x -> !p)`, `for (int i = v.size() - 1; i > 0; i--) if (v.get(i).equals(v.get(i - 1))) v.remove(i);` |
 | `contains`, `sort`, `sort_by`, `sort_by_key`, `sort_unstable`, `reverse` | `contains`, `v.sort(null)`, `v.sort(c)`, `v.sort(Comparator.comparing(f))`, `v.sort(null)`, `Collections.reverse` |
 | `binary_search` | `Collections.binarySearch` mapped to `Result` (a negative result `-(i+1)` → `Err(i)`) |
+| `swap_remove(i)` | `T removed = v.get(i); v.set(i, v.getLast()); v.removeLast();` |
 | `&v[a..b]`, `split_at` | `v.subList(a, b)`, two `subList` calls |
 | `m.insert(k, v)`, `m.get(&k)`, `m.remove(&k)` | `put`, `Optional.ofNullable(m.get(k))`, `Optional.ofNullable(m.remove(k))`. When the result is unused, the bare call is emitted. |
 | `contains_key`, `keys`, `values`, `len`, `iter()` | `containsKey`, `keySet().stream()`, `values().stream()`, `size()`, `entrySet().stream()` (entries are already the pair type) |
@@ -488,7 +489,9 @@ Iterator chains become `java.util.stream` pipelines. Both are lazy and process o
 | `m.entry(k).or_insert_with(Vec::new).push(x)` | `m.computeIfAbsent(k, __ -> new ArrayList<>()).add(x);` |
 | `m.entry(k).or_insert(v)` | `m.putIfAbsent(k, v); m.get(k)` |
 | `HashSet` `insert`, `contains`, `remove`, `union`, `intersection` | `add` (returns boolean, same as Rust), `contains`, `remove`, stream `filter`/`concat` |
-| `VecDeque` `push_back`, `push_front`, `pop_front`, `pop_back`, `front`, `back` | `addLast`, `addFirst`, `Optional.ofNullable(pollFirst())`, `Optional.ofNullable(pollLast())`, `Optional.ofNullable(peekFirst())`, `Optional.ofNullable(peekLast())`. `dq[i]` → `dq.stream().skip(i).findFirst().orElseThrow()` |
+| `&a & &b`, `&a \| &b`, `&a - &b`, `&a ^ &b` on sets | the same stream `filter`/`concat`, collected into a new `HashSet`/`TreeSet` |
+| `BTreeMap`/`BTreeSet` `range(a..b)`, `range((Excluded(a), Unbounded))`, `split_off(&k)` | `subMap`/`tailMap`/`headMap` (`subSet`/…) with each bound's inclusive flag; `new TreeSet<>(s.tailSet(k, true))` then `s.tailSet(k, true).clear()` |
+| `VecDeque` `push_back`, `push_front`, `pop_front`, `pop_back`, `front`, `back` | `addLast`, `addFirst`, `Optional.ofNullable(pollFirst())`, `Optional.ofNullable(pollLast())`, `Optional.ofNullable(peekFirst())`, `Optional.ofNullable(peekLast())`. `dq[i]` → `dq.stream().skip(i).findFirst().orElseThrow()`. `retain` is `removeIf`; `rotate_left(n)` moves n elements with `addLast(pollFirst())`. |
 | `BinaryHeap` `push`, `pop`, `peek` | `add`, `Optional.ofNullable(poll())`, `Optional.ofNullable(peek())` |
 
 ---
@@ -645,7 +648,7 @@ New lowering code should only be needed for structural constructs.
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 103 AoC / Exercism / Codeforces-style / generated / application programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 101/103 in exact mode; 101/103 in simple mode (32 print `{:?}` text or Java's parse error text differently). The other 2 are reported as unsupported: `app_tree_parent` (`Weak` parent links), `app_units` (associated consts through a type parameter with no value).
+The sample is `tests/corpus/`: 115 AoC / Exercism / Codeforces-style / generated / application / std-library programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 113/115 in exact mode; 113/115 in simple mode (42 print `{:?}` text, Java's parse error text or unsigned values differently). The other 2 are reported as unsupported: `app_tree_parent` (`Weak` parent links), `app_units` (associated consts through a type parameter with no value).
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.

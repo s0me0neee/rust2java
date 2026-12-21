@@ -804,6 +804,34 @@ pub(super) fn lower_str_method(
             );
             return Some(Expr::name(n));
         }
+        "remove" => {
+            let p = expr::lower_expr(cx, recv_ast, out);
+            let i = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let (ps, is) = (render(&p), render(&i));
+            let c = push_local(
+                cx,
+                line,
+                "char".into(),
+                Some(Expr::raw(format!("{ps}.charAt({is})"))),
+                out,
+                "removed",
+            );
+            push_raw(
+                out,
+                line,
+                format!("{ps} = {ps}.substring(0, {is}) + {ps}.substring({is} + 1);"),
+            );
+            return Some(Expr::name(c));
+        }
+        "retain" => {
+            let c = cx.fresh("c");
+            let kept = Expr::raw(format!(
+                "{}.chars().mapToObj({c} -> (char) {c}).filter({}).map(String::valueOf).collect(Collectors.joining())",
+                render(&recv),
+                render(&b0)
+            ));
+            return Some(expr::place_assign(cx, recv_ast, "=", kept, out));
+        }
         "extend" => {
             let stream = match arg0_ty.strip_refs() {
                 Ty::Iter(_) => b0,

@@ -442,18 +442,25 @@ fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt
         if args.len() != 2 {
             return cx.unsupported(mc.syntax(), "assert comparison arguments");
         }
+        // r-a may leave one side partly untyped (`Err(e)` against a `Result<i128, E>`); both sides share a type.
+        let unknown = |t: &Ty| format!("{t:?}").contains("{unknown}");
+        let (mut left_ty, mut right_ty) = (cx.ty(&args[0]), cx.ty(&args[1]));
+        if unknown(&left_ty) && !unknown(&right_ty) {
+            left_ty = right_ty.clone();
+        } else if unknown(&right_ty) && !unknown(&left_ty) {
+            right_ty = left_ty.clone();
+        }
         let mut values = Vec::new();
-        for arg in &args {
+        for (arg, ty) in args.iter().zip([&left_ty, &right_ty]) {
             let value = expr::lower_expr(cx, arg, out);
             let temp = cx.fresh("assert_value");
-            let ty = cx.ty(arg);
             out.push(Stmt::new(
                 line,
                 StmtKind::Local {
                     ty: if matches!(ty.strip_refs(), Ty::Unit) {
                         "Void".into()
                     } else {
-                        super::stmt::decl_type(&ty)
+                        super::stmt::decl_type(ty)
                     },
                     name: temp.clone(),
                     init: Some(value),
@@ -461,8 +468,6 @@ fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt
             ));
             values.push(Expr::name(temp));
         }
-        let left_ty = cx.ty(&args[0]);
-        let right_ty = cx.ty(&args[1]);
         if !fmt::debug_supported(&left_ty) || !fmt::debug_supported(&right_ty) {
             return cx.unsupported(mc.syntax(), "assert comparison Debug type");
         }

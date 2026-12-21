@@ -511,18 +511,20 @@ impl<'a, 'db> Cx<'a, 'db> {
 
     // Type of an expression before implicit coercions.
     pub fn ty(&self, e: &ast::Expr) -> Ty {
-        match self.sema.type_of_expr(e) {
+        let t = match self.sema.type_of_expr(e) {
             Some(info) => self.convert(&info.original),
             None => Ty::Other("{unknown}".into()),
-        }
+        };
+        self.known_or_bool(t, e)
     }
 
     // Type after coercions (what the surrounding context receives).
     pub fn adjusted_ty(&self, e: &ast::Expr) -> Ty {
-        match self.sema.type_of_expr(e) {
+        let t = match self.sema.type_of_expr(e) {
             Some(info) => self.convert(&info.adjusted()),
             None => Ty::Other("{unknown}".into()),
-        }
+        };
+        self.known_or_bool(t, e)
     }
 
     pub fn pat_ty(&self, p: &ast::Pat) -> Ty {
@@ -585,6 +587,29 @@ impl<'a, 'db> Cx<'a, 'db> {
         self.cell_handles.clear();
         self.pulled_iters.clear();
         self.elem_aliases.clear();
+    }
+
+    // r-a leaves `==` on a derived `PartialEq` struct untyped; a comparison is always `bool`.
+    fn known_or_bool(&self, t: Ty, e: &ast::Expr) -> Ty {
+        if !is_unknown(&t) {
+            return t;
+        }
+        match self.local_of_path(e) {
+            Some(l) => self.local_ty(l),
+            None if is_comparison(e) => Ty::Bool,
+            None => t,
+        }
+    }
+
+    // A local's type; one bound to an untyped comparison is `bool`.
+    pub fn local_ty(&self, l: ra_ap_hir::Local<'db>) -> Ty {
+        let t = self.convert(&l.ty(self.db));
+        let cmp_init = l
+            .primary_source(self.db)
+            .into_ident_pat()
+            .and_then(|ip| ast::LetStmt::cast(ip.syntax().parent()?)?.initializer())
+            .is_some_and(|init| is_comparison(&init));
+        if is_unknown(&t) && cmp_init { Ty::Bool } else { t }
     }
 
     pub fn local_of_path(&self, e: &ast::Expr) -> Option<ra_ap_hir::Local<'db>> {
@@ -1518,4 +1543,15 @@ pub fn escape_keyword(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+fn is_unknown(t: &Ty) -> bool {
+    matches!(t, Ty::Other(n) if n == "{unknown}")
+}
+
+fn is_comparison(e: &ast::Expr) -> bool {
+    matches!(strip_parens(e), ast::Expr::BinExpr(b) if matches!(
+        b.op_kind(),
+        Some(ast::BinaryOp::CmpOp(_) | ast::BinaryOp::LogicOp(_))
+    ))
 }

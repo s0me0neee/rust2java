@@ -677,7 +677,22 @@ pub(super) fn lower_result_method(
             "expect_err",
             vec![b0, debug_lambda(cx, &ok_ty, "ok_value")],
         )),
-        "map" | "map_err" | "and_then" | "or_else" => Some(Expr::call(recv, name, vec![b0])),
+        // `x.or_else(e -> new Ok<>(0))` leaves the new error type to Java's inference, which picks Object.
+        "and_then" | "or_else" => {
+            let (unbound, new_ty) = match (name, ret.strip_refs()) {
+                ("and_then", Ty::Result(ok, _)) => ("new Err<>(", ok),
+                (_, Ty::Result(_, err)) => ("new Ok<>(", err),
+                _ => return Some(Expr::call(recv, name, vec![b0])),
+            };
+            let witness = render(&b0).contains(unbound) && new_ty.is_nameable();
+            let method = if witness {
+                format!("<{}>{name}", new_ty.boxed())
+            } else {
+                name.to_string()
+            };
+            Some(Expr::call(recv, &method, vec![b0]))
+        }
+        "map" | "map_err" => Some(Expr::call(recv, name, vec![b0])),
         "unwrap_or" => Some(Expr::call(recv, "unwrap_or", vec![b0])),
         "unwrap_or_else" => Some(Expr::call(recv, "unwrap_or_else", vec![b0])),
         // `map_or(d, f)` / `map_or_else(fe, f)`: map the Ok value, then fall back on Err.

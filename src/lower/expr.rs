@@ -489,6 +489,26 @@ fn const_param_value(cx: &mut Cx, p: &ast::PathExpr, name: &str) -> Option<Expr>
 // `a + b` on a generic `T` holding a boxed number.
 const GENERIC_ARITH: &str = include_str!("../support/helpers/generic_arith.java");
 
+// `&a & &b`, `|`, `-`, `^` on sets build a new set, like Rust's operator impls.
+fn set_op(cx: &mut Cx, b: &ast::BinExpr, a: ast::ArithOp, ordered: bool, t: &Ty, l: Expr, r: Expr) -> Expr {
+    let new = match ordered.then(|| std_map::coll::ord_comparator(cx, t)).flatten() {
+        Some(cmp) => format!("() -> new TreeSet<>({cmp})"),
+        None if ordered => "TreeSet::new".into(),
+        None => "HashSet::new".into(),
+    };
+    let (ls, rs) = (crate::emit::render_expr(&l), crate::emit::render_expr(&r));
+    let stream = match a {
+        ast::ArithOp::BitAnd => format!("{ls}.stream().filter({rs}::contains)"),
+        ast::ArithOp::BitOr => format!("Stream.concat({ls}.stream(), {rs}.stream())"),
+        ast::ArithOp::Sub => format!("{ls}.stream().filter(Predicate.not({rs}::contains))"),
+        ast::ArithOp::BitXor if matches!((&l, &r), (Expr::Name(_), Expr::Name(_))) => format!(
+            "Stream.concat({ls}.stream().filter(Predicate.not({rs}::contains)), {rs}.stream().filter(Predicate.not({ls}::contains)))"
+        ),
+        _ => return cx.unsupported(b.syntax(), "this operator on sets"),
+    };
+    Expr::raw(format!("{stream}.collect(Collectors.toCollection({new}))"))
+}
+
 fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
     use ast::{BinaryOp, CmpOp, LogicOp};
     let (Some(lhs), Some(rhs), Some(op)) = (b.lhs(), b.rhs(), b.op_kind()) else {
@@ -589,6 +609,9 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             }
             if is_duration(&lt) {
                 return duration_op(cx, a, l, r, b.syntax());
+            }
+            if let Ty::Set { ordered, t } = lt.strip_refs() {
+                return set_op(cx, b, a, *ordered, t, l, r);
             }
             if matches!(rt.strip_refs(), Ty::Adt { .. }) {
                 // `impl Mul<V2> for f64` would need a free function; keep it explicit.
@@ -1411,6 +1434,16 @@ pub(super) fn erased_wrapper(cx: &Cx, e: &ast::Expr) -> Option<&'static str> {
 
 // A closure's own parameter (`take_if(|x| *x > 10)`), or a never-written binding out of a call's
 // result (`let (_, mid, _) = v.select_nth_unstable(i)`): it holds the value, so reads are fine.
+// A pattern's `&mut` binding nothing writes through holds the value itself; borrows keep it current.
+fn read_only_binding(cx: &Cx, e: &ast::Expr) -> bool {
+    cx.local_of_path(e)
+        .and_then(|l| l.primary_source(cx.db).into_ident_pat())
+        .is_some_and(|ip| {
+            ip.syntax().parent().is_some_and(|p| !ast::LetStmt::can_cast(p.kind()))
+                && !super::stmt::written_through(cx, &ip)
+        })
+}
+
 fn closure_param(cx: &Cx, e: &ast::Expr) -> bool {
     let Some(ip) = cx
         .local_of_path(e)
@@ -1531,6 +1564,7 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
                 && (t.is_primitive() || t.is_str())
                 && !is_call_result(&inner)
                 && !resolved(cx)
+                && !read_only_binding(cx, &inner)
             {
                 return cx.unsupported(p.syntax(), "deref of a `&mut` primitive/String (cell)");
             }

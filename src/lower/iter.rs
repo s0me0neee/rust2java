@@ -3507,19 +3507,34 @@ fn lower_collect(
         }
         Ty::Deque(_) => collect("Collectors.toCollection(ArrayDeque::new)".into()),
         Ty::Heap(t) => {
-            // `Reverse` is erased from the type; a min-heap shows in the source text.
-            let reverse = m.syntax().text().to_string().contains("Reverse")
-                || m.syntax()
-                    .ancestors()
-                    .find_map(ast::LetStmt::cast)
-                    .and_then(|l| l.ty())
-                    .is_some_and(|t| t.syntax().text().to_string().contains("Reverse"));
-            let natural = super::std_map::coll::ord_comparator(cx, t);
-            let cmp = if reverse {
-                natural.unwrap_or_else(|| "Comparator.naturalOrder()".into())
-            } else {
-                super::std_map::coll::reversed_comparator(natural)
+            // `Reverse` is erased from the type: its place shows in the let type or the mapped value.
+            let let_elem = m
+                .syntax()
+                .ancestors()
+                .find_map(ast::LetStmt::cast)
+                .and_then(|l| l.ty())
+                .and_then(|ty| super::std_map::coll::generic_arg(&ty, "BinaryHeap"));
+            let mapped = match m.receiver().map(|r| strip_parens(&r)) {
+                Some(ast::Expr::MethodCallExpr(r)) if method_name(&r) == "map" => {
+                    match arg_exprs(&r).first().map(strip_parens) {
+                        Some(ast::Expr::ClosureExpr(c)) => c.body(),
+                        _ => None,
+                    }
+                }
+                _ => None,
             };
+            let order = if let Some(e) = let_elem {
+                super::std_map::coll::type_comparator(cx, &e, t)
+            } else if let Some(body) = mapped {
+                super::std_map::coll::key_comparator(cx, &body, t)
+            } else if m.syntax().text().to_string().contains("Reverse") {
+                Some(super::std_map::coll::reversed_comparator(
+                    super::std_map::coll::ord_comparator(cx, t),
+                ))
+            } else {
+                super::std_map::coll::ord_comparator(cx, t)
+            };
+            let cmp = super::std_map::coll::reversed_comparator(order);
             // Explicit element type: `reverseOrder()` gives the diamond nothing to infer from.
             collect(format!(
                 "Collectors.toCollection(() -> new PriorityQueue<{}>({cmp}))",
@@ -3851,23 +3866,59 @@ fn ordered_range_view(
 ) -> Option<Expr> {
     use ast::RangeItem;
     let args = arg_exprs(m);
-    let Some(ast::Expr::RangeExpr(range)) = args.first().map(strip_parens) else {
-        return None;
+    let (start, end) = match args.first().map(strip_parens) {
+        Some(ast::Expr::RangeExpr(range)) => {
+            let incl = range.op_kind() == Some(ast::RangeOp::Inclusive);
+            let start = range.start().map(|e| (lower_arg(cx, &e, out), true));
+            let end = range.end().map(|e| (lower_arg(cx, &e, out), incl));
+            (start, end)
+        }
+        // `(Bound, Bound)` pairs: `Unbounded` is None, otherwise the key and whether it is included.
+        Some(ast::Expr::TupleExpr(t)) if t.fields().count() == 2 => {
+            let mut bounds = Vec::new();
+            for f in t.fields() {
+                bounds.push(bound_arg(cx, &f, out)?);
+            }
+            let end = bounds.pop()?;
+            (bounds.pop()?, end)
+        }
+        _ => return None,
     };
-    let start = range.start().map(|e| lower_arg(cx, &e, out));
-    let end = range.end().map(|e| lower_arg(cx, &e, out));
-    let inclusive = Expr::raw((range.op_kind() == Some(ast::RangeOp::Inclusive)).to_string());
     let (sub, tail, head) = if is_map {
         ("subMap", "tailMap", "headMap")
     } else {
         ("subSet", "tailSet", "headSet")
     };
+    let flag = |b: bool| Expr::raw(b.to_string());
     Some(match (start, end) {
-        (Some(start), Some(end)) => {
-            Expr::call(recv, sub, vec![start, Expr::raw("true"), end, inclusive])
+        (Some((start, si)), Some((end, ei))) => {
+            Expr::call(recv, sub, vec![start, flag(si), end, flag(ei)])
         }
-        (Some(start), None) => Expr::call(recv, tail, vec![start, Expr::raw("true")]),
-        (None, Some(end)) => Expr::call(recv, head, vec![end, inclusive]),
+        (Some((start, si)), None) => Expr::call(recv, tail, vec![start, flag(si)]),
+        (None, Some((end, ei))) => Expr::call(recv, head, vec![end, flag(ei)]),
         (None, None) => recv,
     })
+}
+
+fn bound_arg(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Option<(Expr, bool)>> {
+    let last = |p: Option<ast::Path>| {
+        p.and_then(|p| p.segment())
+            .map(|s| s.syntax().text().to_string())
+    };
+    match strip_parens(e) {
+        ast::Expr::PathExpr(p) if last(p.path()).as_deref() == Some("Unbounded") => Some(None),
+        ast::Expr::CallExpr(c) => {
+            let ast::Expr::PathExpr(f) = c.expr()? else {
+                return None;
+            };
+            let included = match last(f.path()).as_deref()? {
+                "Included" => true,
+                "Excluded" => false,
+                _ => return None,
+            };
+            let arg = c.arg_list()?.args().next()?;
+            Some(Some((lower_arg(cx, &arg, out), included)))
+        }
+        _ => None,
+    }
 }
