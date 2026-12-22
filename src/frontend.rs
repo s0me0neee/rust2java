@@ -526,6 +526,8 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
         ) {
             match name.as_str() {
                 "String" => return Ty::Str,
+                // Paths are their text (`std::path::Display` too).
+                "PathBuf" | "Path" | "OsString" | "OsStr" | "Display" => return Ty::Str,
                 "Vec" => return Ty::Vec(arg(0)),
                 "HashMap" => {
                     return Ty::Map {
@@ -591,8 +593,17 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     {
         return Ty::Iter(Box::new(convert(sema, from, &item)));
     }
-    Ty::Other(
-        ty.display(db, from.krate(db).to_display_target(db))
-            .to_string(),
-    )
+    let text = ty
+        .display(db, from.krate(db).to_display_target(db))
+        .to_string();
+    // `Self::Out` inside a crate trait is the interface's type parameter `Out`.
+    if ty
+        .as_associated_type_parent_trait(db)
+        .is_some_and(|tr| tr.module(db).krate(db).origin(db).is_local())
+        && (text.starts_with("Self::") || text.starts_with("<Self as "))
+        && let Some(name) = text.rsplit("::").next()
+    {
+        return Ty::Param(name.to_string());
+    }
+    Ty::Other(text)
 }

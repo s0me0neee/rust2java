@@ -1,12 +1,14 @@
 // `T::default()` and `s.parse::<T>()` have no Java spelling: no static call on a type variable. A
 // function that needs one takes a `Supplier<T>` / parser per type parameter, and its callers pass
 // it down (a `() -> 0` literal where the type is concrete), so this pre-pass decides which
-// functions need which.
+// functions need which. A trait's associated consts are instance methods in Java, so `U::NAME`
+// needs a `U` value: a witness (a unit struct's `INSTANCE`) passed the same way, or carried in a
+// `PhantomData<U>` field.
 
 use std::collections::HashMap;
 
-use ra_ap_hir::{Function, ModuleDef, PathResolution};
-use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasArgList, ast::HasGenericParams};
+use ra_ap_hir::{AsAssocItem, Function, ModuleDef, PathResolution};
+use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasArgList, ast::HasGenericParams, ast::HasName};
 
 use super::Cx;
 use crate::jir::Expr;
@@ -16,6 +18,7 @@ use crate::ty::Ty;
 pub enum Need {
     Default,
     Parse,
+    Witness,
 }
 
 pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
@@ -35,6 +38,11 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                 parse_params(cx, &params, f)
                     .into_iter()
                     .map(|n| (n, Need::Parse)),
+            )
+            .chain(
+                witness_params(cx, &params, f)
+                    .into_iter()
+                    .map(|n| (n, Need::Witness)),
             );
         for n in found {
             let slot = need.entry(*def).or_default();
@@ -49,17 +57,29 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
         for (def, f) in &fns {
             let mine = type_params(f);
             let Some(body) = f.body() else { continue };
-            for (callee, arg_tys, ret) in calls(cx, body.syntax()) {
+            for (callee, arg_tys, ret, node) in calls(cx, body.syntax()) {
                 let Some(theirs) = need.get(&callee).cloned() else {
                     continue;
                 };
                 let subst = substitute(cx, callee, &arg_tys, &ret);
                 for (name, kind) in theirs {
-                    let Some(Ty::Param(to)) = subst.get(&name).map(|t| t.strip_refs().clone())
-                    else {
+                    // A witness's type is often named only by a turbofish (`tag::<C>()`).
+                    let to = if kind == Need::Witness {
+                        call_subst(cx, &node, &name)
+                            .and_then(|t| t.as_type_param(cx.db))
+                            .map(|tp| tp.name(cx.db).as_str().to_string())
+                    } else {
+                        match subst.get(&name).map(|t| t.strip_refs().clone()) {
+                            Some(Ty::Param(to)) => Some(to),
+                            _ => None,
+                        }
+                    };
+                    let Some(to) = to else {
                         continue;
                     };
-                    if !mine.contains(&to) {
+                    if !mine.contains(&to)
+                        || (kind == Need::Witness && witness_source(cx, f, &to).is_some())
+                    {
                         continue;
                     }
                     let slot = need.entry(*def).or_default();
@@ -146,6 +166,207 @@ fn default_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
     out
 }
 
+// Which of `params` the body needs a value of with none at hand: `U::NAME` on a trait const, or a
+// `PhantomData<U>` built for a `U` whose bound has consts (the struct carries it on).
+fn witness_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
+    let Some(body) = f.body() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for n in cx.expanded_descendants(body.syntax()) {
+        let wanted = if let Some(path) = ast::Path::cast(n.clone()) {
+            trait_const_param(cx, &path)
+        } else if let Some(pe) = ast::PathExpr::cast(n) {
+            phantom_param(cx, &pe).filter(|tp| has_const_bound(cx, *tp))
+        } else {
+            None
+        };
+        let Some(tp) = wanted else { continue };
+        let name = tp.name(cx.db).as_str().to_string();
+        if name != "Self"
+            && params.contains(&name)
+            && !out.contains(&name)
+            && witness_source(cx, f, &name).is_none()
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+// `U::NAME` where `NAME` is a trait's associated const: the type parameter `U`.
+pub(super) fn trait_const_param(cx: &Cx, path: &ast::Path) -> Option<ra_ap_hir::TypeParam> {
+    let PathResolution::Def(ModuleDef::Const(c)) = cx.sema.resolve_path(path)? else {
+        return None;
+    };
+    let ra_ap_hir::AssocItemContainer::Trait(_) = c.as_assoc_item(cx.db)?.container(cx.db) else {
+        return None;
+    };
+    match cx.sema.resolve_path(&path.qualifier()?)? {
+        PathResolution::TypeParam(tp) => Some(tp),
+        _ => None,
+    }
+}
+
+// A `PhantomData` value of type `PhantomData<U>`: the type parameter `U`.
+pub(super) fn phantom_param(cx: &Cx, pe: &ast::PathExpr) -> Option<ra_ap_hir::TypeParam> {
+    phantom_arg(cx, pe)?.as_type_param(cx.db)
+}
+
+pub(super) fn phantom_arg<'db>(cx: &Cx<'_, 'db>, pe: &ast::PathExpr) -> Option<ra_ap_hir::Type<'db>> {
+    let ty = cx
+        .sema
+        .type_of_expr(&ast::Expr::PathExpr(pe.clone()))?
+        .original;
+    let adt = ty.as_adt()?;
+    if adt.name(cx.db).as_str() != "PhantomData" || adt.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
+        return None;
+    }
+    ty.type_arguments().next()
+}
+
+fn has_const_bound(cx: &Cx, tp: ra_ap_hir::TypeParam) -> bool {
+    tp.trait_bounds(cx.db).into_iter().any(|t| {
+        t.module(cx.db).krate(cx.db).origin(cx.db).is_local()
+            && t.items(cx.db)
+                .into_iter()
+                .any(|i| matches!(i, ra_ap_hir::AssocItem::Const(_)))
+    })
+}
+
+// Where a function finds a `U` without being handed one: a `U` parameter, or a `PhantomData<U>`
+// field of `self` or of a parameter.
+pub(super) enum WitnessSource {
+    Param(String),
+    Field(Option<String>, String),
+}
+
+pub(super) fn witness_source(cx: &Cx, f: &ast::Fn, p: &str) -> Option<WitnessSource> {
+    let list = f.param_list()?;
+    if list.self_param().is_some()
+        && let Some(def) = cx.sema.to_def(f)
+        && let Some(sp) = def.self_param(cx.db)
+        && let Some(field) = phantom_field(cx, &sp.ty(cx.db).strip_references(), p)
+    {
+        return Some(WitnessSource::Field(None, field));
+    }
+    for param in list.params() {
+        let Some(ast::Pat::IdentPat(ip)) = param.pat() else {
+            continue;
+        };
+        let Some(name) = ip.name().map(|n| n.text().to_string()) else {
+            continue;
+        };
+        let Some(ty) = cx.sema.type_of_pat(&ast::Pat::IdentPat(ip.clone())) else {
+            continue;
+        };
+        let ty = ty.original.strip_references();
+        if ty
+            .as_type_param(cx.db)
+            .is_some_and(|tp| tp.name(cx.db).as_str() == p)
+        {
+            return Some(WitnessSource::Param(name));
+        }
+        if let Some(field) = phantom_field(cx, &ty, p) {
+            return Some(WitnessSource::Field(Some(name), field));
+        }
+    }
+    None
+}
+
+// The field of a local struct type `S<.., U, ..>` declared `PhantomData<T>` where `T` is at `U`'s place.
+fn phantom_field(cx: &Cx, ty: &ra_ap_hir::Type<'_>, p: &str) -> Option<String> {
+    let db = cx.db;
+    let ra_ap_hir::Adt::Struct(s) = ty.as_adt()? else {
+        return None;
+    };
+    if !s.module(db).krate(db).origin(db).is_local() {
+        return None;
+    }
+    let own: Vec<String> = s
+        .ty(db)
+        .type_arguments()
+        .map(|t| t.as_type_param(db).map(|tp| tp.name(db).as_str().to_string()).unwrap_or_default())
+        .collect();
+    let args: Vec<_> = ty.type_arguments().collect();
+    for field in s.fields(db) {
+        let fty = field.ty(db);
+        let Some(adt) = fty.as_adt() else { continue };
+        if adt.name(db).as_str() != "PhantomData" {
+            continue;
+        }
+        let Some(inner) = fty.type_arguments().next().and_then(|t| t.as_type_param(db)) else {
+            continue;
+        };
+        let Some(i) = own.iter().position(|o| o == inner.name(db).as_str()) else {
+            continue;
+        };
+        if args
+            .get(i)
+            .and_then(|a| a.as_type_param(db))
+            .is_some_and(|tp| tp.name(db).as_str() == p)
+        {
+            return Some(super::escape_keyword(field.name(db).as_str()));
+        }
+    }
+    None
+}
+
+// A `U` value at `node`: the hidden witness parameter, or a source inside the enclosing function.
+pub(crate) fn witness_expr(cx: &Cx, node: &SyntaxNode, p: &str) -> Option<Expr> {
+    if let Some(j) = cx.suppliers.get(&(p.to_string(), Need::Witness)) {
+        return Some(Expr::raw(j.clone()));
+    }
+    let f = ast::Fn::cast(cx.enclosing_fn(node)?)?;
+    Some(match witness_source(cx, &f, p)? {
+        WitnessSource::Param(n) => Expr::raw(cx.lookup(&n)),
+        WitnessSource::Field(None, field) => Expr::raw(format!("{}.{field}", cx.self_name)),
+        WitnessSource::Field(Some(n), field) => Expr::raw(format!("{}.{field}", cx.lookup(&n))),
+    })
+}
+
+// The witness a call passes for the callee's type parameter `name`, from rust-analyzer's
+// substitution at the call (`len.to::<Feet>()`, `Length::new(v)` inferred from the target).
+fn call_witness(cx: &Cx, node: &SyntaxNode, name: &str) -> Option<Expr> {
+    let ty = call_subst(cx, node, name)?;
+    match ty.as_type_param(cx.db) {
+        Some(tp) => witness_expr(cx, node, tp.name(cx.db).as_str()),
+        None => concrete_witness(cx, &ty),
+    }
+}
+
+// What the call at `node` instantiates the callee's type parameter `name` to.
+fn call_subst<'db>(cx: &Cx<'_, 'db>, node: &SyntaxNode, name: &str) -> Option<ra_ap_hir::Type<'db>> {
+    let subst = if let Some(m) = ast::MethodCallExpr::cast(node.clone()) {
+        cx.sema.resolve_method_call_fallback(&m)?.1?
+    } else {
+        let c = ast::CallExpr::cast(node.clone())?;
+        let ast::Expr::PathExpr(pe) = c.expr()? else {
+            return None;
+        };
+        cx.sema.resolve_path_with_subst(&pe.path()?)?.1?
+    };
+    subst
+        .types(cx.db)
+        .into_iter()
+        .find(|(n, _)| n.as_str() == name)
+        .map(|(_, ty)| ty)
+}
+
+// A concrete type's witness: a unit struct's singleton.
+pub(crate) fn concrete_witness(cx: &Cx, ty: &ra_ap_hir::Type<'_>) -> Option<Expr> {
+    match ty.as_adt()? {
+        ra_ap_hir::Adt::Struct(s)
+            if s.kind(cx.db) == ra_ap_hir::StructKind::Unit
+                && s.module(cx.db).krate(cx.db).origin(cx.db).is_local() =>
+        {
+            let java = super::items::adt_java_name(cx, ra_ap_hir::Adt::Struct(s));
+            Some(Expr::raw(format!("{java}.INSTANCE")))
+        }
+        _ => None,
+    }
+}
+
 // Which of `params` the body parses text into: `s.parse()` / `T::from_str(s)`.
 fn parse_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
     let Some(body) = f.body() else {
@@ -182,7 +403,7 @@ fn parse_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
 
 // Calls in a body with the argument types at the call site (a method's receiver first) and the
 // call's own type.
-fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty)> {
+fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty, SyntaxNode)> {
     let mut out = Vec::new();
     for n in cx.expanded_descendants(body) {
         if let Some(c) = ast::CallExpr::cast(n.clone()) {
@@ -198,7 +419,7 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty)> {
                 .arg_list()
                 .map(|a| a.args().map(|x| cx.ty(&x)).collect())
                 .unwrap_or_default();
-            out.push((f, tys, cx.ty(&ast::Expr::CallExpr(c))));
+            out.push((f, tys, cx.ty(&ast::Expr::CallExpr(c.clone())), c.syntax().clone()));
         } else if let Some(m) = ast::MethodCallExpr::cast(n) {
             let Some(f) = cx.sema.resolve_method_call(&m) else {
                 continue;
@@ -209,7 +430,7 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty)> {
                     .map(|a| a.args().map(|x| cx.ty(&x)).collect::<Vec<_>>())
                     .unwrap_or_default(),
             );
-            out.push((f, tys, cx.ty(&ast::Expr::MethodCallExpr(m))));
+            out.push((f, tys, cx.ty(&ast::Expr::MethodCallExpr(m.clone())), m.syntax().clone()));
         }
     }
     out
@@ -288,6 +509,18 @@ pub(super) fn supplier_args(
     let subst = substitute(cx, f, arg_tys, ret);
     let mut out = Vec::new();
     for (name, need) in names {
+        if need == Need::Witness {
+            match call_witness(cx, node, &name) {
+                Some(e) => out.push(e),
+                None => {
+                    cx.unsupported(
+                        node,
+                        "associated const through a type parameter bound to a type with no unit value",
+                    );
+                }
+            }
+            continue;
+        }
         let java = match subst.get(&name).map(|t| t.strip_refs().clone()) {
             Some(Ty::Param(p)) => cx.suppliers.get(&(p, need)).map(|j| Expr::raw(j.clone())),
             Some(t) if need == Need::Default => default_supplier(&t).map(Expr::raw),

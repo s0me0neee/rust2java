@@ -35,7 +35,19 @@ pub fn lower_for(cx: &mut Cx, f: &ast::ForExpr, out: &mut Vec<Stmt>) {
     let stmt = lower_for_kind(cx, f, &p, &iterable, line, out);
     cx.pop_scope();
     let label = cx.loops.pop().unwrap().java_label;
+    let mut after = None;
     out.push(match stmt {
+        ForStmt::CountedThen { header, body, after: a } => {
+            after = Some(a);
+            Stmt::new(
+                line,
+                StmtKind::For {
+                    label,
+                    header,
+                    body,
+                },
+            )
+        }
         ForStmt::Counted { header, body } => Stmt::new(
             line,
             StmtKind::For {
@@ -60,12 +72,21 @@ pub fn lower_for(cx: &mut Cx, f: &ast::ForExpr, out: &mut Vec<Stmt>) {
             },
         ),
     });
+    if let Some(a) = after {
+        out.push(Stmt::new(cx.end_line(f.syntax()), StmtKind::Raw(a)));
+    }
 }
 
 enum ForStmt {
     Counted {
         header: String,
         body: Block,
+    },
+    // A counted loop followed by statements (a deque refilled from its edited copy).
+    CountedThen {
+        header: String,
+        body: Block,
+        after: String,
     },
     Each {
         ty: String,
@@ -254,6 +275,22 @@ fn lower_for_kind(
         let list = expr::lower_expr(cx, &list_ast, out);
         let list_ty = cx.ty(&list_ast);
         let list = ensure_simple(cx, list, &list_ty, line, out);
+        // A deque has no index: edit a list copy, then refill the deque after the loop.
+        let (list, after) = match list_ty.strip_refs() {
+            Ty::Deque(t) => {
+                if deque_loop_escapes(cx, f, &list_ast) {
+                    return unsupported_for(cx, f, "`iter_mut` over a deque whose body returns or reads the deque");
+                }
+                let items = cx.fresh("items");
+                let d = render(&list);
+                out.push(Stmt::new(
+                    line,
+                    StmtKind::Raw(format!("List<{}> {items} = new ArrayList<>({d});", t.boxed())),
+                ));
+                (Expr::name(items.clone()), Some(format!("{d}.clear(); {d}.addAll({items});")))
+            }
+            _ => (list, None),
+        };
         let idx = cx.fresh("i");
         let header = format!("int {idx} = 0; {idx} < {}.size(); {idx}++", render(&list));
         let _ = cx.declare(&name);
@@ -262,7 +299,10 @@ fn lower_for_kind(
                 .insert(local, (render(&list), idx, super::ElemAliasKind::List));
         }
         let body = loop_body(cx, f);
-        return ForStmt::Counted { header, body };
+        return match after {
+            Some(after) => ForStmt::CountedThen { header, body, after },
+            None => ForStmt::Counted { header, body },
+        };
     }
 
     // `for (a, b) in v.iter_mut()` over tuples: index loop, each field naming its part of `v[i]`.
@@ -638,6 +678,21 @@ fn range_loop_shape(e: &ast::Expr) -> Option<(ast::RangeExpr, RangeShape)> {
     }
 }
 
+// The copy is stale inside the body, and an early exit would skip the refill.
+fn deque_loop_escapes(cx: &Cx, f: &ast::ForExpr, deque: &ast::Expr) -> bool {
+    let Some(body) = f.loop_body() else {
+        return false;
+    };
+    let local = cx.local_of_path(deque);
+    body.syntax().descendants().any(|n| {
+        ast::ReturnExpr::can_cast(n.kind())
+            || ast::TryExpr::can_cast(n.kind())
+            || ast::PathExpr::cast(n).is_some_and(|p| {
+                local.is_some() && cx.local_of_path(&ast::Expr::PathExpr(p)) == local
+            })
+    })
+}
+
 fn iter_mut_of_list(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
     let target = match strip_parens(e) {
         ast::Expr::MethodCallExpr(m) if method_name(&m) == "iter_mut" => m.receiver()?,
@@ -645,7 +700,7 @@ fn iter_mut_of_list(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
         _ => return None,
     };
     match cx.ty(&target).strip_refs() {
-        Ty::Vec(t) if super::is_cell_value_ty(t) => Some(target),
+        Ty::Vec(t) | Ty::Deque(t) if super::is_cell_value_ty(t) => Some(target),
         // A tuple field write rebuilds the tuple, so it goes back through `v.set(i, ..)`.
         Ty::Vec(t) if matches!(t.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2) => Some(target),
         _ => None,
@@ -1641,22 +1696,38 @@ fn lower_source(
         (Ty::Vec(t) | Ty::Deque(t), "iter_mut") if !super::is_cell_value_ty(t) => {
             Expr::call(recv, "stream", vec![])
         }
-        (Ty::Vec(t), "drain") => {
+        // Copy the drained part, clear it from the source, then stream the copy; `splice` then
+        // inserts its replacement where the part was.
+        (Ty::Vec(t), "drain" | "splice") => {
             if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), "`drain` inside a closure");
+                return cx.unsupported(m.syntax(), &format!("`{name}` inside a closure"));
             }
-            // Copy the drained part, clear it from the source, then stream the copy.
-            let part = match args.first().map(strip_parens) {
+            let recv = ensure_simple(cx, recv, &recv_ty, line, out);
+            let (start, part) = match args.first().map(strip_parens) {
                 Some(ast::Expr::RangeExpr(r)) if r.syntax().text() != ".." => {
+                    use ast::RangeItem;
+                    let open_end = r.end().is_none();
                     let (s, e, incl) = range_bounds(cx, &r, out);
-                    let e = if incl {
+                    let s = ensure_simple(cx, s, &Ty::Int(crate::ty::Int::Usize), line, out);
+                    let e = if open_end {
+                        Expr::call(recv.clone(), "size", vec![])
+                    } else if incl {
                         Expr::bin(e, "+", Expr::raw("1"))
                     } else {
                         e
                     };
-                    Expr::call(recv.clone(), "subList", vec![s, e])
+                    let view = cx.fresh("part");
+                    out.push(Stmt::new(
+                        line,
+                        StmtKind::Local {
+                            ty: format!("List<{}>", t.boxed()),
+                            name: view.clone(),
+                            init: Some(Expr::call(recv.clone(), "subList", vec![s.clone(), e])),
+                        },
+                    ));
+                    (s, Expr::name(view))
                 }
-                _ => recv.clone(),
+                _ => (Expr::raw("0"), recv.clone()),
             };
             let tmp = cx.fresh("drained");
             out.push(Stmt::new(
@@ -1674,7 +1745,94 @@ fn lower_source(
                 line,
                 StmtKind::Expr(Expr::call(part, "clear", vec![])),
             ));
+            if name == "splice"
+                && let Some(with_ast) = args.get(1)
+            {
+                let with = lower_arg(cx, with_ast, out);
+                let with = match cx.ty(with_ast).strip_refs() {
+                    Ty::Iter(_) => Expr::call(with, "collect", vec![Expr::raw("Collectors.toList()")]),
+                    _ => with,
+                };
+                out.push(Stmt::new(
+                    line,
+                    StmtKind::Expr(Expr::call(recv, "addAll", vec![start, with])),
+                ));
+            }
             Expr::call(Expr::name(tmp), "stream", vec![])
+        }
+        // A whole-collection drain: copy, clear, stream the copy (map entries copied as pairs).
+        (Ty::Map { ordered: false, .. } | Ty::Set { ordered: false, .. } | Ty::Deque(_), "drain")
+            if cx.lambda_depth == 0
+                && args.first().is_none_or(|a| strip_parens(a).syntax().text() == "..") =>
+        {
+            let recv = ensure_simple(cx, recv, &recv_ty, line, out);
+            let rs = render(&recv);
+            let (elem, copy) = match recv_ty.strip_refs() {
+                Ty::Map { k, v, .. } => {
+                    let e = cx.fresh("e");
+                    (
+                        format!("Map.Entry<{}, {}>", k.boxed(), v.boxed()),
+                        format!(
+                            "{rs}.entrySet().stream().map({e} -> Map.entry({e}.getKey(), {e}.getValue())).collect(Collectors.toList())"
+                        ),
+                    )
+                }
+                Ty::Set { t, .. } | Ty::Deque(t) => (t.boxed(), format!("new ArrayList<>({rs})")),
+                _ => unreachable!(),
+            };
+            let tmp = cx.fresh("drained");
+            out.push(Stmt::new(
+                line,
+                StmtKind::Local {
+                    ty: format!("List<{elem}>"),
+                    name: tmp.clone(),
+                    init: Some(Expr::raw(copy)),
+                },
+            ));
+            out.push(Stmt::new(line, StmtKind::Expr(Expr::call(recv, "clear", vec![]))));
+            Expr::call(Expr::name(tmp), "stream", vec![])
+        }
+        // `s.drain(a..b)`: the removed text's chars; the rest is reassigned to `s`.
+        (Ty::Str, "drain") if cx.lambda_depth == 0 => {
+            let p = ensure_simple(cx, recv, &recv_ty, line, out);
+            let ps = render(&p);
+            let (start, end) = match args.first().map(strip_parens) {
+                Some(ast::Expr::RangeExpr(r)) => {
+                    use ast::RangeItem;
+                    let usize_ty = Ty::Int(crate::ty::Int::Usize);
+                    let s = r.start().map(|s| expr::lower_expr(cx, &s, out));
+                    let s = s.map(|s| ensure_simple(cx, s, &usize_ty, line, out));
+                    let e = r.end().map(|e| expr::lower_expr(cx, &e, out));
+                    let e = e.map(|e| ensure_simple(cx, e, &usize_ty, line, out));
+                    let e = match e {
+                        Some(e) if r.op_kind() == Some(ast::RangeOp::Inclusive) => {
+                            format!("{} + 1", render(&e))
+                        }
+                        Some(e) => render(&e),
+                        None => format!("{ps}.length()"),
+                    };
+                    (s.map(|s| render(&s)).unwrap_or_else(|| "0".into()), e)
+                }
+                _ => return cx.unsupported(m.syntax(), "`String::drain` without a range literal"),
+            };
+            let tmp = cx.fresh("drained");
+            out.push(Stmt::new(
+                line,
+                StmtKind::Local {
+                    ty: "String".into(),
+                    name: tmp.clone(),
+                    init: Some(Expr::raw(format!("{ps}.substring({start}, {end})"))),
+                },
+            ));
+            let rest = Expr::raw(format!("{ps}.substring(0, {start}) + {ps}.substring({end})"));
+            let assign = expr::place_assign(cx, recv_ast, "=", rest, out);
+            out.push(Stmt::new(line, StmtKind::Expr(assign)));
+            let c = cx.fresh("c");
+            Expr::call(
+                Expr::call(Expr::name(tmp), "chars", vec![]),
+                "mapToObj",
+                vec![Expr::raw(format!("{c} -> (char) {c}"))],
+            )
         }
         // `subList` views write through, so the `_mut` forms are the same.
         (Ty::Vec(_), "chunks_mut" | "chunks_exact_mut") => {

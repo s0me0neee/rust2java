@@ -4,8 +4,8 @@
 # `{:?}` is Java's toString: strings and chars unquoted and unescaped, Optional[..], {k=v}, sets as [..].
 basics coll_deque_heap coll_edge_cases coll_entry_modify coll_get_wrapped_index
 coll_map_edge_cases coll_map_mut coll_map_ordered coll_mut_vec coll_ordered_defaults
-coll_ordered_ranges coll_sets coll_slot_alias coll_slot_write coll_vec_mutators corpus_gaps corpus_gaps2 corpus_gaps3 corpus_gaps4 corpus_gaps6
-err_app_errors err_option_misc err_result_misc fmt_basics fmt_printf io_files
+coll_ordered_ranges coll_sets coll_slot_alias coll_slot_write coll_std_more coll_vec_mutators corpus_gaps corpus_gaps2 corpus_gaps3 corpus_gaps4 corpus_gaps6
+err_app_errors err_option_misc err_result_misc fmt_basics fmt_const_capture fmt_printf io_files io_paths
 io_lines_errors io_lock_append io_read_line_eof items_generated_names items_thread_local
 iter_basic iter_chains iter_pulled iter_std_basic iter_std_chains iter_std_pulled
 num_i128 num_i128_conv num_i128_shapes
@@ -20,7 +20,7 @@ prog_textproc prog_todo prog_traits2 prog_tree prog_vecops prog_wordstats prog_w
 ptr_box_rec ptr_cell ptr_cell_more ptr_option_cells ptr_tree short_fmtd_debug
 short_iter_collect short_opt_chain short_opt_seq short_txt_to_digit std_collections
 std_mem std_option std_str std_vec text_conv text_edge_cases text_fnvalues text_methods
-text_split text_views_builders core_option_result core_iter_more core_cells_mem core_int_ops
+text_split text_views_builders core_option_result core_iter_more core_cells_mem core_int_ops traits_generic_assoc
 core_char_str core_slice
 
 # Unsigned values past the signed range print (and compare) as Java's signed types.

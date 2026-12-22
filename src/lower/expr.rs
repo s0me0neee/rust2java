@@ -1980,7 +1980,9 @@ fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
     };
     let (fj, tj) = (from.java(), to.java());
     let narrowing = rank(&tj) > 0 && rank(&fj) > rank(&tj) || (tj == "char" && fj != "char");
-    let unbox = maybe_boxed(&v) && from.is_primitive() && to.is_primitive() && narrowing;
+    // Closure parameters are boxed too (`n -> cache.get((int) (long) n)` in a `Function<Long, _>`).
+    let boxed = maybe_boxed(&v) || (matches!(v, Expr::Name(_)) && closure_param(cx, &inner));
+    let unbox = boxed && from.is_primitive() && to.is_primitive() && narrowing;
     // Only a cast applied to the boxed value itself needs it (`(char) (x & 0xFF)` already unboxes).
     let fix = |e: Expr| match e {
         Expr::Cast(t, inner)

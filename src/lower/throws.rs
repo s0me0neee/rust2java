@@ -389,7 +389,8 @@ pub fn try_converted(
     cx.pop_scope();
     cx.method_names = taken;
     let ex = cx.fresh_param("e");
-    let converted = Expr::call(Expr::raw(to_java), "from", vec![Expr::name(&ex)]);
+    let from_name = cx.from_name(&to, &from);
+    let converted = Expr::call(Expr::raw(to_java), from_name, vec![Expr::name(&ex)]);
     let thrown = exception_of(cx, converted, &to);
     out.push(Stmt::new(
         line,

@@ -887,6 +887,21 @@ pub(super) fn lower_str_method(
             );
             return Some(Expr::raw("null"));
         }
+        "split_off" => {
+            let p = expr::lower_expr(cx, recv_ast, out);
+            let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let (ps, ns) = (render(&p), render(&n));
+            let tail = push_local(
+                cx,
+                line,
+                "String".into(),
+                Some(Expr::raw(format!("{ps}.substring({ns})"))),
+                out,
+                "tail",
+            );
+            push_raw(out, line, format!("{ps} = {ps}.substring(0, {ns});"));
+            return Some(Expr::name(tail));
+        }
         // A `char` predicate (closure or `char::is_*`) tested on all chars, the first or the last.
         "contains" | "starts_with" | "ends_with"
             if matches!(arg0_ty.strip_refs(), Ty::Fn { .. })

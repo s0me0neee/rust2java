@@ -60,6 +60,10 @@ pub struct Cx<'a, 'db> {
     pub in_display: bool,
     line_starts: Vec<u32>,
     pub imports: BTreeSet<String>,
+    // `From` impls that erase to one Java signature: (target, source) Java/Rust names -> method.
+    pub from_names: HashMap<(String, String), String>,
+    // A trait default with no `self` copied into an impl: `Self::NAME` is that impl's static.
+    pub static_self: Option<String>,
     pub diags: Vec<Diag>,
     // Correct output, but worth knowing (e.g. an operation slower than in Rust).
     pub warnings: Vec<Diag>,
@@ -268,6 +272,8 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
         in_display: false,
         line_starts,
         imports: BTreeSet::new(),
+        from_names: HashMap::new(),
+        static_self: None,
         diags: Vec::new(),
         warnings: Vec::new(),
         scopes: Vec::new(),
@@ -373,6 +379,7 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
     cx.wide = wide::analyze(&cx, file.syntax());
     // Both modes: `T::default()` needs a `Supplier<T>` handed down from the call sites.
     generics::analyze(&mut cx, file.syntax());
+    items::collect_from_names(&mut cx, file.syntax());
     calls::dump_std_calls(&cx, file.syntax());
     if crate::mode::simple() {
         cx.debug_to_string = items::debug_to_string_types(file.syntax());
@@ -585,6 +592,12 @@ impl<'a, 'db> Cx<'a, 'db> {
         self.cell_handles.clear();
         self.pulled_iters.clear();
         self.elem_aliases.clear();
+    }
+
+    // `Target::from` for a source type; `from_ParseIntError` when it would clash with another impl.
+    pub fn from_name(&self, target: &Ty, source: &Ty) -> String {
+        let key = (target.strip_refs().java(), source.strip_refs().describe());
+        self.from_names.get(&key).cloned().unwrap_or_else(|| "from".into())
     }
 
     pub fn local_of_path(&self, e: &ast::Expr) -> Option<ra_ap_hir::Local<'db>> {

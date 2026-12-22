@@ -10,6 +10,7 @@ use crate::ty::{Int, Ty};
 
 pub(crate) mod big;
 pub(crate) mod coll;
+mod fs;
 pub mod io;
 mod mem;
 pub(crate) mod num;
@@ -514,7 +515,8 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
     let line = cx.line(c.syntax());
     let ret = cx.ty(&ast::Expr::CallExpr(c.clone()));
     // Per-area hooks first; each returns None without lowering anything when the key isn't its own.
-    let hooks: [StdFnHook; 7] = [
+    let hooks: [StdFnHook; 8] = [
+        fs::fn_call,
         text::fn_call,
         num::fn_call,
         option::fn_call,
@@ -1135,12 +1137,28 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                 _ => "Duration.ofNanos(1)",
             });
         }
+        // An `io::ErrorKind` is its variant name (see `fs::io_error_kind`).
+        _ if text.contains("ErrorKind::") && last.chars().next().is_some_and(char::is_uppercase) => {
+            return Expr::str_lit(last);
+        }
         // A `FpCategory` is its variant name (see `f64::classify`).
         "Nan" | "Infinite" | "Zero" | "Subnormal" | "Normal" if text.contains("FpCategory") => {
             return Expr::str_lit(last);
         }
         // A zero-sized marker: nothing to hold at runtime.
-        "PhantomData" => return Expr::raw("null"),
+        "PhantomData" => {
+            // It carries a `U` for the trait consts read through it (see `generics`).
+            let arg = path
+                .syntax()
+                .parent()
+                .and_then(ast::PathExpr::cast)
+                .and_then(|pe| super::generics::phantom_arg(cx, &pe));
+            let witness = arg.and_then(|t| match t.as_type_param(cx.db) {
+                Some(tp) => super::generics::witness_expr(cx, path.syntax(), tp.name(cx.db).as_str()),
+                None => super::generics::concrete_witness(cx, &t),
+            });
+            return witness.unwrap_or_else(|| Expr::raw("null"));
+        }
         "Less" if text.contains("Ordering") => return Expr::raw("-1"),
         "Equal" if text.contains("Ordering") => return Expr::raw("0"),
         "Greater" if text.contains("Ordering") => return Expr::raw("1"),
@@ -1319,6 +1337,16 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
     if let Some(e) = text::path(cx, path, def) {
         return e;
     }
+    // `Default::default` as a value (`resize_with(n, Default::default)`): a supplier of the zero.
+    if last == "default"
+        && matches!(def, ModuleDef::Function(_))
+        && let Some(pe) = path.syntax().parent().and_then(ast::PathExpr::cast)
+        && let Ty::Fn { params, ret } = cx.ty(&ast::Expr::PathExpr(pe))
+        && params.is_empty()
+    {
+        let zero = crate::lower::items::default_value(cx, &ret);
+        return Expr::raw(format!("() -> {zero}"));
+    }
     cx.unsupported(path.syntax(), &format!("std path `{text}`"))
 }
 
@@ -1411,8 +1439,31 @@ pub fn lower_std_method(
     let recv_ast = m.receiver().unwrap();
     let name = key.rsplit("::").next().unwrap_or(key).to_string();
     let line = cx.line(m.syntax());
+    // A `Box<dyn Error>` is its payload: `downcast_ref::<T>()` / `is::<T>()` test its class.
+    use ast::HasGenericArgs;
+    if matches!(name.as_str(), "downcast_ref" | "is")
+        && matches!(recv_ty.strip_refs(), Ty::Other(n) if n.contains("dyn Error") || n.contains("dyn std::error::Error"))
+        && let Some(target) = m
+            .generic_arg_list()
+            .and_then(|l| l.generic_args().next())
+            .and_then(|a| match a {
+                ast::GenericArg::TypeArg(t) => t.ty(),
+                _ => None,
+            })
+    {
+        let t = cx.type_ref(&target).boxed();
+        let v = expr::lower_expr(cx, &recv_ast, out);
+        let v = simple(cx, v, recv_ty, line, out);
+        let vs = render(&v);
+        return Expr::raw(if name == "is" {
+            format!("({vs} instanceof {t})")
+        } else {
+            format!("({vs} instanceof {t} ? Optional.of(({t}) {vs}) : Optional.<{t}>empty())")
+        });
+    }
     // Per-area hooks run before the receiver is lowered (e.g. `rc.borrow_mut().push(x)`).
-    let hooks: [StdMethodHook; 7] = [
+    let hooks: [StdMethodHook; 8] = [
+        fs::method,
         text::method,
         num::method,
         option::method,

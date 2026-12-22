@@ -106,8 +106,62 @@ pub fn lower_macro_expr(cx: &mut Cx, m: &ast::MacroExpr, out: &mut Vec<Stmt>) ->
         "dbg" => lower_dbg(cx, &mc, out),
         "matches" => lower_matches(cx, &mc, out),
         "write" | "writeln" => lower_write(cx, &mc, out),
+        "stringify" if let Some(text) = stringify_source(cx, &mc) => Expr::str_lit(&text),
+        // Built-ins that expand to one literal.
+        "stringify" | "concat" | "line" | "column" | "file" | "module_path" => {
+            match cx
+                .sema
+                .expand_macro_call(&mc)
+                .and_then(|exp| exp.value.descendants().find_map(ast::Literal::cast))
+            {
+                Some(lit) => expr::lower_expr(cx, &ast::Expr::Literal(lit), out),
+                None => cx.unsupported(mc.syntax(), &format!("macro `{name}!`")),
+            }
+        }
         _ => lower_user_macro(cx, &mc, &name, out),
     }
+}
+
+// rustc's `stringify!` text is the tokens' source; rust-analyzer re-spaces them (`v . len ()`).
+// Used when every token maps back to one contiguous, whitespace-separated stretch of source.
+fn stringify_source(cx: &Cx, mc: &ast::MacroCall) -> Option<String> {
+    use ra_ap_syntax::{SyntaxKind, TextRange};
+    let tt = mc.token_tree()?;
+    let mut tokens: Vec<_> = tt
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    tokens.remove(0);
+    tokens.pop();
+    let file = cx.sema.hir_file_for(tt.syntax());
+    let mut ranges = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match ra_ap_hir::InFile::new(file, t.clone()).original_file_range_opt(cx.db) {
+            Some(r) => ranges.push(r),
+            // An expr fragment's invisible parentheses have no source.
+            None if matches!(t.kind(), SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
+                && (i == 0 || i == tokens.len() - 1) => {}
+            None => return None,
+        }
+    }
+    let first = ranges.first()?;
+    if ranges.iter().any(|r| r.file_id != first.file_id) {
+        return None;
+    }
+    let text = cx.sema.parse(first.file_id).syntax().text().to_string();
+    for w in ranges.windows(2) {
+        let (a, b) = (w[0].range, w[1].range);
+        if b.start() < a.end() || !text[TextRange::new(a.end(), b.start())].trim().is_empty() {
+            return None;
+        }
+    }
+    let span = TextRange::new(first.range.start(), ranges.last()?.range.end());
+    Some(text[span].split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 // A `macro_rules!` of this crate: lower its expansion in place (every node maps to the call line).

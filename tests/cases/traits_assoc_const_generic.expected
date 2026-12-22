@@ -1,0 +1,9 @@
+hex bin
+hex:ab
+bin:00000101 | hex:05
+#1 hex:ff
+#2 hex:10
+width 4
+#3 bin:00000011 width 24
+total 32
+hex 8 <hex>

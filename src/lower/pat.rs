@@ -2354,7 +2354,7 @@ fn try_result(
             ty: "Err<>".into(),
             args: vec![Expr::call(
                 Expr::raw(want.java()),
-                "from",
+                cx.from_name(&want, err),
                 vec![Expr::name(err_name.clone())],
             )],
         }

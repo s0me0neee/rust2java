@@ -1368,6 +1368,36 @@ pub(super) fn lower_vec_method(
             );
             Some(Expr::name(removed))
         }
+        // `a.append(&mut b)` moves every element and leaves `b` empty.
+        "append" => {
+            let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
+            let q = simple(cx, b0, &Ty::Vec(Box::new(elem.clone())), line, out);
+            let (ps, qs) = (render(&p), render(&q));
+            push_raw(out, line, format!("{ps}.addAll({qs}); {qs}.clear();"));
+            Some(Expr::raw("null"))
+        }
+        // Each new slot gets its own value from `f`, so shared mutable elements are fine.
+        "resize_with" => {
+            let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
+            let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let (ps, ns) = (render(&p), render(&n));
+            let fill = push_local(
+                cx,
+                line,
+                format!("Supplier<{}>", elem.boxed()),
+                Some(b1),
+                out,
+                "fill",
+            );
+            push_raw(
+                out,
+                line,
+                format!(
+                    "while ({ps}.size() > {ns}) {ps}.removeLast(); while ({ps}.size() < {ns}) {ps}.add({fill}.get());"
+                ),
+            );
+            Some(Expr::raw("null"))
+        }
         "truncate" => {
             let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
@@ -2205,6 +2235,14 @@ pub(super) fn lower_map_method(
                 vec![Expr::call(recv, method, vec![])],
             ))
         }
+        // `a.append(&mut b)` moves every entry and leaves `b` empty.
+        "append" => {
+            let ty = Ty::Map { ordered, k: Box::new(_k.clone()), v: Box::new(_v.clone()) };
+            let a = render(&simple(cx, recv, &ty, line, out));
+            let b = render(&simple(cx, b0, &ty, line, out));
+            push_raw(out, line, format!("{a}.putAll({b}); {b}.clear();"));
+            Some(Expr::raw("null"))
+        }
         "retain" => {
             let e = cx.fresh("entry");
             let predicate = Expr::Cast(
@@ -2282,6 +2320,13 @@ pub(super) fn lower_set_method(
         "len" => Some(Expr::call(recv, "size", vec![])),
         "is_empty" => Some(Expr::call(recv, "isEmpty", vec![])),
         "clear" => Some(Expr::call(recv, "clear", vec![])),
+        "append" => {
+            let ty = Ty::Set { ordered, t: Box::new(elem.clone()) };
+            let a = render(&simple(cx, recv, &ty, line, out));
+            let b = render(&simple(cx, b0, &ty, line, out));
+            push_raw(out, line, format!("{a}.addAll({b}); {b}.clear();"));
+            Some(Expr::raw("null"))
+        }
         "retain" => Some(Expr::call(recv, "removeIf", vec![negate_lambda(b0)])),
         "first" | "last" if ordered => {
             let source = if name == "last" {
@@ -2478,6 +2523,56 @@ pub(super) fn lower_deque_method(
                     "if ({n} > {d}.size()) throw new IndexOutOfBoundsException(); for (int {k} = 0; {k} < {n}; {k}++) {d}.{to}({d}.{from}());"
                 ),
             );
+            Some(Expr::raw("null"))
+        }
+        // ArrayDeque has no index: edit a list copy, then refill (O(n), like Rust's worst case).
+        "insert" | "remove" | "swap" => {
+            if cx.lambda_depth > 0 {
+                return Some(cx.unsupported(m.syntax(), "indexed deque edit inside a closure"));
+            }
+            let dty = Ty::Deque(Box::new(_elem.clone()));
+            let d = render(&simple(cx, recv, &dty, line, out));
+            let i = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
+            let b1 = args.get(1).cloned().unwrap_or_else(|| Expr::raw("0"));
+            let elem = _elem.boxed();
+            let l = cx.fresh("items");
+            push_raw(out, line, format!("List<{elem}> {l} = new ArrayList<>({d});"));
+            let result = match name {
+                "insert" => {
+                    push_raw(out, line, format!("{l}.add({i}, {});", render(&b1)));
+                    Expr::raw("null")
+                }
+                "swap" => {
+                    let j = render(&simple(cx, b1, &Ty::Int(Int::Usize), line, out));
+                    push_raw(out, line, format!("Collections.swap({l}, {i}, {j});"));
+                    Expr::raw("null")
+                }
+                _ => Expr::name(push_local(
+                    cx,
+                    line,
+                    format!("Optional<{elem}>"),
+                    Some(Expr::raw(format!(
+                        "{i} < {l}.size() ? Optional.of({l}.remove({i})) : Optional.<{elem}>empty()"
+                    ))),
+                    out,
+                    "removed",
+                )),
+            };
+            push_raw(out, line, format!("{d}.clear(); {d}.addAll({l});"));
+            Some(result)
+        }
+        "truncate" => {
+            let dty = Ty::Deque(Box::new(_elem.clone()));
+            let d = render(&simple(cx, recv, &dty, line, out));
+            let n = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
+            push_raw(out, line, format!("while ({d}.size() > {n}) {d}.pollLast();"));
+            Some(Expr::raw("null"))
+        }
+        "append" => {
+            let dty = Ty::Deque(Box::new(_elem.clone()));
+            let d = render(&simple(cx, recv, &dty, line, out));
+            let q = render(&simple(cx, b0, &dty, line, out));
+            push_raw(out, line, format!("{d}.addAll({q}); {q}.clear();"));
             Some(Expr::raw("null"))
         }
         "iter" | "into_iter" => Some(Expr::call(recv, "stream", vec![])),

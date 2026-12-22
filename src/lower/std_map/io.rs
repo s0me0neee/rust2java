@@ -60,6 +60,19 @@ pub(super) fn method(
         "flush" if is_handle_owner(owner) => Some(flush(cx, m, recv_ty, out)),
         "write_all" | "write" if is_write_owner(owner) => Some(write_all(cx, m, recv_ty, out)),
         "file_name" | "path" if owner == "DirEntry" => dir_entry_method(cx, m, name, out),
+        "len" | "is_file" | "is_dir" if owner == "Metadata" => {
+            let recv = lower_receiver(cx, m, out);
+            let attrs = Expr::Cast(
+                "java.nio.file.attribute.BasicFileAttributes".into(),
+                Box::new(recv),
+            );
+            let java = match name {
+                "len" => "size",
+                "is_file" => "isRegularFile",
+                _ => "isDirectory",
+            };
+            Some(Expr::call(attrs, java, vec![]))
+        }
         _ => {
             let _ = (recv_ty, line);
             None
@@ -573,9 +586,21 @@ fn file_handle(
             render(&path)
         )
     };
-    let e = ast::Expr::CallExpr(c.clone());
+    let _ = ret;
+    open_handle(cx, &ast::Expr::CallExpr(c.clone()), line, create, call, out)
+}
+
+// The opened stream, or a `Result` holding it unless the call is unwrapped at once.
+pub(super) fn open_handle(
+    cx: &mut Cx,
+    e: &ast::Expr,
+    line: u32,
+    create: bool,
+    call: String,
+    out: &mut Vec<Stmt>,
+) -> Expr {
     let ty = if create { "PrintStream" } else { "InputStream" };
-    if unwrapped(cx, &e) {
+    if unwrapped(cx, e) {
         let name = cx.fresh(if create { "out" } else { "rdr" });
         let ex = cx.fresh("ex");
         push_raw(
@@ -587,7 +612,6 @@ fn file_handle(
         );
         return Expr::name(name);
     }
-    let _ = ret;
     let name = cx.fresh("file");
     let ex = cx.fresh("ex");
     cx.needs_result = true;
@@ -647,13 +671,11 @@ fn dir_entry_method(
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let recv = lower_receiver(cx, m, out);
+    // Paths are Strings; the entries stay `java.nio.file.Path`s.
+    let path = Expr::Cast("Path".into(), Box::new(recv));
     Some(match name {
-        "file_name" => Expr::call(
-            Expr::Cast("Path".into(), Box::new(recv)),
-            "getFileName",
-            vec![],
-        ),
-        _ => recv,
+        "file_name" => Expr::call(Expr::call(path, "getFileName", vec![]), "toString", vec![]),
+        _ => Expr::call(path, "toString", vec![]),
     })
 }
 

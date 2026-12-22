@@ -818,7 +818,8 @@ pub(super) fn is_unwrapped_source(cx: &Cx, recv_ast: &ast::Expr) -> bool {
             matches!(
                 method_name(mc).as_str(),
                 "read_line" | "read_to_string" | "read_to_end" | "write_all" | "write" | "flush"
-            ) || (method_name(mc) == "parse" && super::text::direct_parse(cx, recv_ast).is_some())
+            ) || (method_name(mc) == "open" && super::fs::is_open_options(mc))
+                || (method_name(mc) == "parse" && super::text::direct_parse(cx, recv_ast).is_some())
                 || (method_name(mc) == "read"
                     && mc.receiver().is_some_and(|r| {
                         matches!(cx.ty(&r).strip_refs(), Ty::Other(n)
@@ -846,6 +847,7 @@ pub(super) fn is_unwrapped_source(cx: &Cx, recv_ast: &ast::Expr) -> bool {
                 || text.ends_with("File::open")
                 || text.ends_with("File::create")
                 || text.ends_with("read_dir")
+                || super::fs::UNWRAPPED_FNS.iter().any(|f| text.ends_with(f))
         }
         _ => false,
     }

@@ -1,0 +1,11 @@
+// Paths are Strings; these follow `std::path::Path`'s component rules.
+static String path_join(String a, String b) { return b.startsWith("/") || a.isEmpty() ? b : a.endsWith("/") ? a + b : a + "/" + b; }
+static String path_trim(String p) { String s = p; while (s.length() > 1 && s.endsWith("/")) s = s.substring(0, s.length() - 1); return s; }
+static Optional<String> path_file_name(String p) { String s = path_trim(p); String n = s.substring(s.lastIndexOf('/') + 1); return n.isEmpty() || n.equals(".") || n.equals("..") ? Optional.empty() : Optional.of(n); }
+static Optional<String> path_extension(String p) { return path_file_name(p).flatMap(n -> { int i = n.lastIndexOf('.'); return i <= 0 ? Optional.empty() : Optional.of(n.substring(i + 1)); }); }
+static Optional<String> path_file_stem(String p) { return path_file_name(p).map(n -> { int i = n.lastIndexOf('.'); return i <= 0 ? n : n.substring(0, i); }); }
+static Optional<String> path_parent(String p) { String s = path_trim(p); if (s.equals("/") || s.isEmpty()) return Optional.empty(); int i = s.lastIndexOf('/'); return Optional.of(i < 0 ? "" : i == 0 ? "/" : path_trim(s.substring(0, i))); }
+static String path_temp_dir() { String t = System.getenv("TMPDIR"); return t == null || t.isEmpty() ? "/tmp" : t; }
+static void fs_remove_all(String p) throws IOException { Path d = Path.of(p); if (!Files.exists(d, LinkOption.NOFOLLOW_LINKS)) throw new NoSuchFileException(p); if (!Files.isDirectory(d, LinkOption.NOFOLLOW_LINKS)) throw new NotDirectoryException(p); try (Stream<Path> s = Files.walk(d)) { for (Path q : s.sorted(Comparator.reverseOrder()).toList()) Files.delete(q); } }
+static long fs_copy(String a, String b) throws IOException { Files.copy(Path.of(a), Path.of(b), StandardCopyOption.REPLACE_EXISTING); return Files.size(Path.of(b)); }
+static String io_error_kind(Object e) { return e instanceof NoSuchFileException || e instanceof FileNotFoundException ? "NotFound" : e instanceof FileAlreadyExistsException ? "AlreadyExists" : e instanceof AccessDeniedException ? "PermissionDenied" : e instanceof DirectoryNotEmptyException ? "DirectoryNotEmpty" : e instanceof NotDirectoryException ? "NotADirectory" : e instanceof EOFException ? "UnexpectedEof" : e instanceof UncheckedIOException u ? io_error_kind(u.getCause()) : "Other"; }

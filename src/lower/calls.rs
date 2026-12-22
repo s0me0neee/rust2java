@@ -132,7 +132,7 @@ fn lower_fn_call(
                 return cx.unsupported(c.syntax(), "method call without receiver");
             }
             let recv = args.remove(0);
-            return Expr::call(recv, name, args);
+            return items::unbox_call(cx, f, &ret, Expr::call(recv, name, args));
         }
         return match assoc.container(db) {
             AssocItemContainer::Impl(imp) => {
@@ -145,10 +145,16 @@ fn lower_fn_call(
                     .and_then(ast::MethodCallExpr::cast)
                     .and_then(|m| m.receiver())
                     .is_some_and(|r| r.syntax() == c.syntax());
+                // A witness argument is an `Object`: it no longer tells javac the type arguments.
+                let witnessed = cx.supplier_fns.get(&f).is_some_and(|n| {
+                    n.iter().any(|(_, k)| *k == super::generics::Need::Witness)
+                }) && cx
+                    .sema
+                    .source(f)
+                    .is_some_and(|s| ast::HasGenericParams::generic_param_list(&s.value).is_none());
                 let name = match cx.ty(&ast::Expr::CallExpr(c.clone())) {
                     Ty::Adt { args: targs, .. }
-                        if chained
-                            && args.is_empty()
+                        if (chained && args.is_empty() || witnessed)
                             && !targs.is_empty()
                             && targs.iter().all(Ty::is_nameable) =>
                     {
@@ -176,7 +182,7 @@ fn lower_fn_call(
     }
     let module = f.module(db);
     // Block-local items have no module name; they live in the enclosing class.
-    if module == cx.module || module.name(db).is_none() {
+    let call = if module == cx.module || module.name(db).is_none() {
         Expr::static_call(name, args)
     } else {
         Expr::call(
@@ -184,7 +190,8 @@ fn lower_fn_call(
             name,
             args,
         )
-    }
+    };
+    items::unbox_call(cx, f, &ret, call)
 }
 
 pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Expr {
@@ -252,7 +259,8 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
             Some(func) => items::method_java_name(cx, func),
             None => escape_keyword(&name),
         };
-        return Expr::call(recv, java, args);
+        let call_ty = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+        return items::unbox_call(cx, f, &call_ty, Expr::call(recv, java, args));
     }
     // A field holding a closure, called as `(self.f)(x)`, is a CallExpr; here it's a real method.
     let recv_ty = cx.ty(&recv_ast);

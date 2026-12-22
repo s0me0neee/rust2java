@@ -76,6 +76,12 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
         }
         let ty = if let Some(e) = ast::Expr::cast(n.clone()) {
             let t = cx.ty(&e);
+            // A generic fn's `(T, T)` result is its own `Map.Entry`, whatever `T` is here.
+            if let Some(f) = called_fn(cx, &e)
+                && has_param(&cx.convert(&f.ret_type(cx.db)))
+            {
+                excluded.extend(produced(&t));
+            }
             if let ast::Expr::MethodCallExpr(m) = &e {
                 let name = super::iter::method_name(m);
                 if PRODUCERS.contains(&name.as_str()) {
@@ -230,6 +236,20 @@ fn each_ty(t: &Ty, f: &mut dyn FnMut(&Ty)) {
             each_ty(ret, f);
         }
         _ => {}
+    }
+}
+
+fn called_fn(cx: &Cx, e: &ast::Expr) -> Option<ra_ap_hir::Function> {
+    match e {
+        ast::Expr::MethodCallExpr(m) => cx.sema.resolve_method_call(m),
+        ast::Expr::CallExpr(c) => match c.expr()? {
+            ast::Expr::PathExpr(pe) => match cx.sema.resolve_path(&pe.path()?)? {
+                ra_ap_hir::PathResolution::Def(ra_ap_hir::ModuleDef::Function(f)) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }
 

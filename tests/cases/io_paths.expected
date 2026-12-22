@@ -1,0 +1,20 @@
+/tmp/a/b.txt name=Some("b.txt") ext=Some("txt") stem=Some("b") parent=Some("/tmp/a") abs=true
+rel/x.tar.gz name=Some("x.tar.gz") ext=Some("gz") stem=Some("x.tar") parent=Some("rel") abs=false
+.bashrc name=Some(".bashrc") ext=None stem=Some(".bashrc") parent=Some("") abs=false
+noext name=Some("noext") ext=None stem=Some("noext") parent=Some("") abs=false
+dir/ name=Some("dir") ext=None stem=Some("dir") parent=Some("") abs=false
+/ name=None ext=None stem=None parent=None abs=true
+a/.. name=None ext=None stem=None parent=Some("a") abs=false
+f. name=Some("f.") ext=Some("") stem=Some("f") parent=Some("") abs=false
+base/sub/leaf.rs "base/sub/leaf.rs"
+/abs
+only
+dir true nested true
+touch 5
+touch 10
+copied 10 file true
+["a.txt", "c.txt", "nested"]
+missing: NotFound
+again: AlreadyExists true
+gone true
+remove again ok=false

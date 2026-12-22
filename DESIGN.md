@@ -260,6 +260,9 @@ Derived methods are emitted on the type's closing-brace line:
 ### 7.3 Traits and impls
 
 - A **trait** becomes an `interface`, with default methods as `default` methods and associated consts as `static final` fields. `impl Trait for UserType` adds `implements Trait` to the class header.
+- **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = u32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter.
+- **Associated consts through a type parameter** (`U::PER_METER` with no `U` value): the consts are instance methods, so the function gets a hidden `Object w_u` parameter (a witness), and callers pass a unit struct's `INSTANCE` or their own witness. A `PhantomData<U>` field holds the witness instead of `null`, so `impl<U: Unit> Length<U>` methods read `((Unit) this.unit).PER_METER()`. A witness for a non-unit type is a diagnostic.
+- **Trait default functions with no `self`** (`fn note() -> String { … Self::TAG … }`) are copied as a static method into every impl that doesn't override them, since Java interfaces don't inherit statics.
 - **Inherent impls** become instance methods for `&self`, `&mut self` and `self` receivers, and `static` methods for associated functions. `Self` becomes the class name.
 - **`impl Display`** emits `public String toString()`. Inside it, `f` is a `StringBuilder`, `write!(f, …)` → `f.append(…)`, `?` and the final `Ok(())` disappear, and `return f.toString();` goes on the closing line. String concatenation, `%s`, and padding like `{:>10}` then work on these types through plain Java. A manual `impl Debug` likewise becomes `public String debug()`.
 - **`impl Display` on a data enum**: a Java interface cannot default `toString`, so the interface gets `default String display() { … }` and every variant record gets `public String toString() { return display(); }`. `impl Debug` on a data enum becomes `default String debug()`.
@@ -513,6 +516,10 @@ When a program reads stdin, one shared reader is declared on the file's last lin
 | the same, with the `Result` kept | `… { r = new Ok<>(…); } catch (IOException e) { r = new Err<>(e); }` |
 | `fs::write(p, s)` | `Files.writeString(Path.of(p), s)`, wrapped in the same one-line `try` |
 | `File::open` + `BufReader::new(f).lines()` | `Files.lines(Path.of(p))`, wrapped in the same one-line `try` |
+| `Path`, `PathBuf`, `OsStr`, `path.display()` | `String`. `join`/`push`, `file_name`, `extension`, `file_stem` and `parent` are small helpers that follow Rust's component rules. `env::temp_dir()` is `$TMPDIR` or `/tmp`, as in Rust. |
+| `fs::{create_dir, create_dir_all, remove_file, remove_dir, remove_dir_all, rename, copy, metadata}` | The matching `Files` call, wrapped in the same one-line `try`. `Metadata` is a `BasicFileAttributes`. |
+| `OpenOptions::new().append(true).create(true).open(p)` | `Files.newOutputStream(Path.of(p), APPEND, CREATE)`. It must be built in one chain. |
+| `e.kind()`, `io::ErrorKind::NotFound` | the variant name as a `String`, mapped from the exception class (`NoSuchFileException` → `"NotFound"`) |
 | `std::process::exit(n)` | `System.exit(n)` |
 | `Instant::now()`, `.elapsed()`, `Duration` | `System.nanoTime()`, `java.time.Duration` |
 | `io::stdout().flush()` | `System.out.flush()` |
@@ -577,7 +584,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 - **std macros** are translated from their arguments, not their expansion: `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `write!`, `writeln!`, `panic!`, `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`, `vec!`, `matches!`, `unreachable!`, `todo!`, `unimplemented!`, `dbg!`. `dbg!(x * 2)` prints `x * 2 = 10` to stderr in both modes: the argument as written, without Rust's `[file:line:col]` prefix, and the value's Java `toString`. A bare `dbg!()` prints nothing.
   - `assert_eq!(a, b)` → `if (!Objects.equals(a, b)) throw new RuntimeException("assertion `left == right` failed\n  left: " + … );`
   - `matches!(e, P)` → `e instanceof P` or a switch expression returning a boolean.
-- **User `macro_rules!`** are expanded by the frontend, and every emitted node is tagged with the **call-site line**.
+- **User `macro_rules!`** are expanded by the frontend, and every emitted node is tagged with the **call-site line**. Calls in item position are replaced by the items they expand to. `stringify!` of a fragment prints the call-site source, not rust-analyzer's re-spaced tokens.
 
 ---
 
@@ -648,7 +655,7 @@ New lowering code should only be needed for structural constructs.
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 115 AoC / Exercism / Codeforces-style / generated / application / std-library programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 114/115 in exact mode; 114/115 in simple mode (43 print `{:?}` text, Java's parse error text or unsigned values differently). The other one is reported as unsupported: `app_units` (associated consts through a type parameter with no value).
+The sample is `tests/corpus/`: 127 AoC / Exercism / Codeforces-style / generated / application / std-library programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 127/127 in exact mode; 127/127 in simple mode (49 print `{:?}` text, Java's parse error text or unsigned values differently).
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.
@@ -683,7 +690,8 @@ Programs that hit these compile and run, but can print something different from 
 | `{:.N}` of ±infinity | Java prints `Infinity`; Rust prints `inf`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
-| Threads, `Mutex`, atomics, channels, `Path`/`PathBuf` | Unsupported: reported as errors, not mistranslated. |
+| Threads, `Mutex`, atomics, channels | Unsupported: reported as errors, not mistranslated. |
+| `impl Drop`, `async fn` | Reported as errors: Java has no destructors, and async is a non-goal. |
 
 Performance: `VecDeque` indexing other than the ends is O(i) (a warning is printed); everything else keeps Rust's complexity.
 

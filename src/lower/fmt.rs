@@ -1,6 +1,6 @@
 // Format strings (`format_args!` family) -> Java string concatenation / String.format.
 
-use ra_ap_hir::ScopeDef;
+use ra_ap_hir::{ModuleDef, ScopeDef};
 use ra_ap_syntax::{AstNode, AstToken, SyntaxNode, ast, ast::HasName};
 
 use super::std_map::{signum, unsigned_display, unsigned_string};
@@ -857,18 +857,35 @@ fn count_expr(
     }
 }
 
-// Inline-captured `{name}`: a local in scope at the macro call.
+// Inline-captured `{name}`: a local, const or static in scope at the macro call.
 fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
     let mut found = None;
+    let mut item = None;
     if let Some(scope) = cx.sema.scope(node) {
         scope.process_all_names(&mut |n, def| {
-            if found.is_none()
-                && n.as_str() == name
-                && let ScopeDef::Local(l) = def
-            {
-                found = Some((l.ty(cx.db), cx.cells.contains(&l)));
+            if n.as_str() != name {
+                return;
+            }
+            match def {
+                ScopeDef::Local(l) if found.is_none() => {
+                    found = Some((l.ty(cx.db), cx.cells.contains(&l)));
+                }
+                ScopeDef::ModuleDef(d @ ModuleDef::Const(c)) if item.is_none() => {
+                    item = Some((d, c.ty(cx.db)));
+                }
+                ScopeDef::ModuleDef(d @ ModuleDef::Static(s)) if item.is_none() => {
+                    item = Some((d, s.ty(cx.db)));
+                }
+                _ => {}
             }
         });
+    }
+    if found.is_none()
+        && let Some((def, t)) = item
+    {
+        let path = ast::make::path_from_text(name);
+        let e = super::items::lower_def_path(cx, &path, def);
+        return (e, cx.convert(&t));
     }
     let java = cx.lookup(name);
     match found {
@@ -915,7 +932,9 @@ fn format_one(
         return format_one(cx, node, text, &Ty::Str, &spec, counts, out);
     }
     // A `FpCategory` is its variant name, which `{:?}` prints as is.
-    if matches!(ty.strip_refs(), Ty::Other(n) if n.contains("FpCategory")) {
+    if matches!(ty.strip_refs(), Ty::Other(n) if n.contains("FpCategory"))
+        || (spec.kind == "?" && matches!(ty.strip_refs(), Ty::Other(n) if n == "ErrorKind"))
+    {
         let spec = Spec {
             kind: String::new(),
             ..spec.clone()
