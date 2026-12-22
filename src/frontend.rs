@@ -369,12 +369,16 @@ fn shared_cell(
         match t.as_adt()?.name(db).as_str() {
             "Rc" | "Arc" => shared = true,
             "Box" | "Pin" => {}
-            "Cell" | "RefCell" => {
+            "Cell" | "RefCell" | "Mutex" | "RwLock" => {
                 let inner = convert(sema, from, &t.type_arguments().next()?);
                 return (shared && crate::lower::is_cell_value_ty(&inner))
                     .then(|| Ty::CellArray(Box::new(inner)));
             }
-            _ => return None,
+            name => {
+                let first = t.type_arguments().next().map(|a| convert(sema, from, &a));
+                let inner = crate::ty::atomic_inner(name, first)?;
+                return shared.then(|| Ty::CellArray(Box::new(inner)));
+            }
         }
         let next = t.type_arguments().next()?;
         t = next;
@@ -568,8 +572,32 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                 }
                 "Result" => return Ty::Result(arg(0), arg(1)),
                 "Box" | "Rc" | "Arc" | "Weak" | "RefCell" | "Cell" | "Reverse" | "Wrapping"
-                | "Ref" | "RefMut" | "Pin" | "ManuallyDrop" | "Cow" => {
+                | "Ref" | "RefMut" | "Pin" | "ManuallyDrop" | "Cow" | "Mutex" | "RwLock"
+                | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => {
                     return *arg(0);
+                }
+                // Runtime classes from `thread_helpers.java`.
+                "JoinHandle" | "ScopedJoinHandle" | "Sender" | "SyncSender" | "Receiver" => {
+                    let java = match name.as_str() {
+                        "ScopedJoinHandle" => "JoinHandle",
+                        "SyncSender" => "Sender",
+                        n => n,
+                    };
+                    return Ty::Adt {
+                        name: java.to_string(),
+                        java: java.to_string(),
+                        args: vec![*arg(0)],
+                    };
+                }
+                "Scope" => {
+                    return Ty::Adt {
+                        name: "Scope".into(),
+                        java: "Scope".into(),
+                        args: Vec::new(),
+                    };
+                }
+                n if let Some(inner) = crate::ty::atomic_inner(n, args.first().cloned()) => {
+                    return inner;
                 }
                 "Ordering" => return Ty::Ordering,
                 _ => {}

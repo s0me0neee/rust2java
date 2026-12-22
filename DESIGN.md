@@ -538,6 +538,25 @@ Rust slices and appends are O(1) amortized; the naive Java (`substring`, `s += x
   local is a cursor moved inside a loop, so ordinary slicing still reads like plain Java.
 - `s.as_bytes()[i]` is `(int) s.charAt(i)` and `s.as_bytes().len()` is `s.length()`.
 
+### 12.1 Threads
+
+Spawned threads are real Java threads, but a global fair lock (`GIL`) lets only one run at a time. `main` takes it first, a spawned thread takes it before its closure runs, and a thread lets it go only while it blocks (`join`, `recv`, a full `sync_channel`, `sleep`) or yields (an atomic `load`, `yield_now`, `try_recv`). Rust programs are data-race free, so this gives the same results without translating each lock. It also means there is no parallel speedup.
+
+| Rust | Java |
+|---|---|
+| `thread::spawn(move \|\| …)`, `h.join()` | `thr_spawn(() -> …)` returns a `JoinHandle<T>`, and `join()` returns `Result<T, Object>`. A panicking thread prints its message and its `join()` is an `Err`. Threads are daemons: as in Rust, `main` returning ends the program. |
+| `thread::scope(\|s\| … s.spawn(…) …)` | `thr_scope(s -> …)`: the scope's threads are joined when it ends, and borrows are ordinary Java captures |
+| `Mutex<T>`, `RwLock<T>` | the same as `RefCell<T>` (§8): `lock()`/`write()` are `borrow_mut()`, `read()` is `borrow()`, and the `LockResult` is never an `Err`. A guard bound with `let` to a number aliases the cell array. |
+| `AtomicUsize` etc., `Arc<AtomicBool>` | a `Cell` of the number (a `static` one is a one-element array); `fetch_add` and friends read, then write, and `compare_exchange` returns a `Result`. The `Ordering` arguments are dropped. |
+| `mpsc::channel()`, `sync_channel(n)` | a `Chan` with a `Sender` and a `Receiver`. `recv()`/`iter()` end once the queue is empty and no `Sender` is left. |
+
+Rust disconnects a channel when the last `Sender` is dropped, so senders are counted. `clone()` adds one. These drop one (a second drop of the same `Sender` does nothing):
+- `drop(tx)`;
+- the end of a `move` closure passed to `spawn` that captures it;
+- the end of the scope of a `let` binding or by-value parameter whose every use only borrows it (`tx.send(..)`, `&tx`), emitted as `try { … } finally { tx.drop(); }`.
+
+Any other use moves the `Sender`, and the new owner drops it. A mutex held across a blocking call no longer excludes other threads, and `sync_channel(0)` holds one message instead of handing it over directly.
+
 ---
 
 ## 13. Non-std code the transpiler emits
@@ -550,6 +569,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 | `record Tuple3<A, B, C>(…)` etc. | a 3+-element tuple is used | a nested record with a `debug()` method, on the module class's last line. Pairs use `Map.Entry`. |
 | `@FunctionalInterface interface Fn3<…>` etc. | a closure with 3+ parameters is used | one line, on the module class's last line |
 | `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12) |
+| `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.1) |
 
 ---
 
@@ -574,7 +594,6 @@ There is **no helper library**. Apart from translations of the user's own types,
 **Phase C (later):**
 - generic arithmetic, trait impls on foreign types used through generics
 - `Drop`
-- `std::thread` + `Arc<Mutex>` + `mpsc` (`Thread`, `ReentrantLock`, `LinkedBlockingQueue`)
 - `#[test]` → a runnable test main
 
 ---
@@ -655,7 +674,7 @@ New lowering code should only be needed for structural constructs.
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 127 AoC / Exercism / Codeforces-style / generated / application / std-library programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 127/127 in exact mode; 127/127 in simple mode (49 print `{:?}` text, Java's parse error text or unsigned values differently).
+The sample is `tests/corpus/`: 131 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 131/131 in exact mode; 131/131 in simple mode (49 print `{:?}` text, Java's parse error text or unsigned values differently).
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.
@@ -690,7 +709,7 @@ Programs that hit these compile and run, but can print something different from 
 | `{:.N}` of ±infinity | Java prints `Infinity`; Rust prints `inf`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
-| Threads, `Mutex`, atomics, channels | Unsupported: reported as errors, not mistranslated. |
+| Threads | One runs at a time (§12.1): same output, no parallel speedup. `Condvar`, `Barrier` and thread names are not supported. |
 | `impl Drop`, `async fn` | Reported as errors: Java has no destructors, and async is a non-goal. |
 
 Performance: `VecDeque` indexing other than the ends is O(i) (a warning is printed); everything else keeps Rust's complexity.

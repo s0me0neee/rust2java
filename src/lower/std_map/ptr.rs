@@ -25,13 +25,86 @@ fn wrapper<'db>(cx: &Cx<'_, 'db>, ty: &ra_ap_hir::Type<'db>) -> Option<(Ty, bool
         match adt.name(cx.db).as_str() {
             "Rc" | "Arc" => shared = true,
             "Box" | "Pin" | "ManuallyDrop" => {}
-            "Cell" | "RefCell" => {
+            "Cell" | "RefCell" | "Mutex" | "RwLock" => {
                 let inner = t.type_arguments().next()?;
                 return Some((cx.convert(&inner), shared));
             }
-            _ => return None,
+            name => {
+                let first = t.type_arguments().next().map(|a| cx.convert(&a));
+                return crate::ty::atomic_inner(name, first).map(|inner| (inner, shared));
+            }
         }
         let next = t.type_arguments().next()?;
+        t = next;
+    }
+}
+
+// `Mutex`/`RwLock` are `RefCell`s: one thread runs at a time (see `thread_helpers.java`).
+fn is_lock_owner(owner: &str) -> bool {
+    matches!(owner, "Mutex" | "RwLock")
+}
+
+fn is_atomic_owner(owner: &str) -> bool {
+    owner == "Atomic" || (owner.starts_with("Atomic") && crate::ty::atomic_inner(owner, None).is_some())
+}
+
+// The cell behind a guard binding of a number (`let g = c.borrow_mut()`, `m.lock().unwrap()`):
+// the binding must alias the array, or writes through it would change a copy.
+pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
+    let ty = cx.sema.type_of_pat(&ast::Pat::IdentPat(ip.clone()))?.original;
+    let guard = ty.as_adt()?.name(cx.db);
+    if !matches!(
+        guard.as_str(),
+        "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
+    ) {
+        return None;
+    }
+    let mut call = match strip_parens(init) {
+        ast::Expr::MethodCallExpr(m) => m,
+        _ => return None,
+    };
+    if matches!(method_name(&call).as_str(), "unwrap" | "expect") {
+        call = match call.receiver().map(|r| strip_parens(&r)) {
+            Some(ast::Expr::MethodCallExpr(m)) => m,
+            _ => return None,
+        };
+    }
+    if !matches!(
+        method_name(&call).as_str(),
+        "borrow" | "borrow_mut" | "lock" | "read" | "write"
+    ) {
+        return None;
+    }
+    let recv = call.receiver()?;
+    let inner = is_array(cx, &recv)?;
+    is_handle(cx, &recv).then_some((recv, inner))
+}
+
+// `m.lock()` / `rw.read()`: the guard is the contents, and the `LockResult` is never an `Err`.
+pub(crate) fn is_lock_call(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
+    matches!(
+        method_name(m).as_str(),
+        "lock" | "read" | "write" | "into_inner" | "get_mut"
+    ) && m.receiver().is_some_and(|r| {
+        cx.sema.type_of_expr(&r).is_some_and(|t| lock_like(cx, &t.original))
+    })
+}
+
+fn lock_like(cx: &Cx, ty: &ra_ap_hir::Type<'_>) -> bool {
+    let mut t = ty.clone();
+    loop {
+        if t.is_reference() {
+            let Some((inner, _)) = t.as_reference() else { return false };
+            t = inner;
+            continue;
+        }
+        let Some(adt) = t.as_adt() else { return false };
+        match adt.name(cx.db).as_str() {
+            "Rc" | "Arc" | "Box" | "Pin" => {}
+            "Mutex" | "RwLock" => return true,
+            _ => return false,
+        }
+        let Some(next) = t.type_arguments().next() else { return false };
         t = next;
     }
 }
@@ -285,6 +358,11 @@ pub(super) fn fn_call(
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let (owner, name) = key.split_once("::")?;
+    let owner = if is_lock_owner(owner) || is_atomic_owner(owner) {
+        "RefCell"
+    } else {
+        owner
+    };
     if !matches!(
         owner,
         "Cell" | "RefCell" | "Rc" | "Arc" | "Weak" | "Box" | "Pin"
@@ -398,6 +476,12 @@ pub(super) fn method(
         return Some(lower_local_key_with(cx, m, out));
     }
     let owner = key.split_once("::").map(|(o, _)| o)?;
+    if is_atomic_owner(owner) {
+        return lower_atomic_op(cx, m, out);
+    }
+    if is_lock_owner(owner) {
+        return lower_lock_op(cx, m, out);
+    }
     if !matches!(owner, "Cell" | "RefCell" | "Rc" | "Arc" | "Box" | "Weak") {
         return None;
     }
@@ -413,6 +497,114 @@ pub(super) fn method(
         )),
         _ => lower_cell_op(cx, m.syntax(), key, &recv, &args, out),
     }
+}
+
+fn lower_lock_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Option<Expr> {
+    let recv = m.receiver()?;
+    let name = method_name(m);
+    let as_cell = match name.as_str() {
+        "lock" | "write" | "get_mut" | "into_inner" => "RefCell::borrow_mut",
+        "read" => "RefCell::borrow",
+        "try_lock" | "try_read" | "try_write" => "RefCell::try_borrow_mut",
+        "is_poisoned" => return Some(Expr::raw("false")),
+        "clear_poison" => return Some(Expr::raw("null")),
+        _ => return None,
+    };
+    let v = lower_cell_op(cx, m.syntax(), as_cell, &recv, &[], out)?;
+    let e = ast::Expr::MethodCallExpr(m.clone());
+    if as_cell.ends_with("try_borrow_mut")
+        || matches!(consumed_by(cx, &e).as_deref(), Some("unwrap" | "expect"))
+    {
+        return Some(v);
+    }
+    cx.needs_result = true;
+    Some(Expr::New {
+        ty: "Ok<>".into(),
+        args: vec![v],
+    })
+}
+
+// Atomics are plain cells under the global lock; `load` lets a spinning thread give way.
+fn lower_atomic_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Option<Expr> {
+    let recv = m.receiver()?;
+    let name = method_name(m);
+    let line = cx.line(m.syntax());
+    let args = arg_asts(m);
+    let t = cx.sema.type_of_expr(&recv)?.original.clone();
+    let (inner, _) = wrapper(cx, &t)?;
+    let simple_name = matches!(name.as_str(), "load" | "into_inner" | "get_mut" | "store");
+    if !simple_name && !stable_place(&recv) {
+        return Some(cx.unsupported(m.syntax(), "atomic read-modify-write on a complex receiver"));
+    }
+    let v = expr::lower_expr(cx, &recv, out);
+    let p = contents(cx, &recv, v);
+    let arg = |cx: &mut Cx, i: usize, out: &mut Vec<Stmt>| -> Option<Expr> {
+        Some(expr::lower_expr_as(cx, args.get(i)?, &inner, out))
+    };
+    let decl = super::super::stmt::decl_type(&inner);
+    let set = |out: &mut Vec<Stmt>, value: Expr| {
+        out.push(Stmt::new(
+            line,
+            StmtKind::Expr(Expr::Assign(Box::new(p.clone()), "=", Box::new(value))),
+        ));
+    };
+    Some(match name.as_str() {
+        "load" => {
+            super::sync::helpers(cx);
+            Expr::static_call("thr_yield", vec![p])
+        }
+        "into_inner" | "get_mut" => p,
+        "store" => {
+            let value = arg(cx, 0, out)?;
+            Expr::Assign(Box::new(p.clone()), "=", Box::new(value))
+        }
+        "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor"
+        | "fetch_max" | "fetch_min" | "fetch_nand" => {
+            let value = arg(cx, 0, out)?;
+            let value = Expr::name(push_local(cx, line, decl.clone(), Some(value), out, "arg"));
+            let old = push_local(cx, line, decl.clone(), Some(p.clone()), out, "old");
+            let o = Expr::name(old.clone());
+            let bin = |op: &'static str| Expr::bin(o.clone(), op, value.clone());
+            let new = match name.as_str() {
+                "swap" => value.clone(),
+                "fetch_add" => bin("+"),
+                "fetch_sub" => bin("-"),
+                "fetch_and" => bin("&"),
+                "fetch_or" => bin("|"),
+                "fetch_xor" => bin("^"),
+                "fetch_nand" if inner == Ty::Bool => Expr::Unary("!", Box::new(bin("&"))),
+                "fetch_nand" => Expr::Unary("~", Box::new(bin("&"))),
+                "fetch_max" => Expr::call(Expr::raw("Math"), "max", vec![o.clone(), value.clone()]),
+                _ => Expr::call(Expr::raw("Math"), "min", vec![o.clone(), value.clone()]),
+            };
+            let new = match inner.java().as_str() {
+                j @ ("byte" | "short") => Expr::Cast(j.to_string(), Box::new(new)),
+                _ => new,
+            };
+            set(out, new);
+            Expr::name(old)
+        }
+        "compare_exchange" | "compare_exchange_weak" => {
+            let current = arg(cx, 0, out)?;
+            let new = arg(cx, 1, out)?;
+            cx.needs_result = true;
+            let old = push_local(cx, line, decl.clone(), Some(p.clone()), out, "old");
+            let res = cx.fresh("res");
+            let rty = format!("Result<{0}, {0}>", inner.boxed());
+            push_raw(
+                out,
+                line,
+                format!(
+                    "{rty} {res}; if ({old} == {}) {{ {} = {}; {res} = new Ok<>({old}); }} else {res} = new Err<>({old});",
+                    render(&current),
+                    render(&p),
+                    render(&new)
+                ),
+            );
+            Expr::name(res)
+        }
+        _ => return None,
+    })
 }
 
 // `KEY.with(|v| body)` runs the closure at once on the thread-local static: the body is inlined.

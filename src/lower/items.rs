@@ -93,6 +93,11 @@ fn entry_point(cx: &mut Cx, file: &ast::SourceFile) -> String {
         }
         None => "main();".into(),
     };
+    let call = if cx.uses_threads {
+        format!("GIL.lock(); {call}")
+    } else {
+        call
+    };
     let (field, keep) = if cx.uses_args {
         ("static String[] ARGS; ", "ARGS = args; ")
     } else {
@@ -108,6 +113,10 @@ fn entry_point(cx: &mut Cx, file: &ast::SourceFile) -> String {
     format!(
         "{field}public static void main(String[] args) throws InterruptedException {{ {keep}Thread t = new Thread(null, () -> {{ try {{ {call} }} {panic} catch (StackOverflowError e) {{ System.out.flush(); System.err.println(\"thread 'main' has overflowed its stack\"); System.exit(134); }} }}, \"main\", 1L << 29); t.start(); t.join(); }}"
     )
+}
+
+fn interior_mut_text(t: &str) -> bool {
+    ["Cell", "Mutex", "RwLock", "Atomic"].iter().any(|w| t.contains(w))
 }
 
 // Simple mode: the Rust `main` itself is the Java entry point. False when it returns a value
@@ -126,6 +135,12 @@ fn plain_main(cx: &mut Cx, members: &mut [Member]) -> bool {
         "args"
     };
     m.header = format!("public static void main(String[] {param})");
+    if cx.uses_threads
+        && let Some(body) = &mut m.body
+    {
+        body.stmts
+            .insert(0, Stmt::new(m.line, StmtKind::Raw("GIL.lock();".into())));
+    }
     if cx.uses_args
         && let Some(body) = &mut m.body
     {
@@ -424,17 +439,18 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
     let record = crate::mode::simple()
         && kind != StructKind::Unit
         && !fields.is_empty()
-        // `Cell`/`RefCell` fields are written through `&self`, as plain field assignments.
+        // `Cell`/`RefCell`/`Mutex`/atomic fields are written through `&self`, as plain field
+        // assignments.
         && !s
             .syntax()
             .descendants()
             .filter_map(ast::RecordField::cast)
-            .any(|f| f.ty().is_some_and(|t| t.syntax().text().to_string().contains("Cell")))
+            .any(|f| f.ty().is_some_and(|t| interior_mut_text(&t.syntax().text().to_string())))
         && !s
             .syntax()
             .descendants()
             .filter_map(ast::TupleField::cast)
-            .any(|f| f.ty().is_some_and(|t| t.syntax().text().to_string().contains("Cell")))
+            .any(|f| f.ty().is_some_and(|t| interior_mut_text(&t.syntax().text().to_string())))
         && adt
             .and_then(|a| a.as_struct())
             .is_some_and(|st| super::values::record_ok(cx, st));
@@ -2717,6 +2733,10 @@ fn lower_const(
     node: &SyntaxNode,
 ) -> Option<Member> {
     let name = name?.text().to_string();
+    // `static N: AtomicU64`: the one-element array its initializer builds.
+    let cell = ast::Static::cast(node.clone())
+        .and_then(|st| cx.sema.to_def(&st))
+        .and_then(|st| super::std_map::ptr::array_cell(cx, &st.ty(cx.db)));
     let ty = ty.map(|t| cx.type_ref(&t)).unwrap_or(Ty::Other("?".into()));
     let body = body?;
     let saved = cx.save_method_state();
@@ -2731,7 +2751,7 @@ fn lower_const(
         line: cx.line(node),
         text: format!(
             "static final {} {} = {};",
-            ty.java(),
+            cell.map_or_else(|| ty.java(), |inner| format!("{}[]", inner.java())),
             escape_keyword(&name),
             crate::emit::render_expr(&v)
         ),

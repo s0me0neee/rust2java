@@ -21,6 +21,7 @@ pub mod iter;
 pub mod macros;
 pub mod mutret;
 pub mod pat;
+pub mod senders;
 pub mod std_map;
 pub mod stmt;
 pub mod throws;
@@ -64,6 +65,8 @@ pub struct Cx<'a, 'db> {
     pub from_names: HashMap<(String, String), String>,
     // A trait default with no `self` copied into an impl: `Self::NAME` is that impl's static.
     pub static_self: Option<String>,
+    // The file runs threads or channels: `main` takes the global lock (`thread_helpers.java`).
+    pub uses_threads: bool,
     pub diags: Vec<Diag>,
     // Correct output, but worth knowing (e.g. an operation slower than in Rust).
     pub warnings: Vec<Diag>,
@@ -274,6 +277,7 @@ pub fn lower_unit(sema: &Semantics<'_, RootDatabase>, unit: &Unit) -> Lowered {
         imports: BTreeSet::new(),
         from_names: HashMap::new(),
         static_self: None,
+        uses_threads: false,
         diags: Vec::new(),
         warnings: Vec::new(),
         scopes: Vec::new(),

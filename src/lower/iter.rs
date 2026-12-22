@@ -253,10 +253,9 @@ fn lower_for_kind(
                 if let Some(n) = simple_ident(field) {
                     cx.declare(&n);
                 }
-                cx.elem_aliases.insert(
-                    local,
-                    (seq.clone(), item.at(&idx), super::ElemAliasKind::List),
-                );
+                let at = alias_index(cx, f, item.at(&idx), line, &mut binds);
+                cx.elem_aliases
+                    .insert(local, (seq.clone(), at, super::ElemAliasKind::List));
                 continue;
             }
             super::pat::bind_pattern(cx, field, value, &mut binds);
@@ -294,11 +293,15 @@ fn lower_for_kind(
         let idx = cx.fresh("i");
         let header = format!("int {idx} = 0; {idx} < {}.size(); {idx}++", render(&list));
         let _ = cx.declare(&name);
+        let mut binds = Vec::new();
+        let at = alias_index(cx, f, idx, line, &mut binds);
         if let Some(local) = cx.sema.to_def(ip) {
             cx.elem_aliases
-                .insert(local, (render(&list), idx, super::ElemAliasKind::List));
+                .insert(local, (render(&list), at, super::ElemAliasKind::List));
         }
-        let body = loop_body(cx, f);
+        let mut body = loop_body(cx, f);
+        binds.append(&mut body.stmts);
+        body.stmts = binds;
         return match after {
             Some(after) => ForStmt::CountedThen { header, body, after },
             None => ForStmt::Counted { header, body },
@@ -771,6 +774,27 @@ fn iter_mut_for_each(
     Some(Expr::raw("null"))
 }
 
+// The index an element alias reads: a closure in the body (`s.spawn(move || *slot = ..)`) can
+// only capture a copy that stays fixed for the iteration.
+fn alias_index(cx: &mut Cx, f: &ast::ForExpr, at: String, line: u32, binds: &mut Vec<Stmt>) -> String {
+    let captured = f
+        .loop_body()
+        .is_some_and(|b| b.syntax().descendants().any(|n| ast::ClosureExpr::can_cast(n.kind())));
+    if !captured {
+        return at;
+    }
+    let name = cx.fresh("at");
+    binds.push(Stmt::new(
+        line,
+        StmtKind::Local {
+            ty: "int".into(),
+            name: name.clone(),
+            init: Some(Expr::raw(at)),
+        },
+    ));
+    name
+}
+
 // The bounds of a range written as `a..b` / `a..=b` / `RangeInclusive::new(a, b)`, or of an
 // immutable local initialised with one (a Java range is a one-shot stream, not a value to query).
 fn range_parts(cx: &Cx, e: &ast::Expr) -> Option<(Option<ast::Expr>, Option<ast::Expr>, bool)> {
@@ -849,6 +873,22 @@ fn for_each_source(
     elem_ty: &Ty,
     out: &mut Vec<Stmt>,
 ) -> Expr {
+    // `for v in rx` / `&rx` / `rx.iter()`: received values, until every Sender is gone.
+    let rx = match strip_parens(iterable) {
+        ast::Expr::RefExpr(r) => r.expr(),
+        ast::Expr::MethodCallExpr(m) if matches!(method_name(&m).as_str(), "iter" | "into_iter") => {
+            m.receiver()
+        }
+        e => Some(e),
+    };
+    if let Some(rx) = rx.filter(|r| super::std_map::sync::is_receiver(&cx.ty(r))) {
+        let v = expr::lower_expr(cx, &rx, out);
+        let stream = Expr::call(v, "iter", vec![]);
+        return Expr::Cast(
+            format!("Iterable<{}>", elem_ty.boxed()),
+            Box::new(Expr::raw(format!("{}::iterator", render(&stream)))),
+        );
+    }
     // `&v`, `v.iter()`, `v.into_iter()` over a collection: iterate the collection itself.
     let collection = match iterable {
         ast::Expr::MethodCallExpr(m)
@@ -1693,6 +1733,11 @@ fn lower_source(
             "iter" | "into_iter",
         ) => Expr::call(recv, "stream", vec![]),
         (Ty::Result(..), "iter") => Expr::call(Expr::call(recv, "ok", vec![]), "stream", vec![]),
+        // Received values block until the last Sender is gone (`thread_helpers.java`).
+        (t, "iter" | "into_iter" | "try_iter") if super::std_map::sync::is_receiver(t) => {
+            let java = if name == "try_iter" { "try_iter" } else { "iter" };
+            Expr::call(recv, java, vec![])
+        }
         (Ty::Vec(t) | Ty::Deque(t), "iter_mut") if !super::is_cell_value_ty(t) => {
             Expr::call(recv, "stream", vec![])
         }

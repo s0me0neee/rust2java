@@ -11,6 +11,7 @@ use crate::ty::{Int, Ty};
 pub(crate) mod big;
 pub(crate) mod coll;
 mod fs;
+pub(crate) mod sync;
 pub mod io;
 mod mem;
 pub(crate) mod num;
@@ -515,7 +516,8 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
     let line = cx.line(c.syntax());
     let ret = cx.ty(&ast::Expr::CallExpr(c.clone()));
     // Per-area hooks first; each returns None without lowering anything when the key isn't its own.
-    let hooks: [StdFnHook; 8] = [
+    let hooks: [StdFnHook; 9] = [
+        sync::fn_call,
         fs::fn_call,
         text::fn_call,
         num::fn_call,
@@ -581,6 +583,15 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
                 .unwrap_or_else(|| Expr::raw("null"));
         }
         "mem::drop" | "mem::forget" => {
+            // A dropped Sender/Receiver tells the other side (see `sync`).
+            if key == "mem::drop"
+                && let Some(a) = arg_asts(c).first()
+                && matches!(cx.ty(a).strip_refs(), Ty::Adt { java, .. } if java == "Sender" || java == "Receiver")
+            {
+                let v = expr::lower_expr(cx, a, out);
+                out.push(Stmt::new(line, StmtKind::Expr(Expr::call(v, "drop", vec![]))));
+                return Expr::raw("null");
+            }
             let mut args = expr::call_args(cx, c, out);
             if let Some(v) = args.pop()
                 && v.is_statement_expr()
@@ -1462,7 +1473,8 @@ pub fn lower_std_method(
         });
     }
     // Per-area hooks run before the receiver is lowered (e.g. `rc.borrow_mut().push(x)`).
-    let hooks: [StdMethodHook; 8] = [
+    let hooks: [StdMethodHook; 9] = [
+        sync::method,
         fs::method,
         text::method,
         num::method,

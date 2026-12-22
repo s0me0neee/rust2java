@@ -73,6 +73,15 @@ impl Int {
     }
 }
 
+// What an atomic holds: `AtomicUsize` (or the generic `Atomic<usize>`) is a `usize` cell.
+pub fn atomic_inner(name: &str, first_arg: Option<Ty>) -> Option<Ty> {
+    match name {
+        "Atomic" => first_arg.filter(|t| matches!(t, Ty::Int(_) | Ty::Bool)),
+        "AtomicBool" => Some(Ty::Bool),
+        n => Int::from_name(&n.strip_prefix("Atomic")?.to_lowercase()).map(Ty::Int),
+    }
+}
+
 thread_local! {
     // Any `Ty::Big` built while lowering a file: it needs `import java.math.BigInteger`.
     static BIG_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

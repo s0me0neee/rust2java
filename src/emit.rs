@@ -342,7 +342,12 @@ impl Printer {
             } => {
                 self.word("try");
                 self.block(body);
-                self.word(&format!("catch ({decl})"));
+                // An empty declaration is a `finally` block.
+                if decl.is_empty() {
+                    self.word("finally");
+                } else {
+                    self.word(&format!("catch ({decl})"));
+                }
                 self.block(handler);
             }
             StmtKind::Block(b) => self.block(b),

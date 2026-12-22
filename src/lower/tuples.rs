@@ -78,6 +78,7 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
             let t = cx.ty(&e);
             // A generic fn's `(T, T)` result is its own `Map.Entry`, whatever `T` is here.
             if let Some(f) = called_fn(cx, &e)
+                && super::calls::is_local_fn(cx, f)
                 && has_param(&cx.convert(&f.ret_type(cx.db)))
             {
                 excluded.extend(produced(&t));

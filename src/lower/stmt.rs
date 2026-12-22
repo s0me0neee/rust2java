@@ -34,9 +34,49 @@ pub fn lower_block(cx: &mut Cx, b: &ast::BlockExpr, dest: &Dest) -> Block {
 }
 
 pub fn lower_stmt_list(cx: &mut Cx, list: &ast::StmtList, dest: &Dest, out: &mut Vec<Stmt>) {
+    // Senders this block owns are dropped when it ends, so receivers see the disconnect.
+    let start = out.len();
+    let mut drops: Vec<(usize, Vec<String>)> = Vec::new();
+    let params = super::senders::param_drops(cx, list);
+    if !params.is_empty() {
+        drops.push((start, params));
+    }
     for s in list.statements() {
         lower_stmt(cx, &s, out);
+        if let ast::Stmt::LetStmt(l) = &s {
+            let names = super::senders::let_drops(cx, l);
+            if !names.is_empty() {
+                drops.push((out.len(), names));
+            }
+        }
     }
+    lower_stmt_list_tail(cx, list, dest, out);
+    let end_line = cx.end_line(list.syntax());
+    for (at, names) in drops.into_iter().rev() {
+        let body: Vec<Stmt> = out.drain(at..).collect();
+        let handler = names
+            .iter()
+            .map(|n| Stmt::new(end_line, StmtKind::Expr(Expr::call(Expr::name(n), "drop", vec![]))))
+            .collect();
+        let line = body.first().map_or(end_line, |s| s.line);
+        out.push(Stmt::new(
+            line,
+            StmtKind::Try {
+                body: Block {
+                    stmts: body,
+                    close_line: end_line,
+                },
+                decl: String::new(),
+                handler: Block {
+                    stmts: handler,
+                    close_line: end_line,
+                },
+            },
+        ));
+    }
+}
+
+fn lower_stmt_list_tail(cx: &mut Cx, list: &ast::StmtList, dest: &Dest, out: &mut Vec<Stmt>) {
     match list.tail_expr() {
         Some(tail) => lower_to_dest(cx, &tail, dest, out),
         None => {
@@ -301,6 +341,24 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
         return;
     }
     if matches!(ty, Ty::Iter(_)) && super::iter::lower_iter_let(cx, l, ip, &rust_name, &ty, out) {
+        return;
+    }
+    // `let mut g = c.borrow_mut();` / `m.lock().unwrap()` on a number: `g` is the cell itself.
+    if let Some(init) = l.initializer()
+        && let Some((recv, inner)) = super::std_map::ptr::guard_source(cx, ip, &init)
+    {
+        let line = cx.line(l.syntax());
+        let v = expr::lower_expr(cx, &recv, out);
+        let name = cx.declare(&rust_name);
+        cx.mark_cell(ip);
+        out.push(Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: format!("{}[]", inner.java()),
+                name,
+                init: Some(v),
+            },
+        ));
         return;
     }
     if let Some(inner) = super::std_map::ptr::array_cell_pat(cx, ip) {

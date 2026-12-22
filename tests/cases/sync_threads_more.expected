@@ -1,0 +1,7 @@
+["item0", "item1", "item2"]
+sum 14
+refcell 6
+mutex 80 ticks 3
+[1, 2, 3, 4, 5] done
+oks 30 total 300
+spun true

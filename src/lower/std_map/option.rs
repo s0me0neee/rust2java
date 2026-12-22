@@ -819,6 +819,7 @@ pub(super) fn is_unwrapped_source(cx: &Cx, recv_ast: &ast::Expr) -> bool {
                 method_name(mc).as_str(),
                 "read_line" | "read_to_string" | "read_to_end" | "write_all" | "write" | "flush"
             ) || (method_name(mc) == "open" && super::fs::is_open_options(mc))
+                || super::ptr::is_lock_call(cx, mc)
                 || (method_name(mc) == "parse" && super::text::direct_parse(cx, recv_ast).is_some())
                 || (method_name(mc) == "read"
                     && mc.receiver().is_some_and(|r| {
