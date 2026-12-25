@@ -437,7 +437,7 @@ The format string is compiled at transpile time into plain Java:
 | `{}` of a generic `T: Display` | `display_any(x)`: per-file helper; a `Double` goes through `display_float`, anything else `String.valueOf` |
 | `{:?}` | a type-directed inline expression (below) |
 | `{:#?}` | `debug_pretty(<compact debug>)`: per-file static helper that re-indents the compact text the way Rust's alternate form does (one item per line, trailing commas), skipping quoted strings/chars. A manual `impl Debug` built with `write!` gets re-indented too (Rust would print it unchanged). |
-| width, precision, alignment, `+`, `0`, `x`, `X`, `o`, `b` | `System.out.printf("%5d\n", n)` / `String.format`. Alignment is type-aware: Rust left-aligns strings by default and right-aligns numbers. `{:>8}` → `%8s`, `{:<8}` → `%-8s`, `{:08.3}` → `%08.3f`, `{:x}` → `%x`, `{:b}` → `Integer.toBinaryString`. |
+| width, precision, alignment, `+`, `0`, `x`, `X`, `o`, `b` | `System.out.printf("%5d\n", n)` / `String.format`. Alignment is type-aware: Rust left-aligns strings by default and right-aligns numbers. `{:>8}` → `%8s`, `{:<8}` → `%-8s`, `{:08.3}` → `%08.3f` in simple mode, `{:x}` → `%x`, `{:b}` → `Integer.toBinaryString`. |
 | dynamic `{:w$}` / `{:.*}` | a format string built at runtime: `String.format("%" + w + "s", s)` |
 | `^` centering | `" ".repeat(l) + t + " ".repeat(r)`, with `t`, `l` and `r` hoisted. Rust puts the odd space on the right. |
 | `{:e}` | `sci_float(..)` per-file helper (below) |
@@ -448,7 +448,7 @@ The format string is compiled at transpile time into plain Java:
 - Inline arguments `{name}` read the variable directly. Positional `{0}` and named `{x}` arguments are resolved at transpile time.
 - `{:e}`/`{:E}` (and `{:.Ne}`) use a per-file `sci_float` helper built on `BigDecimal`: shortest round-trip digits, or N digits rounded half-to-even like Rust.
 - A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both is reported.
-- Known gap: `%.Nf` rounds the shortest decimal form half-up, while Rust rounds the exact binary value, ties to even. `{:.2}` of `0.125` prints `0.13` (Rust `0.12`), and of `1.005` prints `1.01` (Rust `1.00`). It needs a value whose shortest form has a 5 right after the last printed digit, and nothing behind it: of 50,000 three-decimal values printed with two decimals, 2,500 differ (100 of them exact ties).
+- `{:.N}` of a float is `fixed_float(x, n)` in exact mode, a per-file helper on `BigDecimal`: Rust rounds the exact binary value, ties to even, while Java's `%.Nf` rounds the shortest decimal form half-up (`1.005` → `1.01`, Rust `1.00`). Of 50,000 three-decimal values printed with two decimals, 2,500 differ. Simple mode keeps `String.format("%.2f", x)`. A width around it is `%8s`.
 
 ### 10.1 `{:?}` without helpers
 
@@ -606,7 +606,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 | `@FunctionalInterface interface Fn3<…>`, `Consumer3<…>` etc. | a closure with 3+ parameters is used | one line after the program's class (its own file in multi-module crates) |
 | `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12). Other files of the crate import them from `Main`. |
 | `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.2). A crate of several files has them once, in `ThreadHelpers.java`: they must share one lock. |
-| per-file static helpers: `debug_str`, `debug_float`, `display_float`, `debug_any`, `debug_pretty`, `sci_float`, … (built in `lower/fmt.rs`), and `src/support/helpers/*.java` (128-bit math, ASCII char/str, paths and fs, slices, durations, `try_fold`, generic arithmetic, …) | a call needs one; there is no exact one-line std form | on the last line, via `fmt::file_helper`. The simple-mode post-pass drops the ones nothing calls. |
+| per-file static helpers: `debug_str`, `debug_float`, `display_float`, `fixed_float`, `debug_any`, `debug_pretty`, `sci_float`, … (built in `lower/fmt.rs`), and `src/support/helpers/*.java` (128-bit math, ASCII char/str, paths and fs, slices, durations, `try_fold`, generic arithmetic, …) | a call needs one; there is no exact one-line std form | on the last line, via `fmt::file_helper`. The simple-mode post-pass drops the ones nothing calls. |
 
 ---
 
@@ -709,13 +709,12 @@ Dependencies:
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--line-report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 161 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 154/161 in exact mode; 154/161 in simple mode (65 of them print `{:?}` text, Java's parse error text or unsigned values differently).
+The sample is `tests/corpus/`: 161 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 155/161 in exact mode; 154/161 in simple mode (65 of them print `{:?}` text, Java's parse error text or unsigned values differently).
 
-The pass rate of a sample that has been worked on says little about the next program. The last batch (`txt_*`, `sm_*`, `tr_*`, `ds_*`: 30 programs that lean on traits, generics and text) was measured before any fix: **7 of 30 passed in exact mode**; 12 were reported as unsupported, 7 failed in javac and 4 printed something wrong. None of the 3 multi-module projects written with it passed. After the fixes: 23 of 30 and 3 of 3. The rest:
+The pass rate of a sample that has been worked on says little about the next program. The last batch (`txt_*`, `sm_*`, `tr_*`, `ds_*`: 30 programs that lean on traits, generics and text) was measured before any fix: **7 of 30 passed in exact mode**; 12 were reported as unsupported, 7 failed in javac and 4 printed something wrong. None of the 3 multi-module projects written with it passed. After the fixes: 24 of 30 and 3 of 3. The rest:
 
 | Program | Why |
 |---|---|
-| `ds_heap` | `{:.1}` rounding (§10) |
 | `txt_codec` | bytes of non-ASCII text (§21) |
 | `ds_sim` | reported: `start()`/`end()` of a `RangeInclusive` parameter |
 | `sm_vm` | reported: a width on a type whose `Display` pads only some of its text |
@@ -754,8 +753,7 @@ Programs that hit these compile and run, but can print something different from 
 |---|---|
 | `usize`/`isize` past 2^31 | Only accumulating locals are widened to `long` (§6.1); parameters, returns, fields and indexes stay `int` and wrap. `usize::MAX`/`isize::MAX` are the `int` limits. |
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
-| `{:.N}` of ±infinity | Java prints `Infinity`; Rust prints `inf`. |
-| `{:.N}` rounding | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). |
+| `{:.N}` in simple mode | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). Infinity prints as `Infinity`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
 | Threads | One runs at a time (§12.2): same output, no parallel speedup. Thread names are not supported. |

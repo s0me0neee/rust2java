@@ -45,8 +45,8 @@ coll_ord_keys fmt_unsigned_debug iter_custom_impls iter_pulled_rest num_conversi
 num_edge_cases num_int_methods num_unsigned prog_bitops prog_numeric short_dbg_derive
 short_err_parse short_fmtw_width std_num num_method_values num_narrow_literals
 
-# Java's double formatting: 1.0E16, Infinity.
-fmt_debug prog_fmtx
+# Java's double formatting: 1.0E16, Infinity, `%.2f` rounding up at a 5.
+fmt_debug prog_fmtx fmt_float_rounding
 
 # `f64::min`/`max` are Java's `Math.min`/`max`, which return a NaN operand (also unsigned bits).
 core_float_ops

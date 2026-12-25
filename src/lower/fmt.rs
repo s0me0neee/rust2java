@@ -403,6 +403,13 @@ fn printf_conv(
             (if spec.kind == "X" { "X" } else { "o" }, true)
         }
         ("X" | "o" | "b", Ty::Int(_)) if text_ok => ("s", false),
+        // `fixed_float` text; Java has no `0` or `+` flag for `%s` (hand-built: NaN and inf get them too).
+        ("" | "?", Ty::F32 | Ty::F64) if has_prec && !crate::mode::simple() => {
+            if !text_ok {
+                return None;
+            }
+            ("s", false)
+        }
         ("" | "?", Ty::F32 | Ty::F64) if has_prec => ("f", true),
         ("" | "?", Ty::F32 | Ty::F64) if text_ok => ("s", false),
         // Rust pads non-numerics with spaces even under `0`.
@@ -446,7 +453,7 @@ fn printf_conv(
                 }
             }),
     );
-    if let Some(p) = precision {
+    if let Some(p) = precision.filter(|_| conv == "f" || !ty.is_float()) {
         segs.push(Expr::str_lit("."));
         segs.push(p);
     }
@@ -535,6 +542,7 @@ fn printf_piece(cx: &mut Cx, v: Expr, ty: &Ty, spec: &Spec, counts: &Counts) -> 
         arg
     } else {
         match t {
+            Ty::F32 | Ty::F64 if let Some(p) = counts.precision.clone() => fixed_float(cx, v, p),
             // Debug forces `.0`, Display drops it; `%s` pads whichever text this is.
             Ty::F32 | Ty::F64 if spec.kind == "?" => debug_float(cx, v, *t == Ty::F32),
             Ty::F32 | Ty::F64 => display_float(cx, v, *t == Ty::F32),
@@ -590,13 +598,22 @@ fn lower_printf(
         {
             return None;
         }
+        let digits = precision.clone().filter(|_| ty.is_float());
         let conv = if has_flags(spec) {
             printf_conv(spec, &ty, width, precision)?
         } else {
             let int = matches!(ty.strip_refs(), Ty::Int(_));
             (vec![Expr::str_lit(if int { "%d" } else { "%s" })], int)
         };
-        resolved.push((spec, v, ty, conv));
+        resolved.push((spec, v, ty, conv, digits));
+    }
+    // `fixed_float(x, 1) + "%"` needs no format string.
+    let joined = |(spec, _, ty, _, _): &(&Spec, Expr, Ty, _, _)| {
+        let flags = spec.width.is_some() || spec.plus || spec.zero || spec.alternate;
+        !has_flags(spec) || ty.is_float() && !flags && matches!(spec.kind.as_str(), "" | "?")
+    };
+    if !crate::mode::simple() && resolved.iter().all(joined) {
+        return None;
     }
     // Format text: adjacent literals merge; dynamic counts splice in with `+`.
     let mut format: Vec<Expr> = Vec::new();
@@ -611,7 +628,7 @@ fn lower_printf(
                 text.push_str(&quoted[1..quoted.len() - 1]);
             }
             Piece::Arg { .. } => {
-                let (spec, v, ty, (segs, value)) = resolved.next()?;
+                let (spec, v, ty, (segs, value), digits) = resolved.next()?;
                 for seg in segs {
                     match seg {
                         Expr::Raw(r) if r.starts_with('"') => text.push_str(&r[1..r.len() - 1]),
@@ -626,6 +643,8 @@ fn lower_printf(
                 float |= value && text.ends_with('f');
                 let arg = if plain_display(spec, &ty, &v) {
                     v
+                } else if let Some(p) = digits.filter(|_| !value) {
+                    fixed_float(cx, v, p)
                 } else if !value {
                     let plain = Spec {
                         width: None,
@@ -1121,16 +1140,7 @@ fn format_one(
         if ty.is_float()
             && let Some(p) = precision
         {
-            let fmt = Expr::bin(
-                Expr::bin(Expr::str_lit("%."), "+", p),
-                "+",
-                Expr::str_lit("f"),
-            );
-            Expr::call(
-                Expr::raw("String"),
-                "format",
-                vec![Expr::raw("Locale.ROOT"), fmt, v],
-            )
+            rounded(cx, v, p)
         } else {
             debug(cx, v, ty)
         }
@@ -1211,16 +1221,7 @@ fn format_one(
         digits
     } else if let Some(p) = precision {
         if ty.is_float() {
-            let fmt = Expr::bin(
-                Expr::bin(Expr::str_lit("%."), "+", p),
-                "+",
-                Expr::str_lit("f"),
-            );
-            Expr::call(
-                Expr::raw("String"),
-                "format",
-                vec![Expr::raw("Locale.ROOT"), fmt, v],
-            )
+            rounded(cx, v, p)
         } else if ty.is_str() {
             let tmp = hoist_string(cx, node, v, out);
             let len = Expr::call(
@@ -1616,6 +1617,32 @@ mod tests {
 }
 
 // Rust's float Display: shortest digits without exponent, `NaN`/`inf`/`-inf`, and `-0`.
+fn rounded(cx: &mut Cx, v: Expr, p: Expr) -> Expr {
+    if !crate::mode::simple() {
+        return fixed_float(cx, v, p);
+    }
+    let fmt = Expr::bin(
+        Expr::bin(Expr::str_lit("%."), "+", p),
+        "+",
+        Expr::str_lit("f"),
+    );
+    let args = vec![Expr::raw("Locale.ROOT"), fmt, v];
+    Expr::call(Expr::raw("String"), "format", args)
+}
+
+// `{:.N}`: Rust rounds the exact binary value, ties to even; Java's `%.2f` makes 1.005 a 1.01.
+fn fixed_float(cx: &mut Cx, v: Expr, p: Expr) -> Expr {
+    cx.import("java.math.BigDecimal");
+    cx.import("java.math.RoundingMode");
+    file_helper(
+        cx,
+        "static String fixed_float(double x, int p) { if (Double.isNaN(x)) return \"NaN\"; \
+         String s = Double.isInfinite(x) ? \"inf\" : new BigDecimal(Math.abs(x)).setScale(p, RoundingMode.HALF_EVEN).toPlainString(); \
+         return Double.doubleToRawLongBits(x) < 0 ? \"-\" + s : s; }",
+    );
+    Expr::static_call("fixed_float", vec![v, p])
+}
+
 pub(crate) fn display_float(cx: &mut Cx, v: Expr, f32: bool) -> Expr {
     cx.import("java.math.BigDecimal");
     // `BigDecimal.valueOf(float)` would widen first and print the double's extra digits.
