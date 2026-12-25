@@ -99,8 +99,10 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
   `std_fn_key` makes the keys such as `str::split_once`.
 - `lower/std_map/mod.rs`: std dispatch (`lower_std_fn_call`/`lower_std_method`/`lower_std_path`/
   `lower_std_ctor`) and shared helpers. Each area file (`text`, `num`, `option`, `coll`, `io`, `mem`, `ptr`,
-  `sync`, `fs`, `big`) has a `fn_call` and a `method` hook. The dispatcher tries them first. To add std
+  `sync`, `fs`, `big`, `arrays`) has a `fn_call` and a `method` hook. The dispatcher tries them first. To add std
   support, extend the area's hook and return `None`, without lowering anything, when the key isn't yours.
+  `lower/eval_order.rs` may run a hook a second time with its operands in locals, when their Java would
+  otherwise run twice, out of order, or only sometimes.
 - Simple-mode-only lowering: `lower/throws.rs` (Result as exceptions, decided per file by a pre-pass),
   `mutret.rs` (`&mut` primitive params become return values), `builders.rs` (`&mut String` →
   `StringBuilder`), `tuples.rs` (named tuple records). Mode checks belong at these choke points, not

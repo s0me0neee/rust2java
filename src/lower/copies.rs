@@ -227,6 +227,9 @@ fn fresh_in<'db>(cx: &mut Cx<'_, 'db>, ty: &Type<'db>, seen: &mut Vec<Adt>) -> b
     if ty.is_tuple() {
         return ty.tuple_fields(cx.db).iter().any(|t| fresh_in(cx, t, seen));
     }
+    if values::object_clone(cx, ty).is_some() {
+        return true;
+    }
     let Some(adt) = ty.as_adt() else {
         return false;
     };
@@ -302,7 +305,7 @@ pub fn deep<'db>(cx: &mut Cx<'_, 'db>, ty: &Type<'db>) -> bool {
     if let Some(e) = element(cx, ty) {
         return fresh(cx, &e);
     }
-    if ty.is_tuple() {
+    if ty.is_tuple() || ty.as_dyn_trait().is_some() {
         return fresh(cx, ty);
     }
     match std_name(cx, ty).as_deref() {
@@ -396,6 +399,10 @@ pub fn copy<'db>(cx: &mut Cx<'_, 'db>, v: Expr, ty: &Type<'db>) -> Expr {
             })
             .collect();
         return expr::tuple_expr(cx, &java, args);
+    }
+    if let Some(f) = values::object_clone(cx, ty) {
+        let owner = super::items::static_owner(cx, f);
+        return Expr::static_call(format!("{owner}.clone"), vec![v]);
     }
     let Some(adt) = ty.as_adt() else {
         return v;

@@ -72,6 +72,17 @@ pub fn render_expr(e: &Expr) -> String {
     p.out
 }
 
+pub fn render_stmts(stmts: &[Stmt]) -> String {
+    let mut p = Printer {
+        flat: true,
+        ..Default::default()
+    };
+    for s in stmts {
+        p.stmt(s);
+    }
+    p.out
+}
+
 // Renders a whole member on one line, for code that must move out of its Rust line.
 pub fn render_member_flat(m: &Member) -> String {
     let mut p = Printer {

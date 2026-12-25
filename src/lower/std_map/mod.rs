@@ -1,7 +1,7 @@
 // Std library calls, methods, paths and constructors -> Java standard library.
 
 use ra_ap_hir::ModuleDef;
-use ra_ap_syntax::{AstNode, ast, ast::HasArgList};
+use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasArgList};
 
 use super::{Cx, expr, traits};
 use crate::emit::render_expr as render;
@@ -9,6 +9,7 @@ use crate::jir::{Expr, LambdaBody, Stmt, StmtKind};
 use crate::ty::{Int, Ty};
 
 pub(crate) mod any;
+mod arrays;
 pub(crate) mod big;
 pub(crate) mod coll;
 mod fs;
@@ -115,7 +116,7 @@ pub(crate) fn push_local(
     name
 }
 
-fn push_raw(out: &mut Vec<Stmt>, line: u32, text: String) {
+pub(super) fn push_raw(out: &mut Vec<Stmt>, line: u32, text: String) {
     out.push(Stmt::new(line, StmtKind::Raw(text)));
 }
 
@@ -341,6 +342,43 @@ pub fn need_stdin(cx: &mut Cx) {
     }
 }
 
+// `v.into()` for a `v` that is already lowered.
+pub fn into_value(cx: &mut Cx, node: &SyntaxNode, v: Expr, from: &Ty, to: &Ty) -> Expr {
+    let (f, t) = (from.strip_refs(), to.strip_refs());
+    if f == t {
+        return v;
+    }
+    if let Ty::Big(_) = t
+        && let Some(e) = big::cast(cx, from, to, v.clone())
+    {
+        return e;
+    }
+    if let Some(e) = num::num_from(from, to, v.clone()) {
+        return e;
+    }
+    match (f, t) {
+        (Ty::Char | Ty::Param(_), Ty::Str) => Expr::call(Expr::raw("String"), "valueOf", vec![v]),
+        // A generic number is boxed as its own type.
+        (Ty::Param(_), Ty::F64) => {
+            let number = Expr::Cast("Number".into(), Box::new(v));
+            Expr::call(number, "doubleValue", vec![])
+        }
+        (_, Ty::Option(inner)) if inner.strip_refs() == f => opt_of(v),
+        (_, Ty::Adt { java, .. }) if !matches!(f, Ty::Param(_)) => {
+            Expr::static_call(format!("{java}.from"), vec![v])
+        }
+        _ => cx.unsupported(node, "this `into()`"),
+    }
+}
+
+// `v` as the argument of an `impl Into<..>` parameter: Java widens numbers by itself.
+pub fn into_param(cx: &mut Cx, node: &SyntaxNode, v: Expr, from: &Ty, to: &Ty) -> Expr {
+    match (into_value(cx, node, v, from, to), from.strip_refs()) {
+        (Expr::Cast(_, inner), Ty::Int(_) | Ty::F32) => *inner,
+        (e, _) => e,
+    }
+}
+
 // ---- std free functions ----------------------------------------------------------------------
 
 // `std::iter` sources: `repeat`, `once`, `empty`, `from_fn`, `repeat_with`, `successors`.
@@ -528,6 +566,21 @@ fn iter_fn(
     })
 }
 
+// A hook that declines may have lowered an argument first: what that hoisted must not run twice.
+pub(super) fn attempt(
+    cx: &mut Cx,
+    out: &mut Vec<Stmt>,
+    hook: impl FnOnce(&mut Cx, &mut Vec<Stmt>) -> Option<Expr>,
+) -> Option<Expr> {
+    let marks = (out.len(), cx.write_backs.len());
+    let e = hook(cx, out);
+    if e.is_none() {
+        out.truncate(marks.0);
+        cx.write_backs.truncate(marks.1);
+    }
+    e
+}
+
 pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Vec<Stmt>) -> Expr {
     let line = cx.line(c.syntax());
     let ret = cx.ty(&ast::Expr::CallExpr(c.clone()));
@@ -544,11 +597,11 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
         ptr::fn_call,
     ];
     for hook in hooks {
-        if let Some(e) = hook(cx, c, key, &ret, out) {
+        if let Some(e) = attempt(cx, out, |cx, out| hook(cx, c, key, &ret, out)) {
             return e;
         }
     }
-    if let Some(e) = iter_fn(cx, c, key, &ret, line, out) {
+    if let Some(e) = attempt(cx, out, |cx, out| iter_fn(cx, c, key, &ret, line, out)) {
         return e;
     }
     match key {
@@ -966,12 +1019,16 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             {
                 return big::from_bytes(cx, i, name, bytes);
             }
-            match args.into_iter().next().and_then(|b| num::from_bytes(k, b)) {
+            match args
+                .into_iter()
+                .next()
+                .and_then(|b| num::from_bytes(cx, k, b))
+            {
                 Some(e) => e,
                 None => cx.unsupported(c.syntax(), &format!("std function `{key}`")),
             }
         }
-        _ => match primitive_method_call(cx, c, key, &ret, line, out) {
+        _ => match primitive_method_call(cx, c, key, args, &ret, line, out) {
             Some(e) => e,
             None => {
                 // As written: the resolved key names std's internal module (`functions::spawn`).
@@ -1068,6 +1125,7 @@ fn primitive_method_call(
     cx: &mut Cx,
     c: &ast::CallExpr,
     key: &str,
+    args: Vec<Expr>,
     ret: &Ty,
     line: u32,
     out: &mut Vec<Stmt>,
@@ -1092,16 +1150,30 @@ fn primitive_method_call(
     if f.self_param(cx.db).is_none() && !matches!(name, "from_be" | "from_le") {
         return None;
     }
-    let mut args = expr::call_args(cx, c, out);
     if args.is_empty() {
         return None;
     }
+    primitive_method(cx, &t, args, name, ret, line, out)
+}
+
+// A primitive's method on already lowered operands, the receiver first.
+fn primitive_method(
+    cx: &mut Cx,
+    t: &Ty,
+    mut args: Vec<Expr>,
+    name: &str,
+    ret: &Ty,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
     let recv = args.remove(0);
-    match &t {
-        Ty::F32 | Ty::F64 => lower_float_method(cx, recv, args, t == Ty::F32, name, ret, line, out),
+    match t {
+        Ty::F32 | Ty::F64 => {
+            lower_float_method(cx, recv, args, *t == Ty::F32, name, ret, line, out)
+        }
         Ty::Int(i) => lower_int_method(cx, recv, args, *i, name, ret, line, out),
         Ty::Big(i) => big::method(cx, recv, args, *i, name),
-        _ => lower_small_method(cx, recv, &args, &t, name, ret, line, out),
+        _ => lower_small_method(cx, recv, &args, t, name, ret, line, out),
     }
 }
 
@@ -1451,7 +1523,15 @@ pub fn lower_std_ctor(
     args: &[Expr],
 ) -> Option<Expr> {
     let last = path.segment()?.name_ref()?.text().to_string();
-    let _ = c;
+    // As a receiver it has no target type, and the side that isn't given would be `Object`.
+    let targs = match cx.ty(&ast::Expr::CallExpr(c.clone())) {
+        Ty::Result(ok, err)
+            if super::calls::is_chained(c) && ok.is_nameable() && err.is_nameable() =>
+        {
+            format!("{}, {}", ok.boxed(), err.boxed())
+        }
+        _ => String::new(),
+    };
     match last.as_str() {
         "Some" => Some(opt_of(
             args.first().cloned().unwrap_or_else(|| Expr::raw("null")),
@@ -1460,14 +1540,14 @@ pub fn lower_std_ctor(
         "Ok" => {
             cx.needs_result = true;
             Some(Expr::New {
-                ty: "Ok<>".into(),
+                ty: format!("Ok<{targs}>"),
                 args: args.to_vec(),
             })
         }
         "Err" => {
             cx.needs_result = true;
             Some(Expr::New {
-                ty: "Err<>".into(),
+                ty: format!("Err<{targs}>"),
                 args: args.to_vec(),
             })
         }
@@ -1511,9 +1591,13 @@ pub fn lower_std_method(
             format!("({vs} instanceof {t} ? Optional.of(({t}) {vs}) : Optional.<{t}>empty())")
         });
     }
+    if name == "into" && super::into_params::is_converted(cx, &recv_ast) {
+        return expr::lower_expr(cx, &recv_ast, out);
+    }
     // Per-area hooks run before the receiver is lowered (e.g. `rc.borrow_mut().push(x)`).
-    let hooks: [StdMethodHook; 10] = [
+    let hooks: [StdMethodHook; 11] = [
         any::method,
+        arrays::method,
         sync::method,
         fs::method,
         text::method,
@@ -1524,14 +1608,14 @@ pub fn lower_std_method(
         mem::method,
         ptr::method,
     ];
-    if let Some(e) = super::entry::method(cx, m, out)
-        .or_else(|| ptr::unwrap_or_cloned(cx, m, out))
-        .or_else(|| super::copies::method(cx, m, out))
+    if let Some(e) = attempt(cx, out, |cx, out| super::entry::method(cx, m, out))
+        .or_else(|| attempt(cx, out, |cx, out| ptr::unwrap_or_cloned(cx, m, out)))
+        .or_else(|| attempt(cx, out, |cx, out| super::copies::method(cx, m, out)))
     {
         return e;
     }
     for hook in hooks {
-        if let Some(e) = hook(cx, m, recv_ty, key, out) {
+        if let Some(e) = attempt(cx, out, |cx, out| hook(cx, m, recv_ty, key, out)) {
             return e;
         }
     }
@@ -1793,8 +1877,17 @@ pub fn lower_std_method(
             args.extend(super::lengths::into_args(cx, m, method, &target));
             return Expr::static_call(format!("{java}.{method}"), args);
         }
+        if name == "into" && matches!(t, Ty::Param(_)) {
+            return into_value(cx, m.syntax(), recv, recv_ty, &ret);
+        }
         if matches!(t, Ty::Adt { .. }) {
             return cx.unsupported(m.syntax(), "`into()` from a user type");
+        }
+        if name == "try_into"
+            && let Some(len) = arrays::length(cx, m)
+        {
+            let list = simple(cx, recv, recv_ty, line, out);
+            return arrays::checked(cx, m, list, len);
         }
         // `[(k, v), ..].into()` is `HashMap::from`.
         if matches!((ret.strip_refs(), t), (Ty::Map { .. }, Ty::Vec(_))) {
@@ -1836,10 +1929,15 @@ pub fn lower_std_method(
             Expr::Unary("!", Box::new(Expr::call(recv, "equals", args)))
         }
         // `T: Ord` is `T extends Comparable<T>`.
-        (Ty::Param(_), "cmp") => Expr::call(recv, "compareTo", args),
+        (Ty::Param(_), "cmp" | "partial_cmp") if args.len() == 1 => {
+            let cmp = coll::ord_compare(cx, recv_ty, recv, args[0].clone());
+            match name.as_str() {
+                "cmp" => cmp,
+                _ => opt_of(cmp),
+            }
+        }
         // `a.as_ref()` on an `A: AsRef<[T]>` parameter, already the list itself.
         (Ty::Vec(_) | Ty::Str, "as_ref") => recv,
-        (Ty::Param(_), "partial_cmp") => opt_of(Expr::call(recv, "compareTo", args)),
         (Ty::Option(_) | Ty::Result(..), "to_string") => Expr::call(recv, "toString", vec![]),
         _ => cx.unsupported(m.syntax(), &format!("std method `{key}`")),
     }

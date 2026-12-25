@@ -28,7 +28,10 @@ pub struct IterParam<'db> {
 
 pub fn of<'db>(db: &'db RootDatabase, ty: &Type<'db>) -> Option<IterParam<'db>> {
     let p = ty.as_type_param(db)?;
-    let fixed = |t: &Type<'db>| t.clone().iterator_item(db).filter(|i| is_fixed(db, i));
+    let fixed = |t: &Type<'db>| {
+        let q = t.as_type_param(db).unwrap_or(p);
+        t.clone().iterator_item(db).filter(|i| is_fixed(db, q, i))
+    };
     if let Some(tr) = self_param_of(db, p) {
         let local = tr.module(db).krate(db).origin(db).is_local();
         return (local
@@ -61,12 +64,12 @@ pub fn of<'db>(db: &'db RootDatabase, ty: &Type<'db>) -> Option<IterParam<'db>> 
 }
 
 // `Item = char`, but not `I::Item`, nor the `T` of `impl<T, I: Iterator<Item = T>> .. for Evens<I>`,
-// which is another name for it.
-fn is_fixed(db: &RootDatabase, item: &Type<'_>) -> bool {
-    item_owner(db, item).is_none()
-        && !item
-            .as_type_param(db)
-            .is_some_and(|p| item_of_param(db, p).is_some())
+// which is another name for it. The `T` of a second `J: Iterator<Item = T>` is `I`'s, so `J` has none.
+fn is_fixed(db: &RootDatabase, owner: TypeParam, item: &Type<'_>) -> bool {
+    let own = |p: TypeParam| declared(db, p).unwrap_or(p);
+    let named =
+        item_param(db, item).or_else(|| item.as_type_param(db).and_then(|p| item_of_param(db, p)));
+    named.is_none_or(|p| own(p) != own(owner))
 }
 
 // The local type an impl is for, with its parameters.
@@ -153,12 +156,12 @@ fn find_impl(db: &RootDatabase, p: TypeParam) -> Option<(Impl, usize)> {
         };
         let bounded = arg
             .as_type_param(db)
-            .is_some_and(|q| q.trait_bounds(db).into_iter().any(|t| is_iterator(db, t)));
-        if !bounded {
+            .filter(|q| q.trait_bounds(db).into_iter().any(|t| is_iterator(db, t)));
+        let Some(q) = bounded else {
             continue;
-        }
+        };
         let item = arg.clone().iterator_item(db);
-        if item.is_some_and(|t| is_fixed(db, &t)) {
+        if item.is_some_and(|t| is_fixed(db, q, &t)) {
             return Some((imp, i));
         }
         loose.get_or_insert((imp, i));
@@ -213,6 +216,12 @@ pub fn adt_args<'db>(
     args.into_iter()
         .enumerate()
         .map(|(i, arg)| {
+            if params
+                .get(i)
+                .is_some_and(|p| super::writers::is_param(db, *p))
+            {
+                return None;
+            }
             let Some(param) = params.get(i).and_then(|p| of(db, &p.ty(db))) else {
                 return Some(arg);
             };

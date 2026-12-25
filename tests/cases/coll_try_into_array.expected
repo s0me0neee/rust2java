@@ -1,0 +1,7 @@
+Ok(513) Err("eof at 4")
+Some([1, 2]) None
+123 -1
+[99, 2] [1, 2, 3, 4]
+84148994
+[1, 2, 3, 4] 4
+[[Empty, Empty, Empty], [Empty, Empty, Wall(7)]] [Wall(1), Wall(1)]

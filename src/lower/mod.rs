@@ -10,21 +10,26 @@ macro_rules! lambda_params {
     (@base $v:ident) => { stringify!($v) };
 }
 
+mod bounds;
 pub mod builders;
 pub mod calls;
 pub mod copies;
 mod entry;
+mod eval_order;
 pub mod expr;
 pub mod fmt;
 pub mod generics;
 pub mod indexed;
+pub mod into_params;
 pub mod items;
 pub mod iter;
 pub mod iter_params;
 mod lengths;
 pub mod macros;
 pub mod mutret;
+mod narrow;
 pub mod open;
+mod pads;
 pub mod pat;
 pub mod senders;
 pub mod shared;
@@ -34,9 +39,12 @@ pub mod stmt;
 pub mod throws;
 pub mod traits;
 pub mod tuples;
+mod twins;
 pub mod values;
 pub mod views;
+mod visitors;
 pub mod wide;
+pub mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -143,9 +151,17 @@ pub struct Cx<'a, 'db> {
     pub variant_parts: HashMap<SyntaxNode, Vec<Option<String>>>,
     // Lowering a function of `known.slot_fns`: its `&mut T`s are `MutRef<T>`s.
     pub generic_slots: std::cell::Cell<bool>,
+    // Type parameters here that compare only through a cast (see `bounds`).
+    pub loose_params: Vec<String>,
+    // Impls another one stands for (see `twins`).
+    pub forwarders: Vec<ra_ap_hir::Impl>,
     pub slot_locals: std::cell::RefCell<HashMap<ra_ap_hir::Local<'db>, bool>>,
     // Expressions already evaluated into a Java local.
     pub held: HashMap<SyntaxNode, jir::Expr>,
+    // Operands whose Java text `eval_order` looks for in the call they are lowered into.
+    pub watched: HashMap<SyntaxNode, Option<String>>,
+    // Whether a function of the crate prints or changes anything.
+    pub fn_effects: std::cell::RefCell<HashMap<ra_ap_hir::Function, bool>>,
     // The binder of an `Entry::Occupied(e)` pattern -> its map and key.
     pub entry_aliases: HashMap<ra_ap_hir::Local<'db>, (String, String)>,
     // Every (Rust type, Java class) the crate stores as `dyn Any`; filled at the first downcast.
@@ -273,6 +289,8 @@ pub struct MethodState {
     ret_ty: Option<Ty>,
     loops: Vec<LoopFrame>,
     switch_depth: u32,
+    fn_def: Option<ra_ap_hir::Function>,
+    generic_slots: bool,
 }
 
 pub struct Lowered {
@@ -331,6 +349,10 @@ pub struct Learned {
     pub slot_fns: Vec<ra_ap_hir::Function>,
     // Enums a `&mut` is written through.
     pub enums: Vec<ra_ap_hir::Enum>,
+    // Functions whose `T: Ord` can't be a Java bound (see `bounds`).
+    pub loose_fns: Vec<ra_ap_hir::Function>,
+    // Functions whose `Fn(&mut T)` parameters are handed a `MutRef<T>` (see `visitors`).
+    pub visit_fns: Vec<ra_ap_hir::Function>,
 }
 
 impl Learned {
@@ -343,6 +365,16 @@ impl Learned {
         for f in &other.slot_fns {
             if !self.slot_fns.contains(f) {
                 self.slot_fns.push(*f);
+            }
+        }
+        for f in &other.loose_fns {
+            if !self.loose_fns.contains(f) {
+                self.loose_fns.push(*f);
+            }
+        }
+        for f in &other.visit_fns {
+            if !self.visit_fns.contains(f) {
+                self.visit_fns.push(*f);
             }
         }
         for e in &other.enums {
@@ -431,7 +463,11 @@ pub fn lower_unit(
         scrut_aliases: HashMap::new(),
         variant_parts: HashMap::new(),
         generic_slots: Default::default(),
+        loose_params: Vec::new(),
+        forwarders: Vec::new(),
         slot_locals: Default::default(),
+        watched: HashMap::new(),
+        fn_effects: Default::default(),
         held: HashMap::new(),
         entry_aliases: HashMap::new(),
         any_sources: None,
@@ -560,6 +596,9 @@ pub fn lower_unit(
     }
     if crate::ty::take_big_seen() {
         cx.import("java.math.BigInteger");
+    }
+    if crate::ty::take_writer_seen() {
+        cx.import("java.io.PrintStream");
     }
     let jf = JavaFile {
         package: unit.package.clone(),
@@ -1166,6 +1205,8 @@ impl<'a, 'db> Cx<'a, 'db> {
             ret_ty: self.ret_ty.take(),
             loops: std::mem::take(&mut self.loops),
             switch_depth: std::mem::replace(&mut self.switch_depth, 0),
+            fn_def: self.fn_def,
+            generic_slots: self.generic_slots.get(),
         }
     }
 
@@ -1202,6 +1243,8 @@ impl<'a, 'db> Cx<'a, 'db> {
         self.ret_ty = saved.ret_ty;
         self.loops = saved.loops;
         self.switch_depth = saved.switch_depth;
+        self.fn_def = saved.fn_def;
+        self.generic_slots.set(saved.generic_slots);
     }
 
     // Names taken so far in the current method; a lambda's own names can be released after it,

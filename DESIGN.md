@@ -302,6 +302,9 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 | arithmetic (`T: Add`) on generic `T` | `arith(a, '+', b)`: one generated static helper switching on the boxed number. Bit operations use `bits(a, '&', b)` and negation `neg_of(a)` the same way. A user type with the operator is tried first. |
 | `T: Clone` | nothing, unless some call or type fills `T` with a type the crate changes in place. Then the functions that clone a `T` take a `UnaryOperator<T>` (`copy_t`), and callers pass `P::clone`, `x -> x`, …; the derived `clone()` of a generic type takes them too. A trait method has no room for the parameter, so a clone there is a diagnostic. |
 | `I: Iterator` | `I` stands for its item: `struct Dedup<I: Iterator> { inner: I, last: Option<I::Item> }` → `class Dedup<I> { ListIterator<I> inner; Optional<I> last; }`, and `fn f<I: Iterator>(it: I)` → `<I> f(Stream<I> it)`. A bound that names the item (`Iterator<Item = char>`) leaves no type parameter. The bound may sit on the impl only. |
+| `T: Into<X>` used only as `x.into()` | the parameter is an `X` and the caller converts (`lower/into_params.rs`) |
+| `W: io::Write` | `PrintStream`. Passing anything but the program's own output (a `Vec<u8>`) is reported. |
+| `F: Fn(&mut T)` that a caller fills with a number or `String` | the closure takes a `MutRef<T>` (§8, `lower/visitors.rs`) |
 | `const N: usize` | not a Java type parameter. Its value is read off an array that has it (`a.size()`), else kept in a field of the struct (`Board(int used, int W, int H)`), else passed as a hidden `int N`. |
 | `T::default()`, `unwrap_or_default()` into `T` | a `Supplier<T>` parameter (`def_t`) passed down from the call sites; `() -> 0` / `() -> 0L` / `() -> ""` … where the type is concrete. Instantiations with no default literal (a struct, a list) are unsupported. |
 | `s.parse::<T>()`, `T::from_str(s)` (`T: FromStr`) | a parser parameter (`parse_t`) passed down the same way. Exact mode: `Function<String, Result<T, Object>>`, a lambda building the exact Result per concrete type. Simple mode: `Function<String, T>`, e.g. `sc.next(Integer::parseInt)`. `T` is found from the call's arguments or its result type (`let n: usize = sc.next()`). A user `FromStr` type passes its own `from_str` (`P::from_str` in simple mode). |
@@ -363,7 +366,11 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 - **Let chains (edition 2024).** `if let Some(x) = a && x > 3` → `if (a.isPresent() && a.get() > 3) { var x = a.get();`. `a` is hoisted first if it isn't a plain place. With record patterns it becomes `if (r instanceof Ok(var x) && x > 3)`, since Java scopes the binding the same way.
 - **`let … else`** → `if (!cond) { diverge }`, followed by the bindings.
 - **Shadowing** is handled by renaming (§3.3).
-- **Evaluation order.** Rust and Java both evaluate left to right. One exception: for a primitive `a[i] op= f()`, Rust evaluates `f()` first, so `f()` is hoisted when both sides have side effects.
+- **Evaluation order.** Rust and Java both evaluate left to right, each operand once. Where that isn't enough (`lower/eval_order.rs`):
+  - For `a[i()] = f()` and a primitive `a[i()] += f()`, Rust evaluates `f()` first, so it is hoisted. An index with side effects goes into a local, because `list.set(i, list.get(i) + 1)` names it twice.
+  - What a std call becomes may repeat, reorder or guard its operands. When one of them calls the crate's own functions or changes something, the printed Java is checked for that, and lowered again with the operands in locals if it shows.
+  - Statements a branch of an `if` value needs (`if c { Some(self.num()?) } else { None }`) stay inside that branch.
+  - `println!("{v:?} {}", v.pop())` reads the captured `v` after the explicit arguments.
 
 ### 9.1 Patterns
 
@@ -440,7 +447,8 @@ The format string is compiled at transpile time into plain Java:
 
 - Inline arguments `{name}` read the variable directly. Positional `{0}` and named `{x}` arguments are resolved at transpile time.
 - `{:e}`/`{:E}` (and `{:.Ne}`) use a per-file `sci_float` helper built on `BigDecimal`: shortest round-trip digits, or N digits rounded half-to-even like Rust.
-- Known small gap: Java's `%.Nf` rounds exact binary ties half-up (`0.125` → `0.13`), while Rust rounds half-to-even (`0.12`). This is accepted.
+- A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both is reported.
+- Known gap: `%.Nf` rounds the shortest decimal form half-up, while Rust rounds the exact binary value, ties to even. `{:.2}` of `0.125` prints `0.13` (Rust `0.12`), and of `1.005` prints `1.01` (Rust `1.00`). It needs a value whose shortest form has a 5 right after the last printed digit, and nothing behind it: of 50,000 three-decimal values printed with two decimals, 2,500 differ (100 of them exact ties).
 
 ### 10.1 `{:?}` without helpers
 
@@ -675,9 +683,9 @@ src/
   mode.rs        process-wide exact/simple and throws flags
   tuples.rs      simple-mode registry of named tuple records
   lower/         mod.rs (Cx, diagnostics), items, expr, stmt, pat, calls, fmt, macros, iter, generics,
-                 traits, values, views, indexed, wide, …; simple mode: throws, mutret, builders, tuples
+                 traits, values, views, indexed, wide, eval_order, …; simple mode: throws, mutret, builders, tuples
   lower/std_map/ mod.rs (dispatch + shared helpers) and one file per std area:
-                 text, num, big, option, coll, io, fs, mem, ptr, sync
+                 text, num, big, option, coll, arrays, io, fs, mem, ptr, sync
   support/       Result.java and helpers/*.java, included with include_str!
 tests/           cases.rs, programs.rs, simple.rs, core_coverage.rs, *_diagnostics.rs (§17)
 ```
@@ -701,7 +709,21 @@ Dependencies:
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--line-report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 131 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 131/131 in exact mode; 131/131 in simple mode (49 print `{:?}` text, Java's parse error text or unsigned values differently).
+The sample is `tests/corpus/`: 161 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 154/161 in exact mode; 154/161 in simple mode (65 of them print `{:?}` text, Java's parse error text or unsigned values differently).
+
+The pass rate of a sample that has been worked on says little about the next program. The last batch (`txt_*`, `sm_*`, `tr_*`, `ds_*`: 30 programs that lean on traits, generics and text) was measured before any fix: **7 of 30 passed in exact mode**; 12 were reported as unsupported, 7 failed in javac and 4 printed something wrong. None of the 3 multi-module projects written with it passed. After the fixes: 23 of 30 and 3 of 3. The rest:
+
+| Program | Why |
+|---|---|
+| `ds_heap` | `{:.1}` rounding (§10) |
+| `txt_codec` | bytes of non-ASCII text (§21) |
+| `ds_sim` | reported: `start()`/`end()` of a `RangeInclusive` parameter |
+| `sm_vm` | reported: a width on a type whose `Display` pads only some of its text |
+| `tr_poly` | reported: `T::ZERO` with a numeric `T` |
+| `tr_repository` | reported: copying a `T` in a trait method |
+| `txt_template` | reported: `impl<T: Into<Data>> From<Vec<T>> for Data` |
+
+In simple mode, `tr_iterext` also fails in javac and `tr_money` exits with 1.
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.
@@ -733,6 +755,7 @@ Programs that hit these compile and run, but can print something different from 
 | `usize`/`isize` past 2^31 | Only accumulating locals are widened to `long` (§6.1); parameters, returns, fields and indexes stay `int` and wrap. `usize::MAX`/`isize::MAX` are the `int` limits. |
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
 | `{:.N}` of ±infinity | Java prints `Infinity`; Rust prints `inf`. |
+| `{:.N}` rounding | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
 | Threads | One runs at a time (§12.2): same output, no parallel speedup. Thread names are not supported. |

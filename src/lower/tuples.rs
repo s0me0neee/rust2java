@@ -117,6 +117,13 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
             }
             if let ast::Expr::MethodCallExpr(m) = &e {
                 let name = super::iter::method_name(m);
+                // A user `FromIterator<(K, V)>` takes the pairs as entries.
+                if name == "collect"
+                    && matches!(t.strip_refs(), Ty::Adt { .. })
+                    && let Some(r) = m.receiver()
+                {
+                    excluded.extend(produced(&cx.ty(&r)));
+                }
                 if PRODUCERS.contains(&name.as_str()) {
                     excluded.extend(produced(&t));
                     // `unzip` takes the pairs apart as entries.

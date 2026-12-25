@@ -1,0 +1,26 @@
+a,b , 2
+abc b x "axc"
+abcb b x 1 "axcb"
+abc c Some(2)
+abc c true
+abc a true
+k=v = Some(("v", "k"))
+abc a Some("bc")
+ab 2 "abab"
+abc 1 Some('b')
+abc d "abcd"
+abc 0 2 Some("ab")
+abc 1 "bc"
+a-b-c 2 - ["a", "b-c"]
+a-b-c - Some(3)
+abc ABC true
+5 3 5
+x 3 3
+abc abd Less
+abc c 2
+abc 1 1 1 [('a', 1), ('b', 2), ('c', 3)]
+1 q 3 4 "1 \"q\"    3"
+1 2 "2 1 2"
+1 2 "2 1 2"
+2 3 "3.00"
+abc 1 1 1 297

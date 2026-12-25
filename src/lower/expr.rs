@@ -9,6 +9,18 @@ use crate::jir::{Expr, LambdaBody, Stmt, StmtKind, java_char_literal, java_strin
 use crate::ty::{Int, Ty};
 
 pub fn lower_expr(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
+    let v = lower_unwatched(cx, e, out);
+    // See `eval_order`; what is already in a local can be read any number of times.
+    if cx.watched.contains_key(e.syntax()) {
+        let text = crate::emit::render_expr(&v);
+        if text.contains('(') {
+            cx.watched.insert(e.syntax().clone(), Some(text));
+        }
+    }
+    v
+}
+
+fn lower_unwatched(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
     if let Some(v) = slots::lower(cx, e, out) {
         return v;
     }
@@ -297,6 +309,13 @@ fn is_plain(e: &ast::Expr) -> bool {
             | ast::Expr::ContinueExpr(_)
             | ast::Expr::TryExpr(_)
     ) && !matches!(e, ast::Expr::MacroExpr(m) if macros::is_diverging(m))
+        && (crate::mode::throws() || !contains_try(e.syntax()))
+}
+
+// `Some(self.block()?)`: the `?` is a statement in Java. A closure's own `?` stays inside it.
+fn contains_try(node: &ra_ap_syntax::SyntaxNode) -> bool {
+    ast::TryExpr::can_cast(node.kind())
+        || !ast::ClosureExpr::can_cast(node.kind()) && node.children().any(|c| contains_try(&c))
 }
 
 pub fn contains_let(e: &ast::Expr) -> bool {
@@ -312,17 +331,47 @@ pub fn contains_let(e: &ast::Expr) -> bool {
 
 fn lower_simple_if(cx: &mut Cx, i: &ast::IfExpr, out: &mut Vec<Stmt>) -> Expr {
     let c = lower_expr(cx, &i.condition().unwrap(), out);
-    let a = lower_expr(
-        cx,
-        &simple_block_tail(&i.then_branch().unwrap()).unwrap(),
-        out,
-    );
+    let (mut then, mut els) = (Vec::new(), Vec::new());
+    let tail = simple_block_tail(&i.then_branch().unwrap()).unwrap();
+    let a = lower_expr(cx, &tail, &mut then);
     let b = match i.else_branch().unwrap() {
-        ast::ElseBranch::Block(b) => lower_expr(cx, &simple_block_tail(&b).unwrap(), out),
-        ast::ElseBranch::IfExpr(ei) => lower_simple_if(cx, &ei, out),
+        ast::ElseBranch::Block(b) => lower_expr(cx, &simple_block_tail(&b).unwrap(), &mut els),
+        ast::ElseBranch::IfExpr(ei) => lower_simple_if(cx, &ei, &mut els),
     };
-    // javac types a bare `Optional.empty()` branch as Optional<Object>; give it a witness.
     let ty = cx.ty(&ast::Expr::IfExpr(i.clone()));
+    // What a branch needs to run first must not run when the other branch is taken.
+    if !then.is_empty() || !els.is_empty() {
+        let line = cx.line(i.syntax());
+        let name = cx
+            .fresh(&super::context_hint(&ast::Expr::IfExpr(i.clone())).unwrap_or("picked".into()));
+        out.push(Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: stmt::decl_type_explicit(&ty),
+                name: name.clone(),
+                init: None,
+            },
+        ));
+        let block = |mut stmts: Vec<Stmt>, v: Expr| {
+            let set = Expr::Assign(Box::new(Expr::name(&name)), "=", Box::new(v));
+            stmts.push(Stmt::new(line, StmtKind::Expr(set)));
+            crate::jir::Block {
+                stmts,
+                close_line: line,
+            }
+        };
+        let els = Stmt::new(line, StmtKind::Block(block(els, b)));
+        out.push(Stmt::new(
+            line,
+            StmtKind::If {
+                cond: c,
+                then: block(then, a),
+                els: Some(Box::new(els)),
+            },
+        ));
+        return Expr::name(name);
+    }
+    // javac types a bare `Optional.empty()` branch as Optional<Object>; give it a witness.
     let witness = |e: Expr| match (&e, ty.strip_refs()) {
         (Expr::Raw(s), Ty::Option(t)) if s == "Optional.empty()" => {
             Expr::raw(format!("Optional.<{}>empty()", t.boxed()))
@@ -334,7 +383,8 @@ fn lower_simple_if(cx: &mut Cx, i: &ast::IfExpr, out: &mut Vec<Stmt>) -> Expr {
 
 fn lower_literal(cx: &mut Cx, l: &ast::Literal, e: &ast::Expr) -> Expr {
     let ty = cx.ty(e);
-    literal_expr(cx, l, &ty)
+    let v = literal_expr(cx, l, &ty);
+    super::narrow::literal(cx, e, v)
 }
 
 // Java literal for a Rust literal of type `ty`; pattern lowering uses this for case labels too.
@@ -689,7 +739,10 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
     match op {
         BinaryOp::LogicOp(LogicOp::And) => Expr::bin(l, "&&", r),
         BinaryOp::LogicOp(LogicOp::Or) => Expr::bin(l, "||", r),
-        BinaryOp::CmpOp(CmpOp::Eq { negated }) => equality(&lt, l, &rt, r, negated),
+        BinaryOp::CmpOp(CmpOp::Eq { negated }) => {
+            let l = unboxed_operand(cx, &lhs, &lt, l, &rhs, &r);
+            equality(&lt, l, &rt, r, negated)
+        }
         BinaryOp::CmpOp(CmpOp::Ord { ordering, strict }) => {
             let sym = match (ordering, strict) {
                 (ast::Ordering::Less, true) => "<",
@@ -700,7 +753,7 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             if let Ty::Big(_) = lt.strip_refs() {
                 return std_map::big::compare(l, sym, r);
             }
-            ordered(cx, &lhs, &lt, l, &rt, r, sym)
+            ordered(cx, &lt, l, &rt, r, sym)
         }
         BinaryOp::ArithOp(a) => {
             if let Ty::Big(i) = lt.strip_refs() {
@@ -715,8 +768,13 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             if let Ty::Set { ordered, t } = lt.strip_refs() {
                 return set_op(cx, b, a, *ordered, t, l, r);
             }
+            // `impl Mul<Money> for i64` is a static method taking both operands.
+            if let Some(f) = cx.sema.resolve_bin_expr(b)
+                && let Some(call) = super::items::foreign_operator_call(cx, f, &l, &r)
+            {
+                return call;
+            }
             if matches!(rt.strip_refs(), Ty::Adt { .. }) {
-                // `impl Mul<V2> for f64` would need a free function; keep it explicit.
                 return cx.unsupported(b.syntax(), "a user type on the right of an operator");
             }
             if let Some(e) = std_map::unsigned_arith(&lt, a, l.clone(), r.clone()) {
@@ -799,15 +857,7 @@ pub(super) fn equality(lt: &Ty, l: Expr, rt: &Ty, r: Expr, negated: bool) -> Exp
 }
 
 // `l < r` and the other orderings (also `a.lt(&b)`).
-pub(super) fn ordered(
-    cx: &mut Cx,
-    lhs: &ast::Expr,
-    lt: &Ty,
-    l: Expr,
-    rt: &Ty,
-    r: Expr,
-    sym: &'static str,
-) -> Expr {
+pub(super) fn ordered(cx: &mut Cx, lt: &Ty, l: Expr, rt: &Ty, r: Expr, sym: &'static str) -> Expr {
     if is_ordering(lt) || is_ordering(rt) {
         let (l, r) = ordering_operands(l, lt, r, rt);
         return Expr::bin(l, sym, r);
@@ -818,13 +868,6 @@ pub(super) fn ordered(
     if lt.is_primitive() {
         return Expr::bin(l, sym, r);
     }
-    // `impl<T: Ord> Bag<T>`: the bound isn't on the Java class's `T`, so cast for compareTo.
-    let l = match lt.strip_refs() {
-        Ty::Param(t) if impl_declared_param(cx, lhs) => {
-            Expr::Cast(format!("Comparable<{t}>"), Box::new(l))
-        }
-        _ => l,
-    };
     let cmp = std_map::coll::ord_compare(cx, lt.strip_refs(), l, r);
     Expr::bin(cmp, sym, Expr::raw("0"))
 }
@@ -863,12 +906,56 @@ pub fn lower_cmp_method(
     let (l, lt) = slots::plain(cx, &lhs, l, lt);
     let (r, rt) = slots::plain(cx, &rhs, r, rt);
     Some(match name.as_str() {
-        "eq" | "ne" => equality(&lt, l, &rt, r, name == "ne"),
-        _ => ordered(cx, &lhs, &lt, l, &rt, r, sym),
+        "eq" | "ne" => {
+            let l = unboxed_operand(cx, &lhs, &lt, l, &rhs, &r);
+            equality(&lt, l, &rt, r, name == "ne")
+        }
+        _ => ordered(cx, &lt, l, &rt, r, sym),
     })
 }
 
 // Calls that hand back a collection element or other boxed value.
+// `|a, b| a == b`: two lambda parameters are boxed, and Java's `==` would compare references.
+fn unboxed_operand(cx: &Cx, lhs: &ast::Expr, lt: &Ty, l: Expr, rhs: &ast::Expr, r: &Expr) -> Expr {
+    let boxed = |a: &ast::Expr, e: &Expr| maybe_boxed(e) || is_lambda_param(cx, a);
+    let param = is_lambda_param(cx, lhs) || is_lambda_param(cx, rhs);
+    if lt.is_primitive() && param && boxed(lhs, &l) && boxed(rhs, r) {
+        return Expr::Cast(lt.strip_refs().java(), Box::new(l));
+    }
+    l
+}
+
+fn is_lambda_param(cx: &Cx, e: &ast::Expr) -> bool {
+    let e = match super::strip_parens(e) {
+        ast::Expr::RefExpr(r) => r.expr(),
+        ast::Expr::PrefixExpr(p) if p.op_kind() == Some(ast::UnaryOp::Deref) => p.expr(),
+        e => return is_closure_binding(cx, &e),
+    };
+    e.is_some_and(|e| is_lambda_param(cx, &e))
+}
+
+// `x` or `&x` as a whole closure parameter; a destructured one is a typed local by then.
+fn is_closure_binding(cx: &Cx, e: &ast::Expr) -> bool {
+    let Some(src) = cx.local_of_path(e).and_then(|l| {
+        let s = l.primary_source(cx.db);
+        s.as_ident_pat().cloned()
+    }) else {
+        return false;
+    };
+    let mut node = src.syntax().parent();
+    while let Some(n) = node {
+        if ast::RefPat::can_cast(n.kind()) || ast::ParenPat::can_cast(n.kind()) {
+            node = n.parent();
+            continue;
+        }
+        return ast::Param::can_cast(n.kind())
+            && n.ancestors()
+                .nth(2)
+                .is_some_and(|c| ast::ClosureExpr::can_cast(c.kind()));
+    }
+    false
+}
+
 fn maybe_boxed(e: &Expr) -> bool {
     match e {
         Expr::Call { name, .. } => {
@@ -1110,11 +1197,11 @@ fn lower_assign(
     {
         return e;
     }
-    let held = match op {
+    let mut held = match op {
         Some(_) => slots::hold_call(cx, lhs, out),
         None => Vec::new(),
     };
-    let e = lower_plain_assign(cx, lhs, rhs, op, out);
+    let e = lower_plain_assign(cx, lhs, rhs, op, &mut held, out);
     slots::release(cx, held);
     e
 }
@@ -1124,10 +1211,21 @@ fn lower_plain_assign(
     lhs: &ast::Expr,
     rhs: &ast::Expr,
     op: Option<ast::ArithOp>,
+    held: &mut Vec<ra_ap_syntax::SyntaxNode>,
     out: &mut Vec<Stmt>,
 ) -> Expr {
     let lt = cx.ty(lhs);
-    let r = lower_expr_as(cx, rhs, &lt, out);
+    let mut r = lower_expr_as(cx, rhs, &lt, out);
+    let overloaded = op.is_some() && matches!(lt.strip_refs(), Ty::Adt { .. });
+    if !overloaded && super::eval_order::runs_first(cx, lhs, rhs) {
+        let at = out.len();
+        read_early(cx, &mut r, rhs, at, out);
+    }
+    let in_tuple = matches!(super::strip_parens(lhs), ast::Expr::FieldExpr(f)
+        if f.expr().is_some_and(|b| matches!(cx.ty(&b).strip_refs(), Ty::Tuple(_))));
+    if !overloaded && (op.is_some() || in_tuple) {
+        held.extend(super::eval_order::hold_indexes(cx, lhs, out));
+    }
     let sym: &'static str = match op {
         None => "=",
         Some(a) => match arith_symbol(a, &lt) {
@@ -1717,6 +1815,9 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
                 Expr::call(v, "neg", vec![])
             } else if wrapping_u8(cx, &inner) {
                 mask_u8(Expr::Unary("-", Box::new(v)))
+            } else if matches!(super::strip_parens(&inner), ast::Expr::Literal(_)) {
+                let whole = ast::Expr::PrefixExpr(p.clone());
+                super::narrow::literal(cx, &whole, Expr::Unary("-", Box::new(v)))
             } else {
                 Expr::Unary("-", Box::new(v))
             }
@@ -2086,7 +2187,8 @@ fn tuple_field_assign(
         && cx
             .local_of_path(base)
             .is_some_and(|l| !cx.elem_aliases.contains_key(&l));
-    let Some(index) = index.filter(|i| *i < ts.len() && stable_place(base) && !through_ref) else {
+    let same_place = stable_place(base) || super::eval_order::is_repeatable(cx, base);
+    let Some(index) = index.filter(|i| *i < ts.len() && same_place && !through_ref) else {
         return cx.unsupported(lhs.syntax(), "assigning a tuple field here");
     };
     let b = crate::emit::render_expr(&lower_expr(cx, base, out));
@@ -2105,43 +2207,6 @@ fn tuple_field_assign(
     place_assign(cx, base, "=", rebuilt, out)
 }
 
-// Whether `e`'s type is an impl's type parameter that is `Ord` only by the impl's bound: the
-// Java class's own `T` (from the struct) then has no `Comparable` bound.
-fn impl_declared_param(cx: &Cx, e: &ast::Expr) -> bool {
-    let db = cx.db;
-    let Some(p) = cx
-        .sema
-        .type_of_expr(e)
-        .and_then(|t| t.original.strip_references().as_type_param(db))
-    else {
-        return false;
-    };
-    let ra_ap_hir::GenericDef::Impl(imp) = p.parent(db) else {
-        return false;
-    };
-    let self_ty = imp.self_ty(db);
-    let Some(adt) = self_ty.as_adt() else {
-        return false;
-    };
-    let Some(pos) = self_ty
-        .type_arguments()
-        .position(|a| a.as_type_param(db) == Some(p))
-    else {
-        return false;
-    };
-    let ordered = |t: &ra_ap_hir::TypeParam| {
-        t.trait_bounds(db)
-            .iter()
-            .any(|tr| matches!(tr.name(db).as_str(), "Ord" | "PartialOrd"))
-    };
-    let struct_param = ra_ap_hir::GenericDef::from(adt)
-        .type_or_const_params(db)
-        .into_iter()
-        .filter_map(|tp| tp.as_type_param(db))
-        .nth(pos);
-    !struct_param.is_some_and(|sp| ordered(&sp))
-}
-
 // A place that can be read now and assigned after the call: fields/indexes over a local or `self`.
 pub(super) fn stable_place(e: &ast::Expr) -> bool {
     match e {
@@ -2153,6 +2218,11 @@ pub(super) fn stable_place(e: &ast::Expr) -> bool {
                     .is_some_and(|ix| matches!(ix, ast::Expr::PathExpr(_) | ast::Expr::Literal(_)))
         }
         ast::Expr::ParenExpr(p) => p.expr().is_some_and(|x| stable_place(&x)),
+        // `self.vars.borrow_mut()` is the map itself in Java.
+        ast::Expr::MethodCallExpr(m) => {
+            m.name_ref().is_some_and(|n| n.text() == "borrow_mut")
+                && m.receiver().is_some_and(|r| stable_place(&r))
+        }
         _ => false,
     }
 }
@@ -2481,6 +2551,25 @@ fn lower_closure_inner(cx: &mut Cx, c: &ast::ClosureExpr) -> Expr {
                         .name()
                         .map(|n| n.text().to_string())
                         .unwrap_or_else(|| "_".into());
+                    let ty = cx.raw_pat_ty(&ast::Pat::IdentPat(ip.clone()));
+                    if slots::is_ref(cx, &ty) {
+                        super::visitors::note_closure(cx, c, at, &ip);
+                    } else if super::visitors::is_handed(cx, c, at) {
+                        // An object behind the `MutRef` is used as itself.
+                        let tmp = cx.fresh(&format!("{n}_ref"));
+                        params.push(tmp.clone());
+                        let line = cx.line(ip.syntax());
+                        let java = cx.declare(&n);
+                        prelude.push(Stmt::new(
+                            line,
+                            StmtKind::Local {
+                                ty: ty.strip_refs().java(),
+                                name: java,
+                                init: Some(Expr::call(Expr::name(tmp), "get", vec![])),
+                            },
+                        ));
+                        continue;
+                    }
                     params.push(cx.declare_param(&n));
                 }
                 Some(ast::Pat::WildcardPat(_)) | None => params.push(cx.fresh("unused")),
@@ -2622,7 +2711,7 @@ fn settled(v: &Expr) -> bool {
 }
 
 // Whether evaluating `e` may change something another operand reads: it calls something `&mut`.
-fn changes_state(cx: &Cx, e: &ast::Expr) -> bool {
+pub(super) fn changes_state(cx: &Cx, e: &ast::Expr) -> bool {
     let mutable = |e: &ast::Expr| {
         cx.sema
             .type_of_expr(e)
@@ -2642,6 +2731,7 @@ fn changes_state(cx: &Cx, e: &ast::Expr) -> bool {
 }
 
 fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
+    super::visitors::note_passed(cx, &a);
     {
         // `&mut s` / `out` of a `StringBuilder` hands over the builder itself.
         if matches!(cx.ty(&a), Ty::Ref { mutable: true, .. }) {
@@ -2655,6 +2745,7 @@ fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
         }
         // Re-passing a `&mut` cell parameter (`bump(n)` inside `fn f(n: &mut i32)`) passes the array.
         if matches!(cx.ty(&a), Ty::Ref { mutable: true, .. })
+            && matches!(cx.adjusted_ty(&a), Ty::Ref { mutable: true, .. })
             && let Some(cell) = cx.cell_path(&a)
             && !slots::wants(cx, &a)
         {
@@ -2675,6 +2766,23 @@ fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
             );
         }
         let want = cx.adjusted_ty(&a);
+        if super::writers::is_misfit(cx, &a) {
+            return cx.unsupported(
+                a.syntax(),
+                "this as a `Write` (only the program's output is)",
+            );
+        }
+        if let Some(to) = super::into_params::wanted(cx, &a)
+            && to.strip_refs() != want.strip_refs()
+        {
+            let v = lower_expr(cx, &a, out);
+            return super::std_map::into_param(cx, a.syntax(), v, &want, &to);
+        }
+        if stream_param(cx, &a)
+            && let Some(rest) = super::iter::rest_of_pulled(cx, &a)
+        {
+            return rest;
+        }
         // A collection passed as `I: IntoIterator` (or a crate iterator struct passed as
         // `impl Iterator`) goes in as its stream.
         if !matches!(want.strip_refs(), Ty::Iter(_))
@@ -2688,60 +2796,31 @@ fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
                 }
                 other => other,
             };
-            let v = lower_expr(cx, &src, out);
+            let v = match lower_expr(cx, &src, out) {
+                // `Vec::new()`: the diamond has no target once it's a receiver.
+                Expr::New { ty, args } if ty.ends_with("<>") && want.is_nameable() => {
+                    let java = want.java();
+                    let targs = java.find('<').map_or("", |i| &java[i..]);
+                    Expr::New {
+                        ty: format!("{}{targs}", ty.trim_end_matches("<>")),
+                        args,
+                    }
+                }
+                v => v,
+            };
             return match want.strip_refs() {
                 Ty::Map { .. } => Expr::call(Expr::call(v, "entrySet", vec![]), "stream", vec![]),
                 _ => Expr::call(v, "stream", vec![]),
             };
         }
-        let v = lower_expr_as(cx, &a, &want, out);
-        // Java only narrows int constants on assignment, not when passing an argument to a
-        // method of the program (std calls are lowered to expressions, not Java calls).
-        match (&v, want.strip_refs()) {
-            (Expr::Raw(s), Ty::Int(i))
-                if matches!(i.java(), "byte" | "short")
-                    && calls_local_fn(cx, &a)
-                    && s.trim_start_matches('-')
-                        .chars()
-                        .all(|c| c.is_ascii_digit()) =>
-            {
-                Expr::Cast(i.java().into(), Box::new(v))
-            }
-            _ => v,
-        }
+        lower_expr_as(cx, &a, &want, out)
     }
 }
 
 // Whether argument `a` fills a parameter that is a Java `Stream`: `I: IntoIterator<..>`,
 // `impl Iterator<..>` and the like.
 fn stream_param(cx: &Cx, a: &ast::Expr) -> bool {
-    let Some(list) = a.syntax().parent().and_then(ast::ArgList::cast) else {
-        return false;
-    };
-    let Some(pos) = list.args().position(|x| x.syntax() == a.syntax()) else {
-        return false;
-    };
-    let Some(call) = list.syntax().parent() else {
-        return false;
-    };
-    let params = if let Some(m) = ast::MethodCallExpr::cast(call.clone()) {
-        cx.sema
-            .resolve_method_call(&m)
-            .map(|f| f.params_without_self(cx.db))
-    } else if let Some(ast::Expr::PathExpr(p)) = ast::CallExpr::cast(call).and_then(|c| c.expr()) {
-        match p.path().and_then(|p| cx.sema.resolve_path(&p)) {
-            Some(ra_ap_hir::PathResolution::Def(ra_ap_hir::ModuleDef::Function(f))) => {
-                Some(f.assoc_fn_params(cx.db))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let Some(param) = params.and_then(|ps| ps.into_iter().nth(pos)) else {
-        return false;
-    };
-    matches!(cx.convert(param.ty()), Ty::Iter(_))
+    super::visitors::parameter(cx, a).is_some_and(|(_, t)| matches!(cx.convert(&t), Ty::Iter(_)))
 }
 
 // Whether argument `a` is passed to a function defined in the transpiled crate.

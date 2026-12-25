@@ -85,6 +85,8 @@ pub fn atomic_inner(name: &str, first_arg: Option<Ty>) -> Option<Ty> {
 thread_local! {
     // Any `Ty::Big` built while lowering a file: it needs `import java.math.BigInteger`.
     static BIG_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // A `Write` parameter or field: `import java.io.PrintStream`.
+    static WRITER_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -149,6 +151,10 @@ pub fn take_shared_types() -> Vec<SharedType> {
 
 pub fn take_big_seen() -> bool {
     BIG_SEEN.with(|b| b.replace(false))
+}
+
+pub fn take_writer_seen() -> bool {
+    WRITER_SEEN.with(|b| b.replace(false))
 }
 
 // Simplified view of a Rust type, as far as Java emission cares.
@@ -307,7 +313,12 @@ impl Ty {
                 ts.iter().map(Ty::boxed).collect::<Vec<_>>().join(", ")
             ),
             Ty::Ref { inner, .. } => inner.boxed(),
-            Ty::Adt { java, args, .. } if args.is_empty() => java.clone(),
+            Ty::Adt { java, args, .. } if args.is_empty() => {
+                if java == "PrintStream" {
+                    WRITER_SEEN.with(|b| b.set(true));
+                }
+                java.clone()
+            }
             Ty::Adt { java, args, .. } => format!(
                 "{}<{}>",
                 java,

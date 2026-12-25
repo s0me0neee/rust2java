@@ -33,11 +33,7 @@ pub(super) fn fn_call(
         | "String::from_utf8"
         | "String::from_utf8_lossy" => {
             let bytes = expr::call_args(cx, c, out).into_iter().next()?;
-            lambda_params!(cx; b);
-            let text = Expr::raw(format!(
-                "{}.stream().map({b} -> String.valueOf((char) (int) {b})).collect(Collectors.joining())",
-                crate::emit::render_expr(&bytes)
-            ));
+            let text = bytes_text(cx, bytes);
             // `.unwrap()` on a Result with an opaque std error is already dropped.
             let unwrapped = c
                 .syntax()
@@ -74,6 +70,15 @@ pub(super) fn fn_call(
 }
 
 // Std functions used as values (`map(String::from)`, `split(char::is_whitespace)`).
+// A `List<Integer>` of char codes back to text.
+fn bytes_text(cx: &mut Cx, bytes: Expr) -> Expr {
+    lambda_params!(cx; b);
+    Expr::raw(format!(
+        "{}.stream().map({b} -> String.valueOf((char) (int) {b})).collect(Collectors.joining())",
+        crate::emit::render_expr(&bytes)
+    ))
+}
+
 pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr> {
     let ModuleDef::Function(f) = def else {
         return None;
@@ -99,6 +104,30 @@ pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr
                 }
                 _ => super::num::num_from(from, &ret, Expr::name(&x))?,
             };
+            Expr::Lambda {
+                params: vec![x],
+                body: LambdaBody::Expr(Box::new(body)),
+            }
+        }
+        // `.map(Into::into)`
+        "Into::into" | "?::into" => {
+            let pe = ast::PathExpr::cast(path.syntax().parent()?)?;
+            let Ty::Fn { params, ret } = cx.ty(&ast::Expr::PathExpr(pe)) else {
+                return None;
+            };
+            let [from] = params.as_slice() else {
+                return None;
+            };
+            lambda_params!(cx; x);
+            let body = super::into_value(cx, path.syntax(), Expr::name(&x), from, &ret);
+            Expr::Lambda {
+                params: vec![x],
+                body: LambdaBody::Expr(Box::new(body)),
+            }
+        }
+        "String::from_utf8_lossy" => {
+            lambda_params!(cx; x);
+            let body = bytes_text(cx, Expr::name(&x));
             Expr::Lambda {
                 params: vec![x],
                 body: LambdaBody::Expr(Box::new(body)),
@@ -190,6 +219,42 @@ pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr
             }
         }
         "String::as_str" | "str::as_ref" | "String::as_ref" => Expr::raw("String::valueOf"),
+        // `.reduce(i64::wrapping_mul)`: the method form on lambda parameters.
+        k if k
+            .split_once("::")
+            .is_some_and(|(o, _)| Int::from_name(o).is_some() || matches!(o, "f32" | "f64")) =>
+        {
+            let pe = ast::PathExpr::cast(path.syntax().parent()?)?;
+            let Ty::Fn { params, ret } = cx.ty(&ast::Expr::PathExpr(pe.clone())) else {
+                return None;
+            };
+            let names: Vec<String> = params.iter().map(|_| cx.fresh("n")).collect();
+            let line = cx.line(pe.syntax());
+            let mut stmts = Vec::new();
+            let args: Vec<Expr> = names.iter().map(Expr::name).collect();
+            let body = super::primitive_method(
+                cx,
+                params.first()?.strip_refs(),
+                args,
+                k.rsplit("::").next()?,
+                &ret,
+                line,
+                &mut stmts,
+            )?;
+            let body = if stmts.is_empty() {
+                LambdaBody::Expr(Box::new(body))
+            } else {
+                stmts.push(Stmt::new(line, StmtKind::Return(Some(body))));
+                LambdaBody::Block(crate::jir::Block {
+                    stmts,
+                    close_line: line,
+                })
+            };
+            Expr::Lambda {
+                params: names,
+                body,
+            }
+        }
         k if k.starts_with("char::is_") => {
             let c = cx.fresh("c");
             let body = lower_small_method(
@@ -323,18 +388,6 @@ pub(super) fn method(
             f,
             vec![Expr::raw("Locale.ROOT")],
         ));
-    }
-    // The Formatter is the `StringBuilder` a Display impl writes into; like `write!`, the
-    // `fmt::Result` is dropped.
-    if matches!(key, "Formatter::write_str" | "Formatter::write_char") && cx.in_display {
-        let f = expr::lower_expr(cx, &m.receiver()?, out);
-        let arg = expr::lower_expr(cx, &arg_asts(m).into_iter().next()?, out);
-        let line = cx.line(m.syntax());
-        out.push(Stmt::new(
-            line,
-            StmtKind::Expr(Expr::call(f, "append", vec![arg])),
-        ));
-        return Some(Expr::raw("null"));
     }
     if let Some(view) = m.receiver().and_then(|r| cx.view_of(&r))
         && let Some(e) = view_method(cx, m, name, &view, out)

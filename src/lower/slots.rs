@@ -16,7 +16,7 @@ type Alias = (String, String, ElemAliasKind);
 // --- types ------------------------------------------------------------------------------------
 
 // `&mut i32`, `&mut Option<T>`, `&&mut String`.
-fn is_ref(cx: &Cx, ty: &Ty) -> bool {
+pub fn is_ref(cx: &Cx, ty: &Ty) -> bool {
     is_ref_or(ty, cx.generic_slots.get())
 }
 
@@ -492,6 +492,9 @@ fn binding_holds(cx: &Cx, local: Local, ip: &ast::IdentPat) -> bool {
             return part_of(m.expr());
         }
         if ast::Param::can_cast(node.kind()) {
+            if direct && is_ref(cx, &ty) && handed_param(cx, &node) {
+                return true;
+            }
             return match closure_receiver(&node) {
                 Some(recv) => part_of(Some(recv)),
                 None if direct && is_ref(cx, &ty) => param_by_ref(cx, &node),
@@ -511,6 +514,17 @@ fn binding_holds(cx: &Cx, local: Local, ip: &ast::IdentPat) -> bool {
         direct &= ast::ParenPat::can_cast(node.kind());
     }
     false
+}
+
+fn handed_param(cx: &Cx, param: &SyntaxNode) -> bool {
+    let Some(list) = param.parent().and_then(ast::ParamList::cast) else {
+        return false;
+    };
+    let at = list.params().position(|p| p.syntax() == param);
+    let closure = list.syntax().parent().and_then(ast::ClosureExpr::cast);
+    closure
+        .zip(at)
+        .is_some_and(|(c, at)| super::visitors::is_handed(cx, &c, at))
 }
 
 fn param_by_ref(cx: &Cx, param: &SyntaxNode) -> bool {
@@ -761,7 +775,10 @@ fn argument(cx: &Cx, args: &ast::ArgList, at: usize) -> bool {
                     _ => None,
                 })
                 .is_some_and(|f| field_keeps(cx, f)),
-            _ => false,
+            _ => args
+                .args()
+                .nth(at)
+                .is_some_and(|a| super::visitors::hands(cx, &a)),
         };
     }
     let Some(m) = ast::MethodCallExpr::cast(call) else {
@@ -1110,7 +1127,13 @@ fn changes(cx: &Cx, l: Local) -> bool {
             .is_some_and(|scope| expr::reassigned_in(cx, &scope, l))
 }
 
-fn pin(cx: &mut Cx, e: &ast::Expr, hint: &str, out: &mut Vec<Stmt>, held: &mut Vec<SyntaxNode>) {
+pub fn pin(
+    cx: &mut Cx,
+    e: &ast::Expr,
+    hint: &str,
+    out: &mut Vec<Stmt>,
+    held: &mut Vec<SyntaxNode>,
+) {
     let (value, ty) = if is_ref(cx, &cx.raw_ty(e)) && holds(cx, e) {
         (raw(cx, e, out), stored(cx, &cx.raw_ty(e)))
     } else {
@@ -2010,7 +2033,9 @@ pub fn closure_takes_cell(cx: &Cx, c: &ast::ClosureExpr, at: usize, ip: &ast::Id
         return false;
     }
     let e = ast::Expr::ClosureExpr(c.clone());
-    if let Some((_, _, Ty::Fn { params, .. })) = parameter_of(cx, &e) {
+    if let Some((_, ty)) = super::visitors::target(cx, &e)
+        && let Ty::Fn { params, .. } = ty.strip_refs()
+    {
         return params.get(at).is_some_and(|t| is_ref(cx, t));
     }
     let Some(call) = e

@@ -1,0 +1,6 @@
+Ok(()) Err("undefined y")
+Num(7) 1 2 -1
+Ok(2) Err("index 2 of 2") Err("not a list")
+List(RefCell { value: [Num(1), Num(9)] })
+Some(1) None [1, 0, 4] [0, 5]
+Ok(6) Err("no b") {"a": 6}

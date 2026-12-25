@@ -1,0 +1,11 @@
+Reply { status: 200, small: -3, body: "", codes: [], last: None } Reply { status: 404, small: 2, body: "x", codes: [1, 2], last: Some(-5) }
+Pair(7, -8) Pair(1, -1)
+Code(9) Move { dx: 1, dy: -1 }
+Ok(7) Err(-1)
+Some(5) 15
+[9, 8, 1, 2, 65535, 4, 5] true Some(1)
+[[0, 0, 0], [0, 0, -4]] [1, 2, 3]
+{1: 7, 2: 8} Some(7) true
+80 21
+[-1, 1, 2, 3] Some(3)
+(1, "a", 2) 2

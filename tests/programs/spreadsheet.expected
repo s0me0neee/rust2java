@@ -1,0 +1,19 @@
+        A         B         C         D    
+  1     10.00 price      #DIV/0    #CYCLE  
+  2     20.50    122.00     15.25  #CYCLE  
+  3     30.50     20.50   #TYPE    #DIV/0  
+A3 = Number(35.5)
+C1 = Number(28.4)
+D1 = Error("#CYCLE")
+Z9 = Empty
+B2 needs A1 A2 A3
+1A x: bad reference 1A
+A1 =1+: expected a value at 2
+A1 =FOO(1): no function FOO at 4
+A1 =(1: missing ) at 2
+AA100 =A1 A2: unexpected 'A' at 3
+A0 1: bad reference A0
+        A         B         C         D    
+  1     15.00 price         28.40  #CYCLE  
+  2     20.50    142.00     17.75  #CYCLE  
+  3     35.50     20.50   #TYPE        2.00

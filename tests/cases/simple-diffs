@@ -31,11 +31,19 @@ short_iter_collect short_opt_chain short_opt_seq short_txt_to_digit std_collecti
 std_mem std_option std_str std_vec text_conv text_edge_cases text_fnvalues text_methods
 text_split text_views_builders core_option_result core_iter_more core_cells_mem core_int_ops traits_generic_assoc
 core_char_str core_slice
+coll_order coll_retain_block coll_try_into_array items_branch_effects items_loose_ord
+items_match_or_binds items_order_effects items_order_index items_order_stmts items_self_output
+items_variant_hides_type iter_boxed_eq iter_field_next_if iter_key_effects iter_narrow_ranges
+iter_two_sources iter_zip_rev_loop num_order opt_order ptr_closure_generic
+ptr_get_mut_try text_order traits_into_param
+
+# `parse().unwrap_or(f())` is a `try`/`catch`, so `f` runs only when it is needed (also above):
+# text_order
 
 # Unsigned values past the signed range print (and compare) as Java's signed types.
 coll_ord_keys fmt_unsigned_debug iter_custom_impls iter_pulled_rest num_conversions
 num_edge_cases num_int_methods num_unsigned prog_bitops prog_numeric short_dbg_derive
-short_err_parse short_fmtw_width std_num
+short_err_parse short_fmtw_width std_num num_method_values num_narrow_literals
 
 # Java's double formatting: 1.0E16, Infinity.
 fmt_debug prog_fmtx
@@ -47,4 +55,4 @@ core_float_ops
 prog_calc prog_stdin_stats err_display
 
 # `max_by`/`max_by_key` are Java's `max`, which returns the first of equal maxima (also listed above):
-# coll_edge_cases
+# coll_edge_cases coll_order

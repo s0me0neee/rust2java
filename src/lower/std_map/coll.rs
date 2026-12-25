@@ -143,6 +143,14 @@ pub(crate) fn ord_comparator(cx: &mut Cx, ty: &Ty) -> Option<String> {
     }
 }
 
+pub(crate) fn natural_order(cx: &mut Cx, ty: &Ty) -> String {
+    if !crate::lower::bounds::is_loose(cx, ty) {
+        return "Comparator.naturalOrder()".into();
+    }
+    let (a, b) = (cx.fresh("a"), cx.fresh("b"));
+    format!("({a}, {b}) -> {}", compare_call(cx, ty, &a, &b))
+}
+
 // Java int expression comparing `a` with `b` the way Rust's `Ord` on `ty` does.
 pub(crate) fn compare_call(cx: &mut Cx, ty: &Ty, a: &str, b: &str) -> String {
     // Lists of array-able elements compare directly instead of through a cast lambda.
@@ -154,6 +162,10 @@ pub(crate) fn compare_call(cx: &mut Cx, ty: &Ty, a: &str, b: &str) -> String {
             .map(|c| format!(", {c}"))
             .unwrap_or_default();
         return format!("Arrays.compare({a}.toArray({e}[]::new), {b}.toArray({e}[]::new){extra})");
+    }
+    // `impl<T: Ord> Bag<T>`: the bound isn't on the Java class's `T`, so cast for compareTo.
+    if crate::lower::bounds::is_loose(cx, ty) {
+        return format!("((Comparable<{}>) {a}).compareTo({b})", ty.java());
     }
     let cmp = ord_comparator(cx, ty);
     call_comparator(cmp, ty, a, b)
@@ -460,6 +472,11 @@ pub(super) fn method(
         return Some(Expr::raw("null"));
     }
     if let Ty::Vec(elem) = recv_ty.strip_refs()
+        && key.ends_with("::dedup_by")
+    {
+        return Some(dedup_by(cx, m, recv_ty, elem, out));
+    }
+    if let Ty::Vec(elem) = recv_ty.strip_refs()
         && matches!(key.rsplit("::").next()?, "retain_mut" | "dedup_by_key")
     {
         return Some(mutable_vec_predicate(cx, m, recv_ty, elem, key, out));
@@ -555,6 +572,46 @@ pub(super) fn method(
             body: LambdaBody::Expr(Box::new(Expr::Unary("!", Box::new(test)))),
         }],
     ))
+}
+
+// `v.dedup_by(|a, b| same)`: `b` is the item kept before `a`.
+fn dedup_by(
+    cx: &mut Cx,
+    m: &ast::MethodCallExpr,
+    recv_ty: &Ty,
+    elem: &Ty,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    let (Some(receiver), Some(same)) = (m.receiver(), m.arg_list().and_then(|a| a.args().next()))
+    else {
+        return cx.unsupported(m.syntax(), "dedup_by() without a closure");
+    };
+    let shared = matches!(elem.strip_refs(), Ty::Adt { written: false, .. });
+    if !shared && expr::changes_state(cx, &same) {
+        return cx.unsupported(m.syntax(), "dedup_by() closure that changes its items");
+    }
+    let line = cx.line(m.syntax());
+    let list = expr::lower_expr(cx, &receiver, out);
+    let list = render(&simple(cx, list, recv_ty, line, out));
+    let f = expr::lower_expr(cx, &same, out);
+    let t = elem.boxed();
+    let test = push_local(
+        cx,
+        line,
+        format!("BiPredicate<{t}, {t}>"),
+        Some(f),
+        out,
+        "same",
+    );
+    let i = cx.fresh("i");
+    push_raw(
+        out,
+        line,
+        format!(
+            "for (int {i} = 1; {i} < {list}.size(); ) if ({test}.test({list}.get({i}), {list}.get({i} - 1))) {list}.remove({i}); else {i}++;"
+        ),
+    );
+    Expr::raw("null")
 }
 
 fn mutable_vec_predicate(
@@ -989,7 +1046,13 @@ pub fn lower_slot_assign(
     r: Expr,
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
-    let ast::Expr::MethodCallExpr(outer) = strip_parens(inner) else {
+    // `*v.get_mut(i)? = x`, `*v.get_mut(i).ok_or(e)? = x`: the `?` runs first, then the write.
+    let tried = match strip_parens(inner) {
+        ast::Expr::TryExpr(t) => Some(strip_parens(&t.expr()?)),
+        _ => None,
+    };
+    let whole = tried.clone().unwrap_or_else(|| strip_parens(inner));
+    let ast::Expr::MethodCallExpr(outer) = whole else {
         return None;
     };
     // `*cell.get_mut() += 1` on a one-element-array cell writes its element.
@@ -1001,10 +1064,12 @@ pub fn lower_slot_assign(
         let place = super::ptr::contents(cx, &recv, v);
         return Some(Expr::Assign(Box::new(place), sym, Box::new(r)));
     }
-    if !matches!(method_name(&outer).as_str(), "unwrap" | "expect") {
-        return None;
-    }
-    let ast::Expr::MethodCallExpr(call) = strip_parens(&outer.receiver()?) else {
+    let call = match (method_name(&outer).as_str(), &tried) {
+        ("unwrap" | "expect", None) | ("ok_or" | "ok_or_else", Some(_)) => outer.receiver()?,
+        (_, Some(option)) => option.clone(),
+        _ => return None,
+    };
+    let ast::Expr::MethodCallExpr(call) = strip_parens(&call) else {
         return None;
     };
     let base_ast = call.receiver()?;
@@ -1025,6 +1090,10 @@ pub fn lower_slot_assign(
         } else {
             Expr::name(push_local(cx, line, ty, Some(e), out, base))
         }
+    };
+    let r = match tried.is_some() && !crate::lower::fmt::is_pure(&r) {
+        true => Expr::name(push_local(cx, line, elem_ty.java(), Some(r), out, "value")),
+        false => r,
     };
     let base = expr::lower_expr(cx, &base_ast, out);
     let base = pure_or_local(cx, base, base_ty.strip_refs().java(), out, "slots");
@@ -1048,6 +1117,22 @@ pub fn lower_slot_assign(
         ("first_mut", false) => (Expr::raw("0"), Expr::call(base.clone(), "getFirst", vec![])),
         _ => return None,
     };
+    if tried.is_some() {
+        let mut held = vec![(base_ast.syntax().clone(), base.clone())];
+        if let Some(arg) = call.arg_list().and_then(|l| l.args().next()) {
+            held.push((arg.syntax().clone(), index.clone()));
+        }
+        cx.held.extend(held.iter().cloned());
+        crate::lower::stmt::lower_to_dest(
+            cx,
+            &strip_parens(inner),
+            &crate::lower::stmt::Dest::Discard,
+            out,
+        );
+        held.iter().for_each(|(n, _)| {
+            cx.held.remove(n);
+        });
+    }
     // A plain `=` on a missing map key inserts where Rust would panic; accepted.
     let value = if sym == "=" {
         r
@@ -1292,8 +1377,7 @@ pub(super) fn lower_vec_method(
         }
         "get" | "get_mut" => {
             if let Some(ast::Expr::RangeExpr(r)) = arg_asts.first() {
-                let sub = lower_slice_range(cx, recv, &Ty::Vec(Box::new(elem.clone())), r, out);
-                return Some(opt_of(sub));
+                return Some(slice_get_range(cx, recv, elem, r, ret, out));
             }
             // Not `stream().skip(i).findFirst()`: that walks i elements, making index loops quadratic.
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
@@ -2203,7 +2287,7 @@ pub(super) fn negate_lambda(f: Expr) -> Expr {
             params,
             body: LambdaBody::Expr(Box::new(Expr::Unary("!", e))),
         },
-        other => other,
+        other => Expr::call(Expr::raw("Predicate"), "not", vec![other]),
     }
 }
 
@@ -2641,7 +2725,7 @@ pub(super) fn lower_deque_method(
 
 pub(super) fn lower_heap_method(
     cx: &mut Cx,
-    _m: &ast::MethodCallExpr,
+    m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
     recv: Expr,
     args: Vec<Expr>,
@@ -2666,6 +2750,29 @@ pub(super) fn lower_heap_method(
         )),
         "pop" => Some(opt_nullable("poll")),
         "peek" => Some(opt_nullable("peek")),
+        "extend" => {
+            let source = m.arg_list().and_then(|a| a.args().next())?;
+            let items = args.into_iter().next()?;
+            let items = match cx.ty(&source).strip_refs() {
+                Ty::Iter(_) => Expr::call(items, "toList", vec![]),
+                _ => items,
+            };
+            Some(Expr::call(recv, "addAll", vec![items]))
+        }
+        "append" => {
+            let from = args.into_iter().next()?;
+            let from = render(&simple(cx, from, &cx.ty(recv_ast), line, out));
+            push_raw(
+                out,
+                line,
+                format!("{}.addAll({from}); {from}.clear();", render(&recv)),
+            );
+            Some(Expr::raw("null"))
+        }
+        "retain" => {
+            let keep = args.into_iter().next()?;
+            Some(Expr::call(recv, "removeIf", vec![negate_lambda(keep)]))
+        }
         "len" => Some(Expr::call(recv, "size", vec![])),
         "is_empty" => Some(Expr::call(recv, "isEmpty", vec![])),
         "clear" => Some(Expr::call(recv, "clear", vec![])),
@@ -2717,7 +2824,11 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         .into_iter()
         .zip(&exprs)
         .map(|(v, e)| match cx.ty(e).strip_refs() {
-            Ty::Int(i) if matches!(i.java(), "short" | "byte") && !matches!(v, Expr::Cast(..)) => {
+            Ty::Int(i)
+                if matches!(i.java(), "short" | "byte")
+                    && !matches!(&v, Expr::Cast(..))
+                    && !matches!(&v, Expr::Raw(s) if s.starts_with('(')) =>
+            {
                 Expr::Cast(i.java().into(), Box::new(v))
             }
             _ => v,
@@ -2801,6 +2912,22 @@ pub fn lower_repeat(
     count: &ast::Expr,
     out: &mut Vec<Stmt>,
 ) -> Expr {
+    let mut held = Vec::new();
+    if !cx.held.contains_key(elem.syntax()) && crate::lower::eval_order::has_effect(cx, elem) {
+        crate::lower::slots::pin(cx, elem, "item", out, &mut held);
+    }
+    let e = repeat(cx, node, elem, count, out);
+    crate::lower::slots::release(cx, held);
+    e
+}
+
+fn repeat(
+    cx: &mut Cx,
+    node: &ra_ap_syntax::SyntaxNode,
+    elem: &ast::Expr,
+    count: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Expr {
     let elem_ty = cx.ty(elem);
     let n = expr::lower_expr(cx, count, out);
     let n = if super::is_simple(&n) || cx.lambda_depth > 0 {
@@ -2830,6 +2957,24 @@ pub fn lower_repeat(
             args: vec![copies],
         };
     }
+    let variant = match strip_parens(elem) {
+        ast::Expr::PathExpr(p) => p.path().and_then(|p| cx.sema.resolve_path(&p)),
+        _ => None,
+    };
+    // `[Cell::Dead; n]`: nothing in it can change, so the slots share one object.
+    if let Some(ra_ap_hir::PathResolution::Def(ModuleDef::EnumVariant(_))) = variant {
+        let x = expr::lower_expr(cx, elem, out);
+        let copies = Expr::call(Expr::raw("Collections"), "nCopies", vec![n, x]);
+        // `mapToObj(i -> new ArrayList<>(..))` would infer the variant's own class.
+        let item = match cx.lambda_depth > 0 && elem_ty.is_nameable() {
+            true => elem_ty.boxed(),
+            false => String::new(),
+        };
+        return Expr::New {
+            ty: format!("ArrayList<{item}>"),
+            args: vec![copies],
+        };
+    }
     // Re-evaluate the element expression per slot: Rust clones it n times.
     let mut inner = Vec::new();
     cx.lambda_depth += 1;
@@ -2838,7 +2983,7 @@ pub fn lower_repeat(
     let place = matches!(
         strip_parens(elem),
         ast::Expr::PathExpr(_) | ast::Expr::FieldExpr(_)
-    );
+    ) || cx.held.contains_key(elem.syntax());
     let x = match cx.sema.type_of_expr(elem) {
         Some(t) if place && !t.original.is_copy(cx.db) => {
             crate::lower::copies::copy_part(cx, x, &t.original)
@@ -2962,6 +3107,68 @@ pub fn lower_slice_range(
             Expr::call(base, "subList", vec![from, to])
         }
         _ => cx.unsupported(r.syntax(), "slice by range on this type"),
+    }
+}
+
+// `v.get(a..b)`: `None` when the range doesn't fit.
+fn slice_get_range(
+    cx: &mut Cx,
+    recv: Expr,
+    elem: &Ty,
+    r: &ast::RangeExpr,
+    ret: &Ty,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    use ast::RangeItem;
+    let line = cx.line(r.syntax());
+    let index = Ty::Int(Int::Usize);
+    let list = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
+    let size = Expr::call(list.clone(), "size", vec![]);
+    let mut bound = |cx: &mut Cx, e: Option<ast::Expr>| {
+        let v = expr::lower_expr(cx, e.as_ref()?, out);
+        Some(simple(cx, v, &index, line, out))
+    };
+    let from = bound(cx, r.start());
+    let mut to = bound(cx, r.end());
+    if r.op_kind() == Some(ast::RangeOp::Inclusive) {
+        to = to.map(|e| Expr::bin(e, "+", Expr::raw("1")));
+    }
+    let mut tests = Vec::new();
+    if let Some(a) = &from {
+        if !r.start().is_some_and(|s| non_negative(cx, &s, 3)) {
+            tests.push(Expr::bin(a.clone(), ">=", Expr::raw("0")));
+        }
+        if let Some(b) = &to
+            && !in_order(r)
+        {
+            tests.push(Expr::bin(a.clone(), "<=", b.clone()));
+        }
+    }
+    if let Some(b) = to.as_ref().or(from.as_ref()) {
+        tests.push(Expr::bin(b.clone(), "<=", size.clone()));
+    }
+    let start = from.unwrap_or_else(|| Expr::raw("0"));
+    let part = Expr::call(list, "subList", vec![start, to.unwrap_or(size)]);
+    let fits = tests.into_iter().reduce(|a, b| Expr::bin(a, "&&", b));
+    match fits {
+        Some(c) => conditional(c, opt_of(part), opt_empty(super::opt_inner(ret).as_ref())),
+        None => opt_of(part),
+    }
+}
+
+// `0..n`, `2..5`, `i..i + 4`
+fn in_order(r: &ast::RangeExpr) -> bool {
+    use ast::RangeItem;
+    let (Some(a), Some(b)) = (r.start(), r.end()) else {
+        return true;
+    };
+    let number = |e: &ast::Expr| e.syntax().text().to_string().parse::<u64>().ok();
+    match (number(&a), number(&b)) {
+        (Some(0), _) => true,
+        (Some(x), Some(y)) => x <= y,
+        _ => matches!(&b, ast::Expr::BinExpr(s)
+            if s.op_kind() == Some(ast::BinaryOp::ArithOp(ast::ArithOp::Add))
+                && s.lhs().is_some_and(|l| l.syntax().text() == a.syntax().text())),
     }
 }
 

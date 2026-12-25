@@ -263,7 +263,14 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
             }
             ast::Item::Enum(e) => {
                 let impls = claim_impls(cx, items, adts[i], &mut claimed);
-                members.push(Member::Class(lower_enum(cx, e, adts[i], impls)));
+                let variants = e.variant_list().into_iter().flat_map(|l| l.variants());
+                let names = variants
+                    .filter_map(|v| Some(escape_keyword(v.name()?.text().as_ref())))
+                    .collect();
+                let package = cx.shared.package.clone();
+                let class =
+                    crate::frontend::hide(names, package, || lower_enum(cx, e, adts[i], impls));
+                members.push(Member::Class(class));
             }
             ast::Item::Impl(imp) => {
                 // An impl of a type from another module goes into that type's class.
@@ -450,6 +457,7 @@ fn guest_impls(cx: &Cx, adt: Option<Adt>, home: &[&ast::Impl]) -> Vec<ast::Impl>
     crate::frontend::package_impls(cx.db)
         .into_iter()
         .filter(|i| i.self_ty(cx.db).strip_references().as_adt() == Some(adt))
+        .filter(|i| !cx.forwarders.contains(i))
         .filter_map(|i| Some(cx.sema.source(i)?.value))
         .filter(|i| !home.iter().any(|h| h.syntax() == i.syntax()))
         .collect()
@@ -525,7 +533,7 @@ fn lower_guest_impls(
 }
 
 fn claim_impls<'a>(
-    cx: &Cx,
+    cx: &mut Cx,
     items: &'a [ast::Item],
     adt: Option<Adt>,
     claimed: &mut [bool],
@@ -543,7 +551,7 @@ fn claim_impls<'a>(
             out.push(imp);
         }
     }
-    out
+    super::twins::drop_forwarders(cx, out)
 }
 
 // --- structs -----------------------------------------------------------------------------
@@ -934,11 +942,16 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
             return empty_class(line, close_line, &name);
         };
         if derives.iter().any(|d| d == "Ord" || d == "PartialOrd")
-            && en.variants(cx.db).iter().any(|v| v.value(cx.db).is_some())
+            && !en
+                .variants(cx.db)
+                .iter()
+                .map(|v| v.eval(cx.db).ok())
+                .is_sorted_by(|a, b| a.is_some() && a <= b)
         {
+            // Java compares constants by position.
             cx.error(
                 e.syntax(),
-                "derive(Ord) on an enum with explicit discriminants is not supported",
+                "derive(Ord) on an enum whose discriminants aren't ascending",
             );
         }
         let variants: Vec<(String, i128, u32)> = en
@@ -1326,6 +1339,16 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
             members.push(Member::Method(m));
         }
     }
+    // `trait State: Debug`: `{:?}` of a `dyn State` asks the implementer.
+    let own_debug = members
+        .iter()
+        .any(|m| matches!(m, Member::Method(m) if m.header.ends_with(" debug()")));
+    if has_debug_bound(t) && !own_debug && !this.is_some_and(|tr| super::open::is_open(cx.db, tr)) {
+        members.push(Member::Raw {
+            line: cx.line(t.syntax()),
+            text: "String debug();".into(),
+        });
+    }
     cx.self_ty_java = saved_self;
     Some(Member::Class(Class {
         line: cx.line(t.syntax()),
@@ -1334,6 +1357,14 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
         close_line: cx.end_line(t.syntax()),
         trailer: Vec::new(),
     }))
+}
+
+fn has_debug_bound(t: &ast::Trait) -> bool {
+    let bounds = t.type_bound_list().into_iter().flat_map(|l| l.bounds());
+    bounds.filter_map(|b| b.ty()).any(|t| {
+        let text = t.syntax().text().to_string();
+        text.rsplit("::").next() == Some("Debug")
+    })
 }
 
 // --- impls -------------------------------------------------------------------------------
@@ -1986,10 +2017,13 @@ fn write_method(cx: &mut Cx, imp: &ast::Impl, target: &Target, header: &str) -> 
     }
     cx.in_display = saved_display;
     cx.self_ty_java = saved_self;
+    let mut body = crate::jir::Block { stmts, close_line };
+    // `None => return f.pad_integral(..)`
+    super::mutret::returns_in(&mut body, &format!("{fname}.toString()"));
     Some(Method {
         line,
         header: header.to_string(),
-        body: Some(crate::jir::Block { stmts, close_line }),
+        body: Some(body),
     })
 }
 
@@ -2264,6 +2298,8 @@ fn lower_fn_sig(
     cx.fn_def = def;
     cx.generic_slots
         .set(def.is_some_and(|d| cx.known.slot_fns.contains(&d.into())));
+    let loose = def.map(|d| super::bounds::loose_params(cx, d.into()));
+    let saved_loose = std::mem::replace(&mut cx.loose_params, loose.unwrap_or_default());
     let ret = match ret_override {
         Some(t) => t,
         None => match def {
@@ -2294,6 +2330,20 @@ fn lower_fn_sig(
         }
     }
     let outer_self = cx.self_name.clone();
+    if let Some((ty, pname)) = &self_param
+        && let Some(item) = ty.strip_prefix("Stream<").and_then(|t| t.strip_suffix('>'))
+        && let Some(local) = cx
+            .sema
+            .to_def(f)
+            .and_then(|d| d.assoc_fn_params(cx.db).first()?.as_local(cx.db))
+    {
+        let ty = Ty::Iter(Box::new(Ty::Param(item.to_string())));
+        if let Some(it) =
+            super::iter::pull_param(cx, local, f.syntax(), pname, &ty, line, &mut prelude)
+        {
+            cx.self_name = it;
+        }
+    }
     owned_self(cx, f, line, &mut prelude);
     // Simple mode: a `&mut` primitive parameter the function returns instead (`mutret`).
     let returned = super::mutret::param_of(cx, f);
@@ -2324,7 +2374,13 @@ fn lower_fn_sig(
                 None if builder => "StringBuilder".into(),
                 None if returns => ty.strip_refs().java(),
                 None if by_ref => Ty::MutRef(Box::new(ty.strip_refs().clone())).java(),
-                None => bound.map(Ty::java).unwrap_or_else(|| param_type(cx, &ty)),
+                None => {
+                    let ty = super::visitors::param_ty(cx, def, bound.unwrap_or(&ty));
+                    match bound {
+                        Some(_) => ty.java(),
+                        None => param_type(cx, &ty),
+                    }
+                }
             };
             match p.pat() {
                 Some(ast::Pat::IdentPat(ip)) if ip.pat().is_none() => {
@@ -2363,6 +2419,19 @@ fn lower_fn_sig(
                         cx.mark_cell_handle(&ip);
                     } else if is_cell_param(&ty) && !by_ref {
                         cx.mark_cell(&ip);
+                    } else if let Some(local) = cx.sema.to_def(&ip)
+                        && let Some(it) = super::iter::pull_param(
+                            cx,
+                            local,
+                            f.syntax(),
+                            &java,
+                            &ty,
+                            line,
+                            &mut prelude,
+                        )
+                        && let Some(scope) = cx.scopes.last_mut()
+                    {
+                        scope.insert(n.clone(), it);
                     }
                 }
                 Some(other) => {
@@ -2424,9 +2493,11 @@ fn lower_fn_sig(
         }
     }
     let generics = wrap_generics(&generics);
+    let boxed_unit = ret.is_unit() && def.is_some_and(|d| returns_type_param(cx, d.into()));
     let ret_java = match super::std_map::ptr::array_cell_ret(cx, f) {
         Some(inner) => format!("{}[]", inner.java()),
         None if returned_name.is_some() => returned_name.as_ref().unwrap().1.clone(),
+        None if boxed_unit => "Void".into(),
         None if ret.is_unit() => "void".to_string(),
         None if boxing.ret => ret.boxed(),
         None => ret.java(),
@@ -2449,11 +2520,15 @@ fn lower_fn_sig(
         if let Some((param, _)) = &returned_name {
             super::mutret::return_param(&mut block, param);
         }
+        if boxed_unit {
+            super::mutret::return_param(&mut block, "null");
+        }
         block
     });
     cx.ret_ty = None;
     cx.self_name = outer_self;
     cx.generic_slots.set(false);
+    cx.loose_params = saved_loose;
     cx.restore_method_state(saved);
     Method { line, header, body }
 }
@@ -2646,6 +2721,23 @@ pub fn param_type(cx: &mut Cx, ty: &Ty) -> String {
         return stmt::decl_type_explicit(&super::slots::declared(cx, ty));
     }
     stmt::decl_type_explicit(ty)
+}
+
+// `type Output = ()`: the interface's `Output visit()` is a `Void visit()` here.
+fn returns_type_param(cx: &Cx, f: Function) -> bool {
+    let tr = f
+        .as_assoc_item(cx.db)
+        .and_then(|a| match a.container(cx.db) {
+            AssocItemContainer::Impl(imp) => imp.trait_(cx.db),
+            AssocItemContainer::Trait(_) => None,
+        });
+    let declared = tr.and_then(|t| {
+        t.items(cx.db).into_iter().find_map(|i| match i {
+            ra_ap_hir::AssocItem::Function(g) if g.name(cx.db) == f.name(cx.db) => Some(g),
+            _ => None,
+        })
+    });
+    declared.is_some_and(|g| matches!(cx.convert(&g.ret_type(cx.db)), Ty::Param(_)))
 }
 
 // `&mut i32` / `&mut String` parameters are passed as one-element arrays.
@@ -3121,6 +3213,21 @@ pub fn lower_foreign_impl_call(
     ))
 }
 
+// An operator between a std type and a user type, from the user's `impl Mul<Money> for i64`.
+pub(super) fn foreign_operator_call(cx: &Cx, f: Function, l: &Expr, r: &Expr) -> Option<Expr> {
+    let AssocItemContainer::Impl(imp) = f.as_assoc_item(cx.db)?.container(cx.db) else {
+        return None;
+    };
+    if !imp.module(cx.db).krate(cx.db).origin(cx.db).is_local() || !imp_is_foreign(cx, imp) {
+        return None;
+    }
+    let class = foreign_impl_class(cx, imp)?;
+    Some(Expr::static_call(
+        format!("{class}.{}", method_java_name(cx, f)),
+        vec![l.clone(), r.clone()],
+    ))
+}
+
 // Trait associated fns called on a concrete local type: `<Type>::method(..)`.
 pub fn lower_trait_static_call(
     cx: &mut Cx,
@@ -3456,6 +3563,12 @@ fn generic_param_decls(
         if crate::frontend::as_ref_target(&tp).is_some() {
             continue;
         }
+        if cx.sema.to_def(&tp).is_some_and(|p| {
+            super::into_params::target(cx.sema, cx.module, p).is_some()
+                || super::writers::is_param(cx.db, p)
+        }) {
+            continue;
+        }
         // `I: Iterator` stands for its item type; with `Item = T` it is just `Stream<T>`.
         let iter = cx
             .sema
@@ -3465,6 +3578,10 @@ fn generic_param_decls(
             continue;
         }
         let mut bounds: Vec<String> = Vec::new();
+        let loose = cx.sema.to_def(&tp).is_some_and(|p| {
+            matches!(p.parent(cx.db), ra_ap_hir::GenericDef::Function(_))
+                && super::bounds::unbounded(cx, p)
+        });
         if let Some(bl) = tp.type_bound_list() {
             for b in bl.bounds() {
                 if let Some(s) = bound_java(cx, &b, &name) {
@@ -3486,6 +3603,7 @@ fn generic_param_decls(
                 }
             }
         }
+        bounds.retain(|b| !(loose && b.starts_with("Comparable<")));
         if bounds.is_empty() {
             out.push(name);
         } else {
@@ -3609,6 +3727,14 @@ pub fn debug_to_string_types(roots: &[SyntaxNode]) -> std::collections::HashSet<
             out.insert(escape_keyword(name.text().as_ref()));
         }
     }
+    // Their interface declares `debug()`.
+    let with_debug: std::collections::HashSet<String> = roots
+        .iter()
+        .flat_map(|r| r.descendants())
+        .filter_map(ast::Trait::cast)
+        .filter(has_debug_bound)
+        .filter_map(|t| Some(t.name()?.text().to_string()))
+        .collect();
     for imp in roots
         .iter()
         .flat_map(|r| r.descendants())
@@ -3617,7 +3743,12 @@ pub fn debug_to_string_types(roots: &[SyntaxNode]) -> std::collections::HashSet<
         let fmt_trait = imp
             .trait_()
             .map(|t| t.syntax().text().to_string())
-            .is_some_and(|t| t.ends_with("Display") || t.ends_with("Debug"));
+            .is_some_and(|t| {
+                let bare = t.split('<').next().unwrap_or(&t);
+                t.ends_with("Display")
+                    || t.ends_with("Debug")
+                    || with_debug.contains(bare.rsplit("::").next().unwrap_or(bare))
+            });
         let self_name = imp.self_ty().and_then(|t| match t {
             ast::Type::PathType(p) => p
                 .path()?
@@ -4201,6 +4332,7 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
     }
     match ty.strip_refs() {
         Ty::Int(i) if i.is_long() => "0L".into(),
+        Ty::Int(i) if matches!(i.java(), "byte" | "short") => format!("({}) 0", i.java()),
         Ty::Int(_) => "0".into(),
         Ty::Big(_) => "BigInteger.ZERO".into(),
         Ty::F32 => "0.0f".into(),
@@ -4280,7 +4412,7 @@ pub fn adt_java_name(cx: &Cx, adt: ra_ap_hir::Adt) -> String {
     let name = escape_keyword(adt.name(cx.db).as_str());
     let m = adt.module(cx.db).nearest_non_block_module(cx.db);
     if m == cx.module {
-        name
+        crate::frontend::shown(cx.db, cx.module, name, false)
     } else {
         format!("{}.{name}", module_class_from(cx.db, cx.module, m))
     }

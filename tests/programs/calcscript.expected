@@ -1,0 +1,17 @@
+fib 0 0
+fib 3 2
+fib 6 8
+fib 9 34
+counter 3 done!
+[5, 2.5, three, [4]] 4 4
+true nil true
+1 + => parse error: unexpected Eof
+let x = 1; x(); => runtime error: expected function, found number
+print(y); => runtime error: undefined variable y
+let s = "abc => lex error: line 1: unterminated string
+[1,2][5]; => runtime error: index 5 out of range for length 2
+1 / 0; => runtime error: division by zero
+3 * (4 + 5) - 6 % 4; => 25
+@ => lex error: line 1: unexpected '@'
+-"x"; => runtime error: expected number, found text
+fn f(a, b) { return a; } f(1); => runtime error: f takes 2 argument(s), got 1

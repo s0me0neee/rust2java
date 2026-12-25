@@ -1,0 +1,6 @@
+Ok(5.0) Err("negative -1") Err("negative -2")
+5
+Some(1) None
+Some(1) Ok(5.0)
+()
+["4", "1.5", "4"]

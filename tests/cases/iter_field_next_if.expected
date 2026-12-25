@@ -1,0 +1,6 @@
+Some(40) then None
+Some(7) then None
+None then Some('x')
+None then None
+Some(5) then Some('*')
+2 None Some(2)

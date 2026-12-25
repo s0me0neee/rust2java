@@ -53,6 +53,9 @@ pub fn lower_call(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> Expr {
     let Some(callee) = c.expr() else {
         return cx.unsupported(c.syntax(), "call without callee");
     };
+    if let Some(e) = super::pads::lower_write(cx, &ast::Expr::CallExpr(c.clone()), out) {
+        return e;
+    }
     if let ast::Expr::PathExpr(pe) = &callee
         && let Some(path) = pe.path()
     {
@@ -93,7 +96,7 @@ pub fn lower_call(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> Expr {
 }
 
 // `compose(f, g)(4)` / `make(|x| ..).run()`: the call is itself called or a receiver.
-fn is_chained(c: &ast::CallExpr) -> bool {
+pub(super) fn is_chained(c: &ast::CallExpr) -> bool {
     let mut node = c.syntax().clone();
     while let Some(p) = node.parent().filter(|p| ast::ParenExpr::can_cast(p.kind())) {
         node = p;
@@ -140,9 +143,13 @@ fn lower_fn_call(
                 &format!("`{key}` from external crate `{krate}`"),
             );
         }
-        return std_map::lower_std_fn_call(cx, c, &key, out);
+        let call = ast::Expr::CallExpr(c.clone());
+        return super::eval_order::keep(cx, &call, out, |cx, out| {
+            std_map::lower_std_fn_call(cx, c, &key, out)
+        });
     }
     let db = cx.db;
+    super::bounds::note_call(cx, &ast::Expr::CallExpr(c.clone()));
     let name = items::method_java_name(cx, f);
     // Argument types first: a supplier argument depends on what the call instantiates them to.
     let arg_tys: Vec<Ty> = c
@@ -255,6 +262,9 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
     let Some(recv_ast) = m.receiver() else {
         return cx.unsupported(m.syntax(), "method call");
     };
+    if let Some(e) = super::pads::lower_write(cx, &ast::Expr::MethodCallExpr(m.clone()), out) {
+        return e;
+    }
     let writes = cx
         .sema
         .type_of_expr(&recv_ast)
@@ -264,6 +274,7 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
     } else {
         Vec::new()
     };
+    super::bounds::note_call(cx, &ast::Expr::MethodCallExpr(m.clone()));
     let e = lower_call_on(cx, m, recv_ast, out);
     super::slots::release(cx, held);
     e
@@ -392,10 +403,13 @@ fn lower_call_on(
             &format!("`{key}` from external crate `{krate}`"),
         );
     }
-    if let Some(e) = iter::lower_iter_method(cx, m, &recv_ty, &key, out) {
-        return e;
-    }
-    std_map::lower_std_method(cx, m, &recv_ty, &key, out)
+    let call = ast::Expr::MethodCallExpr(m.clone());
+    super::eval_order::keep(cx, &call, out, |cx, out| {
+        let chained = std_map::attempt(cx, out, |cx, out| {
+            iter::lower_iter_method(cx, m, &recv_ty, &key, out)
+        });
+        chained.unwrap_or_else(|| std_map::lower_std_method(cx, m, &recv_ty, &key, out))
+    })
 }
 
 // `R2J_STD_CALLS=<file>` appends the key of every std function a file names, for coverage reports.

@@ -749,15 +749,26 @@ pub(crate) fn output_handle(cx: &mut Cx, ty: &Ty, value: Expr) -> Expr {
     }
 }
 
+// `impl Write`, `dyn Write`, `W: Write`: every writer here is a `PrintStream`.
+pub fn any_writer() -> Ty {
+    Ty::Adt {
+        name: "Write".into(),
+        java: "PrintStream".into(),
+        args: Vec::new(),
+        written: false,
+    }
+}
+
 pub(crate) fn is_io_target(ty: &Ty) -> bool {
-    matches!(
-        ty.strip_refs(),
-        Ty::Other(s)
-            if s.starts_with("Stdout")
-                || s.starts_with("Stderr")
-                || s.starts_with("BufWriter")
-                || s == "File"
-    )
+    *ty.strip_refs() == any_writer()
+        || matches!(
+            ty.strip_refs(),
+            Ty::Other(s)
+                if s.starts_with("Stdout")
+                    || s.starts_with("Stderr")
+                    || s.starts_with("BufWriter")
+                    || s == "File"
+        )
 }
 
 pub(super) fn stdio_method(

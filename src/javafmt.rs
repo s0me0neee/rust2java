@@ -1734,6 +1734,7 @@ fn collect_names(n: Node, src: &str, declared: &mut HashSet<String>, used: &mut 
 fn package_classes(pkg: &str) -> Option<&'static [&'static str]> {
     Some(match pkg {
         "java.util" => &[
+            "AbstractList",
             "AbstractMap",
             "ArrayDeque",
             "ArrayList",

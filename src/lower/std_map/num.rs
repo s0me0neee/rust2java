@@ -1344,12 +1344,12 @@ fn bit_width(i: Int) -> u32 {
 }
 
 // `u32::from_be_bytes(b)`: the list folded most significant byte first.
-pub(super) fn from_bytes(key: &str, bytes: Expr) -> Option<Expr> {
+pub(super) fn from_bytes(cx: &mut Cx, key: &str, bytes: Expr) -> Option<Expr> {
     let (owner, name) = key.split_once("::")?;
     // A float is the integer of its bits.
     match owner {
         "f64" => {
-            let bits = from_bytes(&format!("u64::{name}"), bytes)?;
+            let bits = from_bytes(cx, &format!("u64::{name}"), bytes)?;
             return Some(Expr::call(
                 Expr::raw("Double"),
                 "longBitsToDouble",
@@ -1357,7 +1357,7 @@ pub(super) fn from_bytes(key: &str, bytes: Expr) -> Option<Expr> {
             ));
         }
         "f32" => {
-            let bits = from_bytes(&format!("u32::{name}"), bytes)?;
+            let bits = from_bytes(cx, &format!("u32::{name}"), bytes)?;
             return Some(Expr::call(Expr::raw("Float"), "intBitsToFloat", vec![bits]));
         }
         _ => {}
@@ -1374,8 +1374,9 @@ pub(super) fn from_bytes(key: &str, bytes: Expr) -> Option<Expr> {
     } else {
         ("mapToInt", "0")
     };
+    lambda_params!(cx; a, b);
     let folded = Expr::raw(format!(
-        "{}.stream().{map}(b -> b).reduce({unit}, (a, b) -> a << 8 | b)",
+        "{}.stream().{map}({b} -> {b}).reduce({unit}, ({a}, {b}) -> {a} << 8 | {b})",
         render(&src)
     ));
     Some(narrow(folded, i))

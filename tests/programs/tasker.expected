@@ -1,0 +1,51 @@
+> add buy milk +home
+  added #T001
+> add write report +work !h
+  added #T002
+> add review budget +Work !h
+  added #T003
+> add nap !l
+  added #T004
+> add !h +x
+  ! a task needs a title
+> after T2 T3
+> after 2 #3
+> after 2 1
+> after 2 9
+  ! no task T009
+> list
+  [~] T002 write report   p10 +work (waiting for T003 T001)
+  [ ] T003 review budget  p10 +work
+  [ ] T001 buy milk       p5  +home
+  [ ] T004 nap            p1 
+> done 1
+  done
+> done 1
+  already done
+> plan
+  plan: T003, T002, T004
+> list +work open
+  [~] T002 write report   p10 +work (waiting for T003 T001)
+  [ ] T003 review budget  p10 +work
+> tag 4 urgent
+> list !n
+  [~] T002 write report   p10 +work (waiting for T003 T001)
+  [ ] T003 review budget  p10 +work
+  [x] T001 buy milk       p5  +home
+> frobnicate
+  ? unknown command frobnicate
+> done x
+  ? bad id "x": invalid digit found in string
+> add cook !z
+  ? bad priority z
+> after 3 2
+> plan
+  ! dependency cycle: T002 T003
+> list open
+  [~] T002 write report   p10 +work (waiting for T003 T001)
+  [~] T003 review budget  p10 +work (waiting for T002)
+  [ ] T004 nap            p1  +urgent
+> list what
+  ? usage: list [+tag] [!p] [open]
+> quit
+4 task(s), 7 failure(s)

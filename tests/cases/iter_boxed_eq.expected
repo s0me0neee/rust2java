@@ -1,0 +1,9 @@
+Some(1) None
+true false
+[500, 700, 500]
+[2, 1, 2, 1]
+Some((0, 1)) None
+false
+Some(3000)
+true false
+1 0

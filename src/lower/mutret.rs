@@ -168,7 +168,7 @@ pub fn return_param(body: &mut Block, name: &str) {
     }
 }
 
-fn returns_in(b: &mut Block, name: &str) {
+pub fn returns_in(b: &mut Block, name: &str) {
     for s in &mut b.stmts {
         stmt_returns(s, name);
     }

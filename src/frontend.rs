@@ -1,5 +1,6 @@
 // The only module that talks to rust-analyzer's project loading and type representation.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -326,6 +327,42 @@ pub fn top_module(db: &RootDatabase, mut module: Module) -> Module {
     module
 }
 
+thread_local! {
+    // Inside `enum Stmt { Expr(Expr) }` the variant's record hides the class `Expr`: the variant
+    // names of the enum whose body is being written, and the package.
+    static HIDDEN: RefCell<(Vec<String>, Option<String>)> = const { RefCell::new((Vec::new(), None)) };
+}
+
+pub fn hide<R>(names: Vec<String>, package: Option<String>, f: impl FnOnce() -> R) -> R {
+    let outer = HIDDEN.with(|h| h.replace((names, package)));
+    let r = f();
+    HIDDEN.with(|h| h.replace(outer));
+    r
+}
+
+// `name` as written in `from`, qualified when a variant hides it. `top`: it starts with a file's class.
+pub fn shown(db: &RootDatabase, from: Module, name: String, top: bool) -> String {
+    HIDDEN.with(|h| {
+        let (names, package) = &*h.borrow();
+        let hidden = |n: &str| {
+            names
+                .iter()
+                .any(|v| Some(v.as_str()) == n.split('.').next())
+        };
+        if !hidden(&name) {
+            return name;
+        }
+        let full = match top {
+            true => name,
+            false => format!("{}.{name}", module_java_path(db, from)),
+        };
+        match package {
+            Some(p) if hidden(&full) => format!("{p}.{full}"),
+            _ => full,
+        }
+    })
+}
+
 // Module class name as seen from `from`: relative inside one file, qualified across files.
 pub fn module_class_from(db: &RootDatabase, from: Module, module: Module) -> String {
     let (from, module) = (
@@ -333,16 +370,16 @@ pub fn module_class_from(db: &RootDatabase, from: Module, module: Module) -> Str
         module.nearest_non_block_module(db),
     );
     if from == module {
-        return module_java_path(db, module);
+        return shown(db, from, module_java_path(db, module), true);
     }
     if top_module(db, module) == from {
         let full = module_java_path(db, module);
         let top = module_java_path(db, from);
         if let Some(rel) = full.strip_prefix(&format!("{top}.")) {
-            return rel.to_string();
+            return shown(db, from, rel.to_string(), false);
         }
     }
-    module_java_path(db, module)
+    shown(db, from, module_java_path(db, module), true)
 }
 
 // Java name of a trait as seen from module `from`.
@@ -350,7 +387,7 @@ pub fn trait_java_name(db: &RootDatabase, from: Module, tr: ra_ap_hir::Trait) ->
     let name = tr.name(db).as_str().to_string();
     let module = tr.module(db).nearest_non_block_module(db);
     if module == from {
-        name
+        shown(db, from, name, false)
     } else {
         format!("{}.{}", module_class_from(db, from, module), name)
     }
@@ -559,6 +596,9 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                 .collect(),
         );
     }
+    if crate::lower::writers::is_writer(db, ty) {
+        return crate::lower::std_map::io::any_writer();
+    }
     if let Some(p) = crate::lower::iter_params::of(db, ty) {
         let item = match &p.fixed {
             Some(t) => convert(sema, from, t),
@@ -571,6 +611,11 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     }
     // `f: impl Fn(A) -> B` is an unnamed parameter; it maps like the bound it stands for.
     // `F: Fn(i32) -> bool` is used as its functional interface (`Predicate<Integer>`) too.
+    if let Some(p) = ty.as_type_param(db)
+        && let Some(t) = crate::lower::into_params::target(sema, from, p)
+    {
+        return t;
+    }
     if let Some(p) = ty.as_type_param(db)
         && !p.is_implicit(db)
         && !(ty.as_callable(db).is_some()
@@ -646,7 +691,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             // Same escaping as the class declaration (`List` would shadow java.util.List).
             let class = crate::lower::escape_keyword(&name);
             let java = if module == from {
-                class
+                shown(db, from, class, false)
             } else {
                 format!("{}.{}", module_class_from(sema.db, from, module), class)
             };
@@ -747,6 +792,15 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                     };
                 }
                 "WaitTimeoutResult" | "BarrierWaitResult" => return Ty::Bool,
+                // What `write!` appends to.
+                "Formatter" => {
+                    return Ty::Adt {
+                        name,
+                        java: "StringBuilder".into(),
+                        args: Vec::new(),
+                        written: false,
+                    };
+                }
                 "Scope" => {
                     return Ty::Adt {
                         name: "Scope".into(),
@@ -759,6 +813,8 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                     return inner;
                 }
                 "Ordering" => return Ty::Ordering,
+                // Its Display text; `{:?}` prints that in quotes.
+                "TryFromSliceError" => return Ty::Str,
                 _ => {}
             }
         }
@@ -792,5 +848,27 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     {
         return Ty::Param(name.to_string());
     }
+    if let Some(t) = projected(db, ty, &text) {
+        return convert(sema, from, &t);
+    }
     Ty::Other(text)
+}
+
+// `<Eval as Visitor>::Output`: what `impl Visitor for Eval` says it is.
+fn projected<'db>(
+    db: &'db RootDatabase,
+    ty: &ra_ap_hir::Type<'db>,
+    text: &str,
+) -> Option<ra_ap_hir::Type<'db>> {
+    let tr = ty.as_associated_type_parent_trait(db)?;
+    let name = text.rsplit("::").next()?;
+    let alias = tr.items(db).into_iter().find_map(|i| match i {
+        ra_ap_hir::AssocItem::TypeAlias(a) if a.name(db).as_str() == name => Some(a),
+        _ => None,
+    })?;
+    let mut parts = Vec::new();
+    ty.walk(db, |t| parts.push(t));
+    let owner = parts.get(1)?;
+    let t = owner.normalize_trait_assoc_type(db, &[], alias)?;
+    (t.as_associated_type_parent_trait(db).is_none()).then_some(t)
 }

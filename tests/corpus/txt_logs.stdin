@@ -1,0 +1,14 @@
+08:00:01 INFO http: request done user=ann ms=12
+08:00:02 INFO http: request done user=bob ms=30
+08:00:02 WARN db: slow query user=ann ms=450
+08:00:03 ERROR db: connection reset by peer
+08:00:04 ERROR http: request failed user=cid ms=900
+
+25:00:00 INFO http: nope
+08:01:xx INFO http: nope
+08:01:10 TRACE http: nope
+08:01:11 INFO http nope
+08:02:00 DEBUG cache: evicted keys=14
+08:02:30 INFO http: request done user=ann ms=8
+09:15:00 INFO jobs: nightly user=bob ms=75
+09:15:01 WARN jobs: retry user=dee

@@ -219,7 +219,8 @@ fn lower_for_kind(
 
     // `for (i, x) in v.iter().enumerate()` / `s.chars().enumerate()`, `for (a, b) in
     // v.iter().zip(w.iter().skip(1))`, `for w in v.windows(k)` / `v.chunks(k)`: index loops.
-    if let Some(shape) = super::indexed::shape(cx, iterable)
+    let forward = super::indexed::reversed(cx, iterable);
+    if let Some(shape) = super::indexed::shape(cx, forward.as_ref().unwrap_or(iterable))
         && let Some(fields) = super::indexed::pattern_fields(p, &shape)
     {
         let ix = super::indexed::lower(cx, &shape, line, out);
@@ -235,7 +236,10 @@ fn lower_for_kind(
                 .unwrap_or_else(|| cx.fresh("i")),
             None => cx.fresh("i"),
         };
-        let header = ix.header(&idx);
+        let header = match forward.is_some() {
+            true => ix.reversed_header(&idx),
+            false => ix.header(&idx),
+        };
         let mut binds = Vec::new();
         for ((field, value), item) in fields
             .iter()
@@ -1432,7 +1436,28 @@ pub fn lower_range_expr(cx: &mut Cx, r: &ast::RangeExpr, out: &mut Vec<Stmt>) ->
     }
     let (s, e, inclusive) = range_bounds(cx, r, out);
     let m = if inclusive { "rangeClosed" } else { "range" };
-    boxed(Expr::call(Expr::raw(class), m, vec![s, e]))
+    let item = match cx.ty(&ast::Expr::RangeExpr(r.clone())) {
+        Ty::Iter(t) => *t,
+        _ => Ty::Int(Int::I32),
+    };
+    // A `u16` above 32767 is a negative `short`.
+    let bound = |v: Expr| match &v {
+        Expr::Raw(_) | Expr::Cast(..) if super::fmt::is_pure(&v) => v,
+        _ if item == Ty::Int(Int::U16) => Expr::bin(v, "&", Expr::raw("0xFFFF")),
+        _ => v,
+    };
+    let range = Expr::call(Expr::raw(class), m, vec![bound(s), bound(e)]);
+    let cast = match &item {
+        Ty::Char => "char",
+        Ty::Int(i @ (Int::I8 | Int::I16 | Int::U16)) => i.java(),
+        _ => return boxed(range),
+    };
+    lambda_params!(cx; c);
+    Expr::call(
+        range,
+        "mapToObj",
+        vec![Expr::raw(format!("{c} -> ({cast}) {c}"))],
+    )
 }
 
 fn boxed(e: Expr) -> Expr {
@@ -1495,37 +1520,7 @@ pub fn lower_iter_let(
     let Some(scope) = cx.enclosing_fn(ip.syntax()) else {
         return false;
     };
-    let descendants = cx.expanded_descendants(&scope);
-    let pulled = descendants
-        .iter()
-        .cloned()
-        .filter_map(ast::MethodCallExpr::cast)
-        .any(|m| {
-            matches!(
-                method_name(&m).as_str(),
-                "next" | "peek" | "next_if" | "next_if_eq"
-            ) && m.receiver().and_then(|r| cx.local_of_path(&r)) == Some(local)
-        })
-        // `read(&mut it)`: the callee pulls from it, and the rest stays for later calls.
-        || descendants.iter().cloned().filter_map(ast::RefExpr::cast).any(|r| {
-            r.mut_token().is_some()
-                && r.syntax()
-                    .parent()
-                    .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
-                && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
-        })
-        // `it.by_ref().take(n)` / `(&mut it).take(n)`: an adaptor that leaves the rest in `it`.
-        || descendants.iter().cloned().filter_map(ast::MethodCallExpr::cast).any(|m| {
-            m.receiver().is_some_and(|r| {
-                let inner = match strip_parens(&r) {
-                    ast::Expr::MethodCallExpr(b) if method_name(&b) == "by_ref" => b.receiver(),
-                    ast::Expr::RefExpr(b) if b.mut_token().is_some() => b.expr(),
-                    _ => None,
-                };
-                inner.and_then(|e| cx.local_of_path(&e)) == Some(local)
-            })
-        });
-    if !pulled {
+    if !is_pulled(cx, local, &scope) {
         return false;
     }
     let line = cx.line(l.syntax());
@@ -1556,6 +1551,69 @@ pub fn lower_iter_let(
     ));
     cx.pulled_iters.insert(local, items);
     true
+}
+
+// Whether `local` is stepped by hand somewhere in `scope`, so a one-shot stream won't do.
+fn is_pulled(cx: &Cx, local: ra_ap_hir::Local, scope: &ra_ap_syntax::SyntaxNode) -> bool {
+    let descendants = cx.expanded_descendants(&scope);
+    descendants
+        .iter()
+        .cloned()
+        .filter_map(ast::MethodCallExpr::cast)
+        .any(|m| {
+            matches!(
+                method_name(&m).as_str(),
+                "next" | "peek" | "next_if" | "next_if_eq"
+            ) && m.receiver().and_then(|r| cx.local_of_path(&r)) == Some(local)
+        })
+        // `read(&mut it)`: the callee pulls from it, and the rest stays for later calls.
+        || descendants.iter().cloned().filter_map(ast::RefExpr::cast).any(|r| {
+            r.mut_token().is_some()
+                && r.syntax()
+                    .parent()
+                    .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
+                && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
+        })
+        // `it.by_ref().take(n)` / `(&mut it).take(n)`: an adaptor that leaves the rest in `it`.
+        || descendants.iter().cloned().filter_map(ast::MethodCallExpr::cast).any(|m| {
+            m.receiver().is_some_and(|r| {
+                let inner = match strip_parens(&r) {
+                    ast::Expr::MethodCallExpr(b) if method_name(&b) == "by_ref" => b.receiver(),
+                    ast::Expr::RefExpr(b) if b.mut_token().is_some() => b.expr(),
+                    _ => None,
+                };
+                inner.and_then(|e| cx.local_of_path(&e)) == Some(local)
+            })
+        })
+}
+
+// A by-value iterator parameter the body steps by hand: walk its items with a ListIterator.
+// Returns the name that replaces the parameter's.
+pub fn pull_param<'db>(
+    cx: &mut Cx<'_, 'db>,
+    local: ra_ap_hir::Local<'db>,
+    scope: &ra_ap_syntax::SyntaxNode,
+    java: &str,
+    ty: &Ty,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Option<String> {
+    let Ty::Iter(item) = ty else { return None };
+    if !is_pulled(cx, local, scope) {
+        return None;
+    }
+    let items = cx.fresh("items");
+    let it = cx.fresh("it");
+    let b = item.boxed();
+    super::std_map::push_raw(
+        out,
+        line,
+        format!(
+            "List<{b}> {items} = {java}.toList(); ListIterator<{b}> {it} = {items}.listIterator();"
+        ),
+    );
+    cx.pulled_iters.insert(local, items);
+    Some(it)
 }
 
 // ---- iterator methods ------------------------------------------------------------------------
@@ -1715,6 +1773,13 @@ pub fn lower_iter_method(
         )
     {
         return None;
+    }
+    // `ExactSizeIterator` takes the length from the type's own `size_hint`.
+    if key == "ExactSizeIterator::len" && matches!(recv_ty.strip_refs(), Ty::Adt { .. }) {
+        let hint = Expr::call(expr::lower_expr(cx, &recv_ast, out), "size_hint", vec![]);
+        let count = Ty::Int(Int::Usize);
+        let parts = [count.clone(), Ty::Option(Box::new(count))];
+        return Some(Expr::call(hint, crate::tuples::accessor(&parts, 0), vec![]));
     }
     // A user type with `impl Iterator`: stream() then the usual adaptor lowering.
     if matches!(recv_ty.strip_refs(), Ty::Adt { .. })
@@ -3449,7 +3514,7 @@ fn lower_adaptor_core(
         "min" | "max" => {
             if item.is_primitive() || item.is_str() || name == "min" {
                 let cmp = super::std_map::coll::ord_comparator(cx, &item)
-                    .unwrap_or_else(|| "Comparator.naturalOrder()".into());
+                    .unwrap_or_else(|| super::std_map::coll::natural_order(cx, &item));
                 call(name, vec![Expr::raw(cmp)])
             } else {
                 // Rust's max returns the last of equal maxima; Java's returns the first.
@@ -3460,6 +3525,25 @@ fn lower_adaptor_core(
                     vec![Expr::raw(format!("({a}, {b}) -> {cmp} >= 0 ? {b} : {a}"))],
                 )
             }
+        }
+        "min_by_key" | "max_by_key" if expr::changes_state(cx, &args[0]) => {
+            let keyed = keyed_entries(cx, &args[0], &item, out);
+            let key = match cx.ty(&args[0]) {
+                Ty::Fn { ret, .. } => *ret,
+                _ => Ty::Other("?".into()),
+            };
+            lambda_params!(cx; a, b);
+            let (x, y) = (format!("{a}.getValue()"), format!("{b}.getValue()"));
+            // The first of equal minima, the last of equal maxima.
+            let pick = if name == "min_by_key" {
+                let cmp = super::std_map::coll::compare_call(cx, &key, &x, &y);
+                format!("({a}, {b}) -> {cmp} <= 0 ? {a} : {b}")
+            } else {
+                let cmp = super::std_map::coll::compare_call(cx, &key, &y, &x);
+                format!("({a}, {b}) -> {cmp} >= 0 ? {b} : {a}")
+            };
+            let best = Expr::call(call("map", vec![keyed]), "reduce", vec![Expr::raw(pick)]);
+            Expr::call(best, "map", vec![Expr::raw("Map.Entry::getKey")])
         }
         "min_by_key" | "max_by_key" => {
             let f = typed_lambda(cx, &args[0], &item, out);
@@ -3537,8 +3621,16 @@ fn lower_adaptor_core(
         ),
         "find_map" => {
             let f = lower_arg(cx, &args[0], out);
+            // Several `return`s in the lambda leave javac nothing to infer the result from.
+            let map = match &f {
+                Expr::Lambda {
+                    body: LambdaBody::Block(_),
+                    ..
+                } if ret_ty.is_nameable() => format!("<{}>map", ret_ty.boxed()),
+                _ => "map".into(),
+            };
             let mapped = Expr::call(
-                call("map", vec![f]),
+                call(&map, vec![f]),
                 "flatMap",
                 vec![Expr::raw("Optional::stream")],
             );
@@ -3753,6 +3845,34 @@ pub(crate) fn into_stream(v: Expr, ty: &Ty) -> Expr {
 
 // Closure argument with explicit parameter types, for contexts where javac can't infer them
 // (e.g. `Comparator.comparing`).
+// `x -> Map.entry(x, key)`: a key that changes something must run once per item, like Rust's.
+fn keyed_entries(cx: &mut Cx, key: &ast::Expr, item: &Ty, out: &mut Vec<Stmt>) -> Expr {
+    match lower_arg(cx, key, out) {
+        Expr::Lambda {
+            params,
+            body: LambdaBody::Expr(e),
+        } if params.len() == 1 => {
+            let entry = Expr::static_call("Map.entry", vec![Expr::name(&params[0]), *e]);
+            Expr::Lambda {
+                params,
+                body: LambdaBody::Expr(Box::new(entry)),
+            }
+        }
+        f => {
+            let ret = match cx.ty(key) {
+                Ty::Fn { ret, .. } => ret.boxed(),
+                _ => "Object".into(),
+            };
+            lambda_params!(cx; x);
+            let f = Expr::Cast(format!("Function<{}, {ret}>", item.boxed()), Box::new(f));
+            Expr::raw(format!(
+                "{x} -> Map.entry({x}, ({}).apply({x}))",
+                render(&f)
+            ))
+        }
+    }
+}
+
 fn typed_lambda(cx: &mut Cx, a: &ast::Expr, param: &Ty, out: &mut Vec<Stmt>) -> Expr {
     match lower_arg(cx, a, out) {
         Expr::Lambda { params, body } if params.len() == 1 => Expr::Lambda {
@@ -3932,10 +4052,11 @@ fn lower_collect(
             };
             let (tb, eb) = (t.boxed(), err.boxed());
             let (list, res, it) = (cx.fresh("items"), cx.fresh("collected"), cx.fresh("r"));
+            let e = cx.fresh("e");
             out.push(Stmt::new(line, StmtKind::Raw(format!(
                 "List<{tb}> {list} = new ArrayList<>(); Result<List<{tb}>, {eb}> {res} = new Ok<>({list}); \
                  for (Result<{tb}, {eb}> {it} : (Iterable<Result<{tb}, {eb}>>) {}::iterator) {{ \
-                 if ({it} instanceof Err<{tb}, {eb}>(var e)) {{ {res} = new Err<>(e); break; }} {list}.add({it}.unwrap()); }}",
+                 if ({it} instanceof Err<{tb}, {eb}>(var {e})) {{ {res} = new Err<>({e}); break; }} {list}.add({it}.unwrap()); }}",
                 render(&src)
             ))));
             Expr::name(res)
@@ -3952,10 +4073,11 @@ fn lower_collect(
             };
             let (tb, eb) = (piece.boxed(), err.boxed());
             let (text, res, it) = (cx.fresh("text"), cx.fresh("collected"), cx.fresh("r"));
+            let e = cx.fresh("e");
             out.push(Stmt::new(line, StmtKind::Raw(format!(
                 "StringBuilder {text} = new StringBuilder(); Result<String, {eb}> {res} = null; \
                  for (Result<{tb}, {eb}> {it} : (Iterable<Result<{tb}, {eb}>>) {}::iterator) {{ \
-                 if ({it} instanceof Err<{tb}, {eb}>(var e)) {{ {res} = new Err<>(e); break; }} {text}.append({it}.unwrap()); }} \
+                 if ({it} instanceof Err<{tb}, {eb}>(var {e})) {{ {res} = new Err<>({e}); break; }} {text}.append({it}.unwrap()); }} \
                  if ({res} == null) {res} = new Ok<>({text}.toString());",
                 render(&src)
             ))));
@@ -4091,6 +4213,16 @@ fn borrowed_pulled(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
     pulled.then_some(inner)
 }
 
+// A pulled iterator moved into a `Stream` parameter: the items still to come.
+pub fn rest_of_pulled(cx: &mut Cx, e: &ast::Expr) -> Option<Expr> {
+    let local = cx.local_of_path(&strip_parens(e))?;
+    let items = cx.pulled_iters.get(&local).cloned()?;
+    let it = render(&expr::lower_expr(cx, e, &mut Vec::new()));
+    Some(Expr::raw(format!(
+        "{items}.subList({it}.nextIndex(), {items}.size()).stream()"
+    )))
+}
+
 // `it.by_ref().take(n)`: pull up to `n` items now, so `it` keeps the rest.
 fn take_from_pulled(
     cx: &mut Cx,
@@ -4155,6 +4287,19 @@ fn lower_pulled(
                 lambda_params!(cx; x);
                 Expr::raw(format!(
                     "({it}.hasNext() ? Optional.<{t}>of({it}.next()).map({x} -> {it}.previous()) : Optional.<{t}>empty())"
+                ))
+            }
+            // Peek, test, then really step over it.
+            "next_if" | "next_if_eq" => {
+                lambda_params!(cx; x, y);
+                let arg = lower_arg(cx, &args[0], out);
+                let test = match name {
+                    "next_if" => arg,
+                    _ => Expr::raw(format!("{x} -> {x}.equals({})", render(&arg))),
+                };
+                Expr::raw(format!(
+                    "({it}.hasNext() ? Optional.<{t}>of({it}.next()).map({x} -> {it}.previous()) : Optional.<{t}>empty()).filter({}).map({y} -> {it}.next())",
+                    render(&test)
                 ))
             }
             "by_ref" | "peekable" => Expr::raw(it),

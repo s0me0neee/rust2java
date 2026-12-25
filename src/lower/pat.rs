@@ -992,7 +992,9 @@ pub fn lower_match_stmt(cx: &mut Cx, m: &ast::MatchExpr, dest: &Dest, out: &mut 
     // A single irrefutable arm is just a binding followed by the body.
     if arms.len() == 1
         && arms[0].guard().is_none()
-        && arms[0].pat().is_some_and(|p| is_total(cx, &p))
+        && arms[0]
+            .pat()
+            .is_some_and(|p| is_total(cx, &p) && !splits(cx, &p))
     {
         bound_match(cx, &scrut, &arms[0], &arm_dest, out);
         return;
@@ -1241,7 +1243,10 @@ fn lower_chain(
         .position(|a| a.guard().is_none() && a.pat().is_some_and(|p| is_total(cx, &p)))
         .map_or(arms.len(), |i| i + 1);
     let arms = &arms[..end];
-    if arms.len() == 1 && arms[0].guard().is_none() {
+    if arms.len() == 1
+        && arms[0].guard().is_none()
+        && !arms[0].pat().is_some_and(|p| splits(cx, &p))
+    {
         bound_match(cx, scrut, &arms[0], dest, out);
         return;
     }
@@ -1258,13 +1263,27 @@ fn lower_chain(
     let alts: Vec<(Option<ast::Pat>, &ast::MatchArm)> = arms
         .iter()
         .flat_map(|arm| match arm.pat() {
-            Some(ast::Pat::OrPat(op)) if op.pats().any(|p| binds_any(cx, &p)) => {
-                op.pats().map(|p| (Some(p), arm)).collect::<Vec<_>>()
-            }
+            Some(p) if splits(cx, &p) => alternatives(&p)
+                .into_iter()
+                .map(|p| (Some(p), arm))
+                .collect::<Vec<_>>(),
             p => vec![(p, arm)],
         })
         .collect();
     chain_over(cx, value, &alts, dest, out);
+}
+
+fn alternatives(p: &ast::Pat) -> Vec<ast::Pat> {
+    match strip_pat(p) {
+        ast::Pat::OrPat(op) => op.pats().collect(),
+        p => vec![p],
+    }
+}
+
+// `Next(v) | Return(v)`: each alternative finds `v` elsewhere.
+fn splits(cx: &Cx, p: &ast::Pat) -> bool {
+    let all = alternatives(p);
+    all.len() > 1 && all.iter().any(|p| binds_any(cx, p))
 }
 
 // The if/else chain testing `value` against each `(pattern, arm)`; the last is taken as is.
@@ -2411,8 +2430,8 @@ fn is_struct(cx: &Cx, path: &ast::Path) -> bool {
 
 pub fn lower_try(cx: &mut Cx, t: &ast::TryExpr, out: &mut Vec<Stmt>) -> Expr {
     // `write!(f, ...)?` writes into the StringBuilder; there is no Result at runtime.
-    if cx.in_display
-        && let Some(inner) = t.expr()
+    if let Some(inner) = t.expr()
+        && (cx.in_display || super::pads::cannot_fail(cx, &inner))
     {
         return expr::lower_expr(cx, &inner, out);
     }

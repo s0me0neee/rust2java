@@ -32,6 +32,7 @@ pub struct Mutated {
     generic: HashSet<&'static str>,
     // Types with a hand-written `Clone`, which may do anything.
     clone_impls: HashSet<Adt>,
+    object_clones: std::collections::HashMap<ra_ap_hir::Trait, ra_ap_hir::Function>,
 }
 
 pub fn kind(t: &Ty) -> Option<&'static str> {
@@ -83,6 +84,15 @@ pub fn clones_by_hand(cx: &mut Cx, adt: Adt) -> bool {
     cx.mutated.as_ref().unwrap().clone_impls.contains(&adt)
 }
 
+// The `clone` of `impl Clone for Box<dyn Shape>`.
+pub fn object_clone(cx: &mut Cx, ty: &ra_ap_hir::Type<'_>) -> Option<ra_ap_hir::Function> {
+    let tr = ty.as_dyn_trait()?;
+    if cx.mutated.is_none() {
+        cx.mutated = Some(mutated_types(cx));
+    }
+    cx.mutated.as_ref()?.object_clones.get(&tr).copied()
+}
+
 fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
     let mut found = Mutated::default();
     let note = |cx: &Cx<'_, 'db>, t: &ra_ap_hir::Type<'db>, found: &mut Mutated| {
@@ -119,11 +129,23 @@ fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
                 && imp
                     .trait_()
                     .is_some_and(|t| t.syntax().text().to_string().ends_with("Clone"))
-                && let Some(adt) = imp
-                    .self_ty()
-                    .and_then(|t| cx.sema.resolve_type(&t))
-                    .and_then(|t| t.as_adt())
+                && let Some(own) = imp.self_ty().and_then(|t| cx.sema.resolve_type(&t))
+                && let Some(adt) = own.as_adt()
             {
+                // `impl Clone for Box<dyn Shape>`
+                if let Some(tr) = own.type_arguments().next().and_then(|t| t.as_dyn_trait())
+                    && let Some(f) = imp.assoc_item_list().and_then(|l| {
+                        l.assoc_items().find_map(|i| match i {
+                            ast::AssocItem::Fn(f) if f.name()?.text() == "clone" => {
+                                cx.sema.to_def(&f)
+                            }
+                            _ => None,
+                        })
+                    })
+                {
+                    found.object_clones.insert(tr, f);
+                    continue;
+                }
                 found.clone_impls.insert(adt);
                 continue;
             }

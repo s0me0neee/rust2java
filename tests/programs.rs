@@ -77,7 +77,9 @@ fn expected(program: &Program, work: &Path) -> (String, i32) {
             .env("CARGO_TARGET_DIR", &target),
         &program.stdin,
     );
-    assert_eq!(code, 0, "cargo run failed for {}:\n{stderr}", program.name);
+    // The program itself may exit with an error on purpose.
+    let compiled = !stderr.contains("could not compile");
+    assert!(compiled, "cargo run failed for {}:\n{stderr}", program.name);
     std::fs::write(&exp, &stdout).unwrap();
     if code != 0 {
         std::fs::write(&exit, code.to_string()).unwrap();

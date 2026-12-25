@@ -103,3 +103,49 @@ fn main() {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }
 }
+
+#[test]
+fn calls_with_no_java_equivalent_are_reported() {
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("calls.rs");
+    std::fs::write(
+        &source,
+        r#"use std::fmt;
+use std::io::Write;
+struct Mixed(i32);
+impl fmt::Display for Mixed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.0 < 0 { return write!(f, "minus"); }
+        f.pad("plus")
+    }
+}
+fn greet<W: Write>(w: &mut W) { writeln!(w, "hi").unwrap(); }
+struct Data(Vec<i32>);
+impl<T: Into<i32>> From<Vec<T>> for Data {
+    fn from(v: Vec<T>) -> Self { Data(v.into_iter().map(|x| x.into()).collect()) }
+}
+fn main() {
+    println!("{:>8}", Mixed(1));
+    let mut bytes: Vec<u8> = Vec::new();
+    greet(&mut bytes);
+    println!("{}", bytes.len());
+    println!("{}", Data::from(vec![1i16, 2]).0.len());
+}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust2java"))
+        .arg(&source)
+        .arg("-o")
+        .arg(work.path().join("out"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for expected in [
+        "a width on a type whose Display pads only some of its text",
+        "this as a `Write` (only the program's output is)",
+        "impl type parameter `T` that the type itself does not have",
+    ] {
+        assert!(stderr.contains(expected), "missing {expected}: {stderr}");
+    }
+}

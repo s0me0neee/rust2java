@@ -109,6 +109,20 @@ impl Indexed {
             Self::sub(&self.step, idx)
         )
     }
+
+    pub(super) fn reversed_header(&self, idx: &str) -> String {
+        let bound = self.bound.as_deref().unwrap_or("0");
+        format!("int {idx} = {bound} - 1; {idx} >= 0; {idx}--")
+    }
+}
+
+// `a.iter_mut().zip(&b).rev()`: the pairs it goes through backwards.
+pub(super) fn reversed(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::MethodCallExpr(m) = strip_parens(e) else {
+        return None;
+    };
+    let recv = m.receiver().filter(|_| method_name(&m) == "rev")?;
+    matches!(shape(cx, &recv)?, Shape::Enumerate { .. } | Shape::Zip(..)).then_some(recv)
 }
 
 pub(super) fn shape(cx: &Cx, e: &ast::Expr) -> Option<Shape> {

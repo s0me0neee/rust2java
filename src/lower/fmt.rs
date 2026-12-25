@@ -265,12 +265,44 @@ fn lower_format_impl(
             let _ = cx.unsupported(e.syntax(), "Debug/Display of a `Cell`/`RefCell` value");
         }
         let mut pre = Vec::new();
-        let v = expr::lower_expr(cx, &e, &mut pre);
+        let v = match (ty.strip_refs(), super::strip_parens(&e)) {
+            // `{:?}` of a call that returns `()`: only the call matters.
+            (Ty::Unit, ast::Expr::CallExpr(_) | ast::Expr::MethodCallExpr(_)) => {
+                super::stmt::lower_to_dest(cx, &e, &super::stmt::Dest::Discard, &mut pre);
+                Expr::raw("null")
+            }
+            _ => expr::lower_expr(cx, &e, &mut pre),
+        };
         let named = a.name().map(|n| n.text().to_string());
         hints.push(named.clone().or_else(|| super::name_hint(&e)));
         args.push((named, v, ty, pre));
     }
-    let temps = args_needing_temps(&pieces, &specs, &args);
+    let mut temps = args_needing_temps(&pieces, &specs, &args);
+    // Rust reads a captured `{v}` after running the explicit arguments.
+    let captures: Vec<&String> = pieces
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Arg {
+                pos: ArgRef::Name(n),
+                ..
+            } if !args.iter().any(|a| a.0.as_ref() == Some(n)) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let exprs = fa.args().filter_map(|a| a.expr());
+    if let Some(last) = exprs
+        .enumerate()
+        .filter(|(_, e)| {
+            let changes = |n: &&String| super::eval_order::may_change(cx, e, n);
+            captures.iter().any(changes)
+        })
+        .map(|(i, _)| i)
+        .last()
+    {
+        for (t, a) in temps.iter_mut().zip(&args).take(last + 1) {
+            *t |= !is_pure(&a.1);
+        }
+    }
     let mut positional: Vec<(Expr, Ty)> = Vec::new();
     let mut named: Vec<(String, Expr, Ty)> = Vec::new();
     for (((name, v, ty, pre), temp), hint) in args.into_iter().zip(temps).zip(hints) {
@@ -380,7 +412,14 @@ fn printf_conv(
     };
     let mut flags = String::from("%");
     let zero = spec.zero && value;
-    if width.is_some() && !zero && (spec.align == Some('<') || (spec.align.is_none() && !numeric)) {
+    let left =
+        width.is_some() && !zero && (spec.align == Some('<') || (spec.align.is_none() && !numeric));
+    let fixed = width.as_ref().is_some_and(|w| {
+        crate::emit::render_expr(w)
+            .parse::<u32>()
+            .is_ok_and(|n| n > 0)
+    });
+    if left && fixed {
         flags.push('-');
     }
     if spec.plus {
@@ -395,13 +434,18 @@ fn printf_conv(
     }
     let mut segs = vec![Expr::str_lit(&flags)];
     // Java reads a width of 0 as the `0` flag, so a runtime 0 leaves the width out.
-    segs.extend(width.map(|w| match &w {
-        _ if crate::emit::render_expr(&w).parse::<u32>().is_ok() => w,
-        _ => Expr::raw(format!(
-            "({0} == 0 ? \"\" : {0})",
-            crate::emit::render_expr(&w)
-        )),
-    }));
+    segs.extend(
+        width
+            .filter(|w| crate::emit::render_expr(w) != "0")
+            .map(|w| {
+                let text = crate::emit::render_expr(&w);
+                match left {
+                    _ if fixed => w,
+                    true => Expr::raw(format!("({text} == 0 ? \"\" : \"-\" + {text})")),
+                    false => Expr::raw(format!("({text} == 0 ? \"\" : {text})")),
+                }
+            }),
+    );
     if let Some(p) = precision {
         segs.push(Expr::str_lit("."));
         segs.push(p);
@@ -647,6 +691,7 @@ fn plain_display(spec: &Spec, ty: &Ty, v: &Expr) -> bool {
         && !spec.plus
         && !ty.is_str()
         && !ty.is_float()
+        && !matches!(ty.strip_refs(), Ty::Param(_))
         && std_error_name(ty).is_none()
         && !matches!(ty.strip_refs(), Ty::Int(i) if unsigned_display(*i))
 }
@@ -902,7 +947,10 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
         let e = super::items::lower_def_path(cx, &path, def);
         return (e, cx.convert(&t));
     }
-    let java = cx.lookup(name);
+    let java = match name {
+        "self" => cx.self_name.clone(),
+        _ => cx.lookup(name),
+    };
     match found {
         Some((t, is_cell)) => {
             if super::std_map::ptr::cell_value_type(cx, &t) {
@@ -916,6 +964,54 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
             (e, cx.convert(&t))
         }
         None => (Expr::name(java), Ty::Other("?".into())),
+    }
+}
+
+// `{:>8}` of a user type: its `Display` decides whether the flags do anything.
+fn user_display(
+    cx: &mut Cx,
+    node: &SyntaxNode,
+    v: Expr,
+    ty: &Ty,
+    spec: &Spec,
+    counts: &Counts,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    use super::pads::Pads;
+    let text = |v: Expr| Expr::call(v, "toString", vec![]);
+    match super::pads::of(cx, ty) {
+        Pads::No => text(v),
+        Pads::Text => format_one(cx, node, text(v), &Ty::Str, spec, counts, out),
+        Pads::Field(name, t) => {
+            let field = Expr::Field(Box::new(v), name);
+            format_one(cx, node, field, &t, spec, counts, out)
+        }
+        Pads::Number { signed } if !spec.plus && !(spec.zero && signed) => {
+            // A number's precision is ignored, and `0` fills from the left whatever the alignment.
+            let right = Spec {
+                fill: if spec.zero { '0' } else { spec.fill },
+                align: if spec.zero {
+                    Some('>')
+                } else {
+                    spec.align.or(Some('>'))
+                },
+                zero: false,
+                precision: None,
+                ..spec.clone()
+            };
+            let counts = &Counts {
+                width: counts.width.clone(),
+                precision: None,
+            };
+            format_one(cx, node, text(v), &Ty::Str, &right, counts, out)
+        }
+        Pads::Number { .. } => {
+            cx.unsupported(node, "these flags on a user type that prints a number")
+        }
+        Pads::Mixed => cx.unsupported(
+            node,
+            "a width on a type whose Display pads only some of its text",
+        ),
     }
 }
 
@@ -955,6 +1051,9 @@ fn format_one(
             ..spec.clone()
         };
         return format_one(cx, node, v, &Ty::Str, &spec, counts, out);
+    }
+    if spec.kind.is_empty() && matches!(ty.strip_refs(), Ty::Adt { .. }) && has_flags(spec) {
+        return user_display(cx, node, v, ty, spec, counts, out);
     }
     let width = counts.width.clone();
     let precision = counts.precision.clone();
@@ -1003,6 +1102,10 @@ fn format_one(
             | Ty::Result(_, _)
             | Ty::Tuple(_) => {
                 return debug_with_spec(cx, node, v, ty, spec, counts, out);
+            }
+            // A derived Debug of a bare variant is `write_str`: no padding.
+            Ty::Adt { .. } if has_flags(spec) && super::pads::bare_debug(cx, ty) => {
+                return debug(cx, v, ty);
             }
             Ty::Adt { .. } if width.is_some() || precision.is_some() || spec.plus || spec.zero => {
                 return cx.unsupported(node, "format flags for user Debug");
@@ -1811,7 +1914,7 @@ fn debug_any(cx: &mut Cx, v: Expr) -> Expr {
         })
         .collect();
     let helper = concat!(
-        r#"static String debug_any(Object o) { if (o instanceof String s) return debug_str(s, '"'); "#,
+        r#"static String debug_any(Object o) { if (o == null) return "()"; if (o instanceof String s) return debug_str(s, '"'); "#,
         r#"if (o instanceof Character c) return debug_str(String.valueOf(c), '\''); if (o instanceof Double d) return debug_float(d); "#,
         r#"if (o instanceof Optional<?> p) return p.map(x -> "Some(" + debug_any(x) + ")").orElse("None"); "#,
         r#"if (o instanceof Map.Entry<?, ?> e) return "(" + debug_any(e.getKey()) + ", " + debug_any(e.getValue()) + ")"; "#,

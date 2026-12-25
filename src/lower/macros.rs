@@ -229,9 +229,7 @@ fn lower_write(cx: &mut Cx, mc: &ast::MacroCall, out: &mut Vec<Stmt>) -> Expr {
             return cx.unsupported(mc.syntax(), "write! non-local String target");
         }
         Expr::Assign(Box::new(target_value), "+=", Box::new(text))
-    } else if matches!(target_ty.strip_refs(), Ty::Other(s) if s.contains("Formatter"))
-        || matches!(target_ty.strip_refs(), Ty::Adt { name, .. } if name == "Formatter")
-    {
+    } else if super::pads::is_formatter(&target_ty) {
         Expr::call(target_value, "append", vec![text])
     } else if io_sink {
         // PrintStream/PrintWriter: `write!` prints without a newline, `writeln!` with one.
@@ -267,7 +265,7 @@ fn lower_write(cx: &mut Cx, mc: &ast::MacroCall, out: &mut Vec<Stmt>) -> Expr {
     }
     // Inside `impl Display`/`Debug` the `Result` is dropped (even through `?`); so is a bare
     // `writeln!(..)` / `writeln!(..).unwrap()`, whose write is the whole effect.
-    if cx.in_display || write_result_dropped(mc) {
+    if cx.in_display || write_result_dropped(mc) || tried(mc) {
         return Expr::raw("null");
     }
     cx.needs_result = true;
@@ -289,6 +287,13 @@ fn write_result_ignored(mc: &ast::MacroCall) -> bool {
                 || ast::LetStmt::cast(p)
                     .is_some_and(|l| matches!(l.pat(), Some(ast::Pat::WildcardPat(_))))
         })
+}
+
+// `write!(s, ..)?`
+fn tried(mc: &ast::MacroCall) -> bool {
+    let me = mc.syntax().parent().and_then(ast::MacroExpr::cast);
+    me.and_then(|m| m.syntax().parent())
+        .is_some_and(|p| ast::TryExpr::can_cast(p.kind()))
 }
 
 // Whether nothing observes `write!`'s `Result` (statement position or `.unwrap()`).

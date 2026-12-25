@@ -1,0 +1,26 @@
+# a small session
+add buy milk +home
+add write report +work !h
+add review budget +Work !h
+add nap !l
+add !h +x
+after T2 T3
+after 2 #3
+after 2 1
+after 2 9
+list
+done 1
+done 1
+plan
+list +work open
+tag 4 urgent
+list !n
+frobnicate
+done x
+add cook !z
+after 3 2
+plan
+list open
+list what
+quit
+add never

@@ -1043,21 +1043,14 @@ fn formatter_fn_type(ty: &Ty) -> Option<String> {
     let Ty::Fn { params, ret } = ty.strip_refs() else {
         return None;
     };
-    let sb = || Ty::Adt {
-        name: "Formatter".into(),
-        java: "StringBuilder".into(),
-        args: vec![],
-        written: false,
-    };
     let mut saw = false;
     let params: Vec<Ty> = params
         .iter()
         .map(|p| match p.strip_refs() {
-            Ty::Other(s) if s.contains("Formatter") => {
-                saw = true;
-                sb()
+            t => {
+                saw |= super::pads::is_formatter(t);
+                t.clone()
             }
-            t => t.clone(),
         })
         .collect();
     let ret = match ret.strip_refs() {
