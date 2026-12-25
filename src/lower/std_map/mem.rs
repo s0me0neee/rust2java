@@ -129,6 +129,35 @@ pub(super) fn ref_inner(e: &ast::Expr) -> ast::Expr {
     }
 }
 
+fn through(cx: &mut Cx, place: &ast::Expr) -> bool {
+    crate::lower::values::contents_copy(cx, place, &mut Vec::new()).is_some()
+}
+
+fn replace_place(
+    cx: &mut Cx,
+    place: &ast::Expr,
+    value: Expr,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    use crate::lower::{slots, values};
+    // `mem::swap(&mut x, &mut vec![])`: nobody sees the temporary again.
+    if expr::is_temporary(place) {
+        return Expr::raw("null");
+    }
+    slots::note_enum_write(cx, place);
+    if let Some(e) = values::assign_through(cx, place, value.clone(), line, out) {
+        return e;
+    }
+    if values::lost_write(cx, place) {
+        return cx.unsupported(
+            place.syntax(),
+            "replacing the whole value behind this `&mut`",
+        );
+    }
+    expr::place_assign(cx, place, "=", value, out)
+}
+
 pub(super) fn mem_swap(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> Expr {
     let line = cx.line(c.syntax());
     let asts = arg_asts(c);
@@ -136,7 +165,8 @@ pub(super) fn mem_swap(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> E
         return cx.unsupported(c.syntax(), "mem::swap without two arguments");
     };
     let (a_place, b_place) = (ref_inner(a_ast), ref_inner(b_ast));
-    let a_val = expr::lower_expr(cx, &a_place, out);
+    let old = crate::lower::values::contents_copy(cx, &a_place, out);
+    let a_val = old.unwrap_or_else(|| expr::lower_expr(cx, &a_place, out));
     let b_val = expr::lower_expr(cx, &b_place, out);
     let ty = cx.ty(&a_place);
     let tmp = push_local(
@@ -147,10 +177,15 @@ pub(super) fn mem_swap(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> E
         out,
         "swap",
     );
-    let to_b = expr::place_assign(cx, &a_place, "=", b_val, out);
-    out.push(Stmt::new(line, StmtKind::Expr(to_b)));
-    let to_a = expr::place_assign(cx, &b_place, "=", Expr::name(tmp), out);
-    out.push(Stmt::new(line, StmtKind::Expr(to_a)));
+    // Two fields may trade objects; one behind a `&mut` keeps its own and takes the contents.
+    let b_val = match crate::lower::values::contents_copy(cx, &b_place, out) {
+        Some(copy) if !through(cx, &a_place) => copy,
+        _ => b_val,
+    };
+    let to_b = replace_place(cx, &a_place, b_val, line, out);
+    crate::lower::stmt::push_discard(out, line, to_b);
+    let to_a = replace_place(cx, &b_place, Expr::name(tmp), line, out);
+    crate::lower::stmt::push_discard(out, line, to_a);
     Expr::raw("null")
 }
 
@@ -168,7 +203,10 @@ pub(super) fn mem_replace(
     };
     let place_ast = ref_inner(a_ast);
     let ty = cx.ty(&place_ast);
-    let old = expr::lower_expr(cx, &place_ast, out);
+    let old = match crate::lower::values::contents_copy(cx, &place_ast, out) {
+        Some(copy) => copy,
+        None => expr::lower_expr(cx, &place_ast, out),
+    };
     let new = if take {
         default_value_cx(cx, &ty)
     } else {
@@ -182,7 +220,7 @@ pub(super) fn mem_replace(
         out,
         "old",
     );
-    let assign = expr::place_assign(cx, &place_ast, "=", new, out);
+    let assign = replace_place(cx, &place_ast, new, line, out);
     out.push(Stmt::new(line, StmtKind::Expr(assign)));
     let _ = ret;
     Expr::name(tmp)

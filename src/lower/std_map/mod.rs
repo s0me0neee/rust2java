@@ -8,15 +8,16 @@ use crate::emit::render_expr as render;
 use crate::jir::{Expr, LambdaBody, Stmt, StmtKind};
 use crate::ty::{Int, Ty};
 
+pub(crate) mod any;
 pub(crate) mod big;
 pub(crate) mod coll;
 mod fs;
-pub(crate) mod sync;
 pub mod io;
 mod mem;
 pub(crate) mod num;
 mod option;
 pub(crate) mod ptr;
+pub(crate) mod sync;
 pub(crate) mod text;
 
 use coll::{
@@ -140,8 +141,8 @@ fn opt_local_ty(cx: &Cx, recv: &ast::Expr) -> String {
 }
 
 // Re-evaluating `e` must be safe and cheap; otherwise bind it to a temporary on this line.
-fn simple(cx: &mut Cx, e: Expr, ty: &Ty, line: u32, out: &mut Vec<Stmt>) -> Expr {
-    if is_simple(&e) || cx.lambda_depth > 0 {
+pub(crate) fn simple(cx: &mut Cx, e: Expr, ty: &Ty, line: u32, out: &mut Vec<Stmt>) -> Expr {
+    if is_simple(&e) || (cx.lambda_depth > 0 && !cx.hoist_in_lambda) {
         return e;
     }
     let hint = super::expr_hint(&e).unwrap_or_else(|| "tmp".into());
@@ -311,6 +312,12 @@ fn clone_expr(e: Expr, ty: &Ty) -> Expr {
     }
 }
 
+// The type of a call's first argument.
+fn arg_type<'db>(cx: &Cx<'_, 'db>, c: &ast::CallExpr) -> Option<ra_ap_hir::Type<'db>> {
+    let first = c.arg_list()?.args().next()?;
+    Some(cx.sema.type_of_expr(&first)?.original)
+}
+
 // Zero value for `Default::default` / `unwrap_or_default` / `or_default`.
 fn default_value_cx(cx: &mut Cx, ty: &Ty) -> Expr {
     Expr::raw(crate::lower::items::default_value(cx, ty))
@@ -318,6 +325,11 @@ fn default_value_cx(cx: &mut Cx, ty: &Ty) -> Expr {
 
 // Declares (once) the shared stdin reader on the file's last line.
 pub fn need_stdin(cx: &mut Cx) {
+    if cx.shared.package.is_some() && !cx.is_root {
+        crate::lower::shared::import_from_main(cx, "STDIN");
+        cx.import("java.io.*");
+        return;
+    }
     let decl = if cx.stdin_lines {
         "static final BufferedReader STDIN = new BufferedReader(new InputStreamReader(System.in));"
     } else {
@@ -468,6 +480,10 @@ fn iter_fn(
                 ));
                 Expr::name(tmp)
             };
+            let v = match arg_type(cx, c) {
+                Some(t) => super::copies::copy_part(cx, v, &t),
+                None => v,
+            };
             Expr::call(
                 stream(),
                 "generate",
@@ -589,7 +605,10 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
                 && matches!(cx.ty(a).strip_refs(), Ty::Adt { java, .. } if java == "Sender" || java == "Receiver")
             {
                 let v = expr::lower_expr(cx, a, out);
-                out.push(Stmt::new(line, StmtKind::Expr(Expr::call(v, "drop", vec![]))));
+                out.push(Stmt::new(
+                    line,
+                    StmtKind::Expr(Expr::call(v, "drop", vec![])),
+                ));
                 return Expr::raw("null");
             }
             let mut args = expr::call_args(cx, c, out);
@@ -617,7 +636,11 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
         "io::stdout" | "stdio::stdout" => return Expr::raw("System.out"),
         "io::stderr" | "stdio::stderr" => return Expr::raw("System.err"),
         "env::args" | "env::args_os" => {
-            cx.uses_args = true;
+            if cx.is_root {
+                cx.uses_args = true;
+            } else {
+                crate::lower::shared::import_from_main(cx, "ARGS");
+            }
             return Expr::raw("Stream.concat(Stream.of(\"main\"), Arrays.stream(ARGS))");
         }
         "env::var" => {
@@ -696,10 +719,19 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             };
             Expr::New { ty, args: vec![] }
         }
-        "Vec::from" => Expr::New {
-            ty: "ArrayList<>".into(),
-            args: vec![args[0].clone()],
-        },
+        // `Vec::from(&v[..])` duplicates the elements, `Vec::from(array)` moves them.
+        "Vec::from" => {
+            let of = arg_type(cx, c).filter(|t| t.is_reference());
+            match of.map(|t| t.strip_references()) {
+                Some(t) if super::copies::element(cx, &t).is_some() => {
+                    super::copies::copy(cx, args[0].clone(), &t)
+                }
+                _ => Expr::New {
+                    ty: "ArrayList<>".into(),
+                    args: vec![args[0].clone()],
+                },
+            }
+        }
         "HashSet::from_iter"
         | "BTreeSet::from_iter"
         | "HashMap::from_iter"
@@ -815,7 +847,10 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
         },
         "Clone::clone" => {
             let a = args.into_iter().next().unwrap_or_else(|| Expr::raw("null"));
-            clone_expr(a, &ret)
+            match arg_type(cx, c).map(|t| t.strip_references()) {
+                Some(t) if super::copies::deep(cx, &t) => super::copies::copy(cx, a, &t),
+                _ => clone_expr(a, &ret),
+            }
         }
         "Box::new" | "Rc::new" | "Arc::new" | "RefCell::new" | "Cell::new" | "Pin::new" => {
             args.into_iter().next().unwrap_or_else(|| Expr::raw("null"))
@@ -1149,7 +1184,9 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
             });
         }
         // An `io::ErrorKind` is its variant name (see `fs::io_error_kind`).
-        _ if text.contains("ErrorKind::") && last.chars().next().is_some_and(char::is_uppercase) => {
+        _ if text.contains("ErrorKind::")
+            && last.chars().next().is_some_and(char::is_uppercase) =>
+        {
             return Expr::str_lit(last);
         }
         // A `FpCategory` is its variant name (see `f64::classify`).
@@ -1165,7 +1202,9 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                 .and_then(ast::PathExpr::cast)
                 .and_then(|pe| super::generics::phantom_arg(cx, &pe));
             let witness = arg.and_then(|t| match t.as_type_param(cx.db) {
-                Some(tp) => super::generics::witness_expr(cx, path.syntax(), tp.name(cx.db).as_str()),
+                Some(tp) => {
+                    super::generics::witness_expr(cx, path.syntax(), tp.name(cx.db).as_str())
+                }
                 None => super::generics::concrete_witness(cx, &t),
             });
             return witness.unwrap_or_else(|| Expr::raw("null"));
@@ -1473,7 +1512,8 @@ pub fn lower_std_method(
         });
     }
     // Per-area hooks run before the receiver is lowered (e.g. `rc.borrow_mut().push(x)`).
-    let hooks: [StdMethodHook; 9] = [
+    let hooks: [StdMethodHook; 10] = [
+        any::method,
         sync::method,
         fs::method,
         text::method,
@@ -1484,6 +1524,12 @@ pub fn lower_std_method(
         mem::method,
         ptr::method,
     ];
+    if let Some(e) = super::entry::method(cx, m, out)
+        .or_else(|| ptr::unwrap_or_cloned(cx, m, out))
+        .or_else(|| super::copies::method(cx, m, out))
+    {
+        return e;
+    }
     for hook in hooks {
         if let Some(e) = hook(cx, m, recv_ty, key, out) {
             return e;
@@ -1526,6 +1572,7 @@ pub fn lower_std_method(
         return e;
     }
     if name == "elapsed" && key.starts_with("Instant::") {
+        cx.import("java.time.Duration");
         return Expr::call(
             Expr::raw("Duration"),
             "ofNanos",
@@ -1681,7 +1728,6 @@ pub fn lower_std_method(
         ),
         Ty::Set { ordered, t: elem } => lower_set_method(
             cx,
-            m,
             &recv_ast,
             recv.clone(),
             *ordered,
@@ -1743,10 +1789,16 @@ pub fn lower_std_method(
             } else {
                 "from"
             };
-            return Expr::static_call(format!("{java}.{method}"), vec![recv]);
+            let mut args = vec![recv];
+            args.extend(super::lengths::into_args(cx, m, method, &target));
+            return Expr::static_call(format!("{java}.{method}"), args);
         }
         if matches!(t, Ty::Adt { .. }) {
             return cx.unsupported(m.syntax(), "`into()` from a user type");
+        }
+        // `[(k, v), ..].into()` is `HashMap::from`.
+        if matches!((ret.strip_refs(), t), (Ty::Map { .. }, Ty::Vec(_))) {
+            return ordered_from(cx, recv, &ret);
         }
         return clone_expr(recv, &ret);
     }

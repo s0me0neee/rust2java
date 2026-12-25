@@ -10,7 +10,7 @@ A source-to-source transpiler that turns Rust (1.95+, edition 2021/2024) into re
 
 1. **Same program output.** A transpiled program prints the same **stdout** as the Rust program on the same input and exits with the same code. A panic exits with 101.
 2. **Line correspondence.** A Rust statement on line *L* of `foo.rs` is emitted on line *L* of `Foo.java`. Where that can't be done, the drift stays local and is reported (§4).
-3. **Readable, plain Java.** The output uses the **Java standard library** (`java.util`, `java.util.stream`, `java.nio.file`). Names are kept exactly as written in Rust. When Java has no direct equivalent, the fallback is a stream pipeline. There is **no helper library**. The only non-std code emitted is a `Result` type and, rarely, records for tuples with 3+ elements (§13).
+3. **Readable, plain Java.** The output uses the **Java standard library** (`java.util`, `java.util.stream`, `java.nio.file`). Names are kept exactly as written in Rust. When Java has no direct equivalent, the fallback is a stream pipeline. There is **no helper library**. The non-std code emitted is a `Result` type, records for tuples with 3+ elements, and a few small per-file static helpers where std has no one-line form, each only when the program needs it (§13).
 4. **std first.** Cover the parts of Rust's `std` that light programs use (§14). External crates are out of scope for now.
 
 ### Assumptions
@@ -53,6 +53,8 @@ out/src/<crate>/Geometry.java   from src/geometry.rs (mod geometry)
 out/src/<crate>/Result.java     only if the program uses Result (§13)
 ```
 
+A project with a `lib.rs` too: each program's package also holds the libraries it uses, a library's root being named after its crate (`geo_tools` → `GeoTools.java`). `tests/` and `benches/` targets are skipped.
+
 To build and run that: `javac -d out/classes $(fd -e java . out/src) && java -cp out/classes <crate>.Main`. `--run` does both.
 
 ---
@@ -66,12 +68,15 @@ Rust source (cargo project)
 Frontend ─ lossless syntax tree: comments, exact line/col
          ─ Semantics: type of every expr/pattern, resolved paths & method calls,
                       macro expansions, trait impls
-   │  lower/*  — one lowering fn per Rust construct + std mapping tables
+   │  lower/*  — one lowering fn per Rust construct; std calls via std_map/* hooks
+   │             (renaming, cells, hoisting, idioms and imports happen here, §3.3)
    ▼
-JIR  (Java-shaped AST; every stmt and every breakable sub-expr carries `line`)
-   │  passes: shadow-rename → cell-boxing → expr→stmt hoisting → idioms → imports
+JIR  (Java-shaped AST; every stmt carries `line`)
    ▼
-Line-aware printer → .java files + lines.json
+Line-aware printer (emit.rs) → .java files + lines.json
+   │  simple mode only: javafmt.rs, a tree-sitter-java post-pass (§22.6)
+   ▼
+re-laid-out .java
 ```
 
 ### 3.1 Frontend: rust-analyzer as a library (`ra_ap_*`)
@@ -79,7 +84,7 @@ Line-aware printer → .java files + lines.json
 `syn` has no type information, and Rust method calls can't be translated without types: `x.len()` means something different on a `Vec`, a `String` and a `HashMap`. `rustc_private` has exact types, but it requires a pinned nightly and only exposes code after `println!`, `for` and `?` have been desugared. rust-analyzer combines a lossless syntax tree that keeps macro calls intact with a semantic layer (`Semantics::type_of_expr`, `resolve_method_call`, `resolve_path`, `expand`), and it runs on stable.
 
 - **Version.** Pin every `ra_ap_*` crate to the same exact version (`=0.0.N`), choosing a release from after Rust 1.95 so the parser and type checker understand 1.95+ syntax (let chains and edition 2024 rules). Bump the pin deliberately whenever newer Rust syntax needs to be supported. The pin is 0.0.373: older releases can't type an overloaded `==` against a Rust 1.102 sysroot, which renamed `PartialEq`'s lang item.
-- **Isolation.** Only `src/frontend/` imports `ra_ap_*`. It exposes a façade (`ty_of`, `method_target`, `path_target`, `line_of`, `expand`, …), so an upgrade touches one module.
+- **Loading and types.** `src/frontend.rs` loads the project and converts RA types into `Ty` (`convert()`). There is no façade: the lowering code uses `ra_ap_hir::Semantics` and `ra_ap_syntax::ast` directly through `Cx` (`cx.sema`, `cx.db`, `cx.ty(e)`), so an ra upgrade can touch `lower/` too.
 - **Unknown types.** If the frontend reports `{unknown}`, emit a diagnostic and stop. Never guess.
 
 ### 3.2 JIR (Java IR)
@@ -87,20 +92,25 @@ Line-aware printer → .java files + lines.json
 A small Java AST. It exists only for emitting code, not for analysing it.
 
 ```rust
-struct Line(u32);
-struct At<T> { line: Line, node: T }   // items, stmts, call args, chained receivers
-enum JItem { Class, Interface, Record, Enum, Method, Field, Comment }
-enum JStmt { Local, Expr, If, While, For, ForEach, Switch, Return, Break, Continue, Block, Labeled, Throw, Try, Comment }
-enum JExpr { Lit, Name, Field, Call, New, Lambda, MethodRef, Binary, Unary, Assign, Ternary, Switch, Cast, InstanceOf, ArrayInit }
+// src/jir.rs
+struct Stmt { line: u32, kind: StmtKind }
+enum StmtKind { Local, Expr, If, While, For, ForEach, Switch, Return, Break, Continue, Throw, Try, Block, Labeled, Raw }
+enum Expr { Raw, Name, Field, Call, New, Unary, Binary, Assign, Ternary, Cast, Lambda, InstanceOf, Switch }
+enum Member { Field { line, text }, Method(Method), Class(Class), Raw { line, text } }
+struct Class { .. }  struct JavaFile { .. }
 ```
 
-### 3.3 Passes
+`Expr::Raw` / `StmtKind::Raw` hold already-rendered Java (literals, method refs, generated helpers). Later code can't see into them, which is why the simple-mode cleanup reparses the printed text (§22.6).
 
-1. **Shadow rename.** `let x = …; let x = …;` in the same Java scope becomes `x`, then `x_1`. This is the only renaming besides keyword escapes.
-2. **Cell-boxing.** Wraps locals that need a mutable cell (§8).
-3. **Hoisting.** A block, `if`, `match` or `loop` that can't be a Java expression is lowered into statements that assign to a destination variable (§9).
-4. **Idioms.** Rewrites common Rust patterns into idiomatic Java (§9, §11.1). The generic lowering is always correct on its own, so this pass is optional.
-5. **Imports.** Collects the imports the file needs.
+### 3.3 Done during lowering
+
+There are no separate JIR passes; each step happens while lowering:
+
+1. **Shadow rename.** `Cx::declare` gives `let x = …; let x = …;` in the same Java method the names `x`, then `x_1`. This is the only renaming besides keyword escapes.
+2. **Cell-boxing.** At each `let`, `Cx::binding_needs_cell` scans the function for `&mut` borrows and closure captures of the binding and boxes it in a mutable cell if needed (§8).
+3. **Hoisting.** A block, `if`, `match` or `loop` that can't be a Java expression is lowered into statements that assign to a destination variable (`stmt::lower_to_dest`, §9). Temporaries go into the `out` list and are printed on the same line.
+4. **Idioms.** Recognised at the lowering site of the construct (§9, §11.1). The generic lowering is always correct on its own.
+5. **Imports.** `cx.import(..)` records what the file needs; line 1 prints them.
 
 ---
 
@@ -141,7 +151,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 2. **Java std with an adapter** when only the shape differs: `Optional.ofNullable(m.get(k))`, `s.split(Pattern.quote(sep), -1)`.
 3. **Stream pipeline** when Java has no single method for it: iterator adaptors, `windows`, `chunks`, `filter_map`, `position`.
 4. **Inline statements** when steps 1–3 would evaluate an operand twice or let a checked exception escape. The operand goes into a hoisted temporary, or the call into a one-line `try`/`catch`, on the same Rust line.
-5. **Generated types** only where Java std has no equivalent *type*: `Result`, tuples with 3+ elements, and functional interfaces with 3+ parameters (§13). There are **no helper functions**.
+5. **Generated types** only where Java std has no equivalent *type*: `Result`, tuples with 3+ elements, and functional interfaces with 3+ parameters (§13). Helper functions are a last resort: small per-file statics for what has no one-line std form (§13).
 
 **Names.** Every identifier is kept exactly as written (`snake_case` stays `snake_case`). Exceptions:
 - Java keywords get a `_` suffix (`new` → `new_`, `default` → `default_`, `final` → `final_`).
@@ -160,7 +170,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 | `i16`/`u16` | `short` |
 | `i32`/`u32`, `isize`/`usize` | `int`; a `usize`/`isize` local that only accumulates is `long` (§6.1) |
 | `i64`/`u64` | `long` |
-| `i128`/`u128` | `long` (values outside its range are unsupported) |
+| `i128`/`u128` | `java.math.BigInteger` (`Ty::Big`); exact mode wraps results back into 128 bits like `rustc -O` |
 | `f32`/`f64` | `float`/`double` |
 | `bool` | `boolean` |
 | `char` | `char` (characters outside the BMP are unsupported) |
@@ -241,7 +251,10 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 - **Tuple structs** get fields `_0`, `_1`, …. **Unit structs** get a single static instance.
 - **Fieldless enums** become Java `enum`. Explicit discriminants become a constructor field, and `as i32` reads that field.
 - **Data enums** become a `sealed interface E` with one nested `record` per variant. `match` then becomes `switch` with record patterns.
-- If a variant's payload is mutated in place anywhere in the crate, that enum's variants become `final class`es, and matching uses type patterns plus field access.
+- **Changed enums.** An enum value never changes in Java. An enum the program writes through a `&mut` (`*self = St::Done`, `St::Run(n) => *n += 1`, `mem::take(self)`) is therefore handled like a number: a `&mut St` is a one-element array or a `MutRef` (§8), and a payload write rebuilds the variant in its place.
+  - Its inherent `&mut self` methods are static: `static boolean step(St[] self) { switch (self[0]) { case St.Run(var n) -> { n += 1; self[0] = new St.Run(n); … } } }`, called as `St.step(s)` on a local or `St[] st = {m.st}; St.step(st); m.st = st[0];` on a field.
+  - Which enums these are is only known once every file is lowered, so `main` lowers again until no round learns anything new (`Learned`).
+  - `*self` can't be written in a trait's `&mut self` method, since an interface method has only `this`. That is a diagnostic.
 - **Copy aggregates.** A `Copy` struct or array that is mutated in place somewhere in the crate is copied wherever Rust would implicitly copy it: `new ArrayList<>(a)` for arrays and a generated copy constructor for structs. Copy types that are never mutated need no copies.
 
 ### 7.2 Derives
@@ -251,7 +264,7 @@ Derived methods are emitted on the type's closing-brace line:
 | derive | Java |
 |---|---|
 | `Debug` | `public String debug()`, producing Rust's format (`Point { x: 1, y: 2 }`, `Circle(1.0)`) |
-| `Clone` | a copy constructor plus `public S clone()`. `.clone()` calls stay `.clone()`. For std types, `.clone()` becomes `new ArrayList<>(v)`, `new HashMap<>(m)`, …, deep when the element type is a mutable struct. On `String`, primitives and `Optional` it's dropped. |
+| `Clone` | a copy constructor plus `public S clone()`. `.clone()` calls stay `.clone()`. For std types, `.clone()` becomes `new ArrayList<>(v)`, `new HashMap<>(m)`, …; a nested value is copied too when the crate changes its type in place somewhere, and shared otherwise (`lower::copies`). `Rc`, `Arc` and references are always shared. On `String`, primitives and `Optional` of them it's dropped. |
 | `PartialEq`, `Eq`, `Hash` | `equals`, `hashCode` (records get them for free) |
 | `PartialOrd`, `Ord` | `implements Comparable<S>`, comparing fields in declaration order; for enums, variant index first |
 | `Default` | `public static S default_()` |
@@ -266,7 +279,9 @@ Derived methods are emitted on the type's closing-brace line:
 - **Inherent impls** become instance methods for `&self`, `&mut self` and `self` receivers, and `static` methods for associated functions. `Self` becomes the class name.
 - **`impl Display`** emits `public String toString()`. Inside it, `f` is a `StringBuilder`, `write!(f, …)` → `f.append(…)`, `?` and the final `Ok(())` disappear, and `return f.toString();` goes on the closing line. String concatenation, `%s`, and padding like `{:>10}` then work on these types through plain Java. A manual `impl Debug` likewise becomes `public String debug()`.
 - **`impl Display` on a data enum**: a Java interface cannot default `toString`, so the interface gets `default String display() { … }` and every variant record gets `public String toString() { return display(); }`. `impl Debug` on a data enum becomes `default String debug()`.
-- **Trait impls on std types and primitives** (`impl Shape for i32`) become static methods in a `TraitNameImpls` class, and calls are dispatched statically because the types are known. Using such an impl through a generic bound gets a diagnostic for now.
+- **Trait impls on std types and primitives** (`impl Shape for i32`) become static methods in a `TraitNameImpls` class, and calls are dispatched statically because the types are known. A trait implemented for std types is **open**: a call on a type parameter or `dyn Trait` goes through a static `TraitNameImpls.m(self)` that picks the impl by the runtime class, and `T`/`dyn Trait` is `Object` in Java. Two impls that Java can't tell apart (`i32` and `u32` are both `Integer`) are a diagnostic, unless they do the same. `&mut self` on a primitive or `String` takes `self` in an array (`BumpImpls.bump(n)`, §8); through a type parameter or `dyn` it is a diagnostic.
+- **`Self` in a trait's parameters** (`fn plus(self, o: Self) -> Self`) makes the interface generic in it: `interface Vecish<Self>`, `class V2 implements Vecish<V2>`, `<T extends Vecish<T>>`.
+- **Iterator extension traits** (`trait Ext: Iterator { … } impl<I: Iterator> Ext for I {}`) are only static methods over a `Stream<Item>`.
 - **Operator traits** (`Add`, `Sub`, `Mul<f64>`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd/BitOr/BitXor`, `Shl/Shr`, `AddAssign`, …) become methods named after the Rust method (`add`, `sub`, `mul`, `rem`, `neg`, `not`, …). `a + b` becomes `a.add(b)`; `a += b` becomes `a.add_assign(b)`. The operand type decides the direction, so `impl Mul<V> for f64` (a user type on the right of an operator) is a diagnostic.
 - **`impl Index`/`IndexMut`**: `g[i]` becomes `g.index(i)`, which also covers tuple indices (`g[(r, c)]` → `g.index(Map.entry(r, c))`). Java cannot assign through a method call, so an `impl IndexMut` whose body is `&mut <place>` additionally emits `void index_mut_set(<params>, Output value) { <place> = value; }`; `g[i] = v` becomes `g.index_mut_set(i, v)` and `g[i] += v` becomes `g.index_mut_set(i, g.index(i) + v)`. The Rust `index_mut` method itself is not emitted.
 - **Manual std-trait impls** map onto their Java counterparts: `PartialEq` → `equals` (the parameter is matched with `instanceof`, so `impl PartialEq<Other> for S` works too), `Eq` → nothing, `Hash` → `hashCode` (`Objects.hash(…)` over the `self.f.hash(state)` calls), `Ord`/`PartialOrd` → `implements Comparable<S>` plus `compareTo` delegating to the Rust-named `cmp`/`partial_cmp` (where `Ordering` is the Java int -1/0/1), `Clone` → `clone`, `Default` → `default_`, `Debug` → `debug`. `PartialOrd` is only used for `compareTo` when there is no `Ord` impl for the same type.
@@ -284,7 +299,10 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 | `Ord`/`PartialOrd` | `T extends Comparable<T>` |
 | `Display`, `Debug`, `PartialEq`, `Hash`, `Clone` | no bound needed (methods dispatch through `Object`) |
 | `Fn*` | functional interface |
-| arithmetic (`T: Add`) on generic `T` | `arith(a, '+', b)`: one generated static helper switching on the boxed number. Bit operations on a generic `T` are unsupported. |
+| arithmetic (`T: Add`) on generic `T` | `arith(a, '+', b)`: one generated static helper switching on the boxed number. Bit operations use `bits(a, '&', b)` and negation `neg_of(a)` the same way. A user type with the operator is tried first. |
+| `T: Clone` | nothing, unless some call or type fills `T` with a type the crate changes in place. Then the functions that clone a `T` take a `UnaryOperator<T>` (`copy_t`), and callers pass `P::clone`, `x -> x`, …; the derived `clone()` of a generic type takes them too. A trait method has no room for the parameter, so a clone there is a diagnostic. |
+| `I: Iterator` | `I` stands for its item: `struct Dedup<I: Iterator> { inner: I, last: Option<I::Item> }` → `class Dedup<I> { ListIterator<I> inner; Optional<I> last; }`, and `fn f<I: Iterator>(it: I)` → `<I> f(Stream<I> it)`. A bound that names the item (`Iterator<Item = char>`) leaves no type parameter. The bound may sit on the impl only. |
+| `const N: usize` | not a Java type parameter. Its value is read off an array that has it (`a.size()`), else kept in a field of the struct (`Board(int used, int W, int H)`), else passed as a hidden `int N`. |
 | `T::default()`, `unwrap_or_default()` into `T` | a `Supplier<T>` parameter (`def_t`) passed down from the call sites; `() -> 0` / `() -> 0L` / `() -> ""` … where the type is concrete. Instantiations with no default literal (a struct, a list) are unsupported. |
 | `s.parse::<T>()`, `T::from_str(s)` (`T: FromStr`) | a parser parameter (`parse_t`) passed down the same way. Exact mode: `Function<String, Result<T, Object>>`, a lambda building the exact Result per concrete type. Simple mode: `Function<String, T>`, e.g. `sc.next(Integer::parseInt)`. `T` is found from the call's arguments or its result type (`let n: usize = sc.next()`). A user `FromStr` type passes its own `from_str` (`P::from_str` in simple mode). |
 
@@ -299,15 +317,24 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
   bump(count);                // bump(&mut count);
   static void bump(int[] n) { n[0] += 1; }   // fn bump(n: &mut i32) { *n += 1; }
   ```
-  Generic `T` uses `AtomicReference<T>`.
-- `&mut v[i]` / `&mut s.f` on a primitive or `String` element: a temporary cell, the call, then a write-back, all on the same line.
-- `*r = value` where `r: &mut Obj`: lists become `r.clear(); r.addAll(value);`, maps similar, and a struct gets the
+- `&mut v[i]` / `&mut s.f` on a primitive or `String` element: a temporary cell, the call, then a write-back, all on the same line. Inside a bigger expression the call runs first, into a local, and operands it could change are read before it.
+- `Option<T>`, tuples and changed enums (§7.1) are immutable in Java like `String`, so a `&mut` to one uses the same cells.
+- `let p = &mut s.a;` / `for x in v.iter_mut()` / `if let Some(n) = &mut self.o`: the binding is another name for the place. A write goes there (`s.a += 1`, `v.set(i, ..)`, `this.o = Optional.of(this.o.get() + 1)`).
+- **`MutRef<T>`** (`src/support/helpers/mut_ref.java`) stands for a `&mut` to such a value that is returned, kept in a field or collection, or re-pointed (`cur = &mut node.next`). It is a getter and a setter lambda (`lower/slots.rs`):
+  ```java
+  MutRef<Integer> slot(int i) { return new MutRef<>(() -> this.v.get(i), v2 -> this.v.set(i, v2)); }
+  MutRef<Integer> slot = g.slot(2); slot.set(slot.get() + 1);       // *g.slot(2) += 1;
+  ```
+  - A parameter the function hands back is a `MutRef` too (`fn pick<'a>(a: &'a mut i32, ..) -> &'a mut i32`): an array filled for the call would be gone by the time the result is written.
+  - `&mut T` of a type parameter becomes a `MutRef<T>` only when it needs its place: a caller uses it with such a value (`stack.peek_mut()` on a `Stack<i32>`), or the function replaces it (`*x = v`). Other callers get the object (`p.top().get().x = 5`).
+- `*r = value` where `r: &mut Obj`: lists become `r.clear(); r.addAll(value);`, maps similar, arrays `Collections.copy(r, value);`, and a struct gets the
   value's fields copied in (`var value = ..; r.x = value.x; r.y = value.y;`, also for `*self = ..` and `iter_mut`).
-  Enums (records) behind `&mut` and writes through a `&mut` that Java can't share are reported, never silently lost.
-- `Option<T>` is immutable in Java like `String`, so `&mut Option` locals and parameters use the same cells.
+  `mem::take(r)` / `mem::replace` / `mem::swap` do the same and return a copy of the old contents.
+- A write Java would lose is reported, never dropped: `*r = ..` through a `&mut Box<dyn Trait>`, `&mut Rc<T>` or `&mut &[T]`, a `&mut self` call on a type parameter or `dyn` that may be a number, and a closure over `iter_mut()` that hands its number to a `&mut` parameter.
+- `Some(())` holds the text `"()"`, because an `Optional` can't hold `null`.
 - A `Copy` struct copied out of a place (`let a = b`, an argument, a return) gets `.clone()` when that struct, or one
   it contains, is changed in place anywhere in the crate (`lower::values`); otherwise sharing is unobservable.
-- `std::mem::swap`, `replace` and `take` are expanded into temp + assign sequences on the same line.
+- `std::mem::swap`, `replace` and `take` of places are expanded into temp + assign sequences on the same line.
 - **Closures** become lambdas, and `move` makes no difference. A local that a closure mutates becomes a one-element array, because Java requires captured locals to be effectively final.
 
 ---
@@ -406,7 +433,7 @@ The format string is compiled at transpile time into plain Java:
 | width, precision, alignment, `+`, `0`, `x`, `X`, `o`, `b` | `System.out.printf("%5d\n", n)` / `String.format`. Alignment is type-aware: Rust left-aligns strings by default and right-aligns numbers. `{:>8}` → `%8s`, `{:<8}` → `%-8s`, `{:08.3}` → `%08.3f`, `{:x}` → `%x`, `{:b}` → `Integer.toBinaryString`. |
 | dynamic `{:w$}` / `{:.*}` | a format string built at runtime: `String.format("%" + w + "s", s)` |
 | `^` centering | `" ".repeat(l) + t + " ".repeat(r)`, with `t`, `l` and `r` hoisted. Rust puts the odd space on the right. |
-| `{:e}` | Phase C |
+| `{:e}` | `sci_float(..)` per-file helper (below) |
 | `print!`, `eprintln!`, `eprint!` | `System.out.print`, `System.err.println`, `System.err.print` |
 | `format!` | the same expression without printing |
 | `write!(f, …)`, `writeln!` | `f.append(…)` |
@@ -538,7 +565,7 @@ Rust slices and appends are O(1) amortized; the naive Java (`substring`, `s += x
   local is a cursor moved inside a loop, so ordinary slicing still reads like plain Java.
 - `s.as_bytes()[i]` is `(int) s.charAt(i)` and `s.as_bytes().len()` is `s.length()`.
 
-### 12.1 Threads
+### 12.2 Threads
 
 Spawned threads are real Java threads, but a global fair lock (`GIL`) lets only one run at a time. `main` takes it first, a spawned thread takes it before its closure runs, and a thread lets it go only while it blocks (`join`, `recv`, a full `sync_channel`, `sleep`) or yields (an atomic `load`, `yield_now`, `try_recv`). Rust programs are data-race free, so this gives the same results without translating each lock. It also means there is no parallel speedup.
 
@@ -548,6 +575,7 @@ Spawned threads are real Java threads, but a global fair lock (`GIL`) lets only 
 | `thread::scope(\|s\| … s.spawn(…) …)` | `thr_scope(s -> …)`: the scope's threads are joined when it ends, and borrows are ordinary Java captures |
 | `Mutex<T>`, `RwLock<T>` | the same as `RefCell<T>` (§8): `lock()`/`write()` are `borrow_mut()`, `read()` is `borrow()`, and the `LockResult` is never an `Err`. A guard bound with `let` to a number aliases the cell array. |
 | `AtomicUsize` etc., `Arc<AtomicBool>` | a `Cell` of the number (a `static` one is a one-element array); `fetch_add` and friends read, then write, and `compare_exchange` returns a `Result`. The `Ordering` arguments are dropped. |
+| `Condvar`, `Barrier` | a `Condition` of the global lock (`wait` → `awaitUninterruptibly()`), a `Phaser` |
 | `mpsc::channel()`, `sync_channel(n)` | a `Chan` with a `Sender` and a `Receiver`. `recv()`/`iter()` end once the queue is empty and no `Sender` is left. |
 
 Rust disconnects a channel when the last `Sender` is dropped, so senders are counted. `clone()` adds one. These drop one (a second drop of the same `Sender` does nothing):
@@ -555,21 +583,22 @@ Rust disconnects a channel when the last `Sender` is dropped, so senders are cou
 - the end of a `move` closure passed to `spawn` that captures it;
 - the end of the scope of a `let` binding or by-value parameter whose every use only borrows it (`tx.send(..)`, `&tx`), emitted as `try { … } finally { tx.drop(); }`.
 
-Any other use moves the `Sender`, and the new owner drops it. A mutex held across a blocking call no longer excludes other threads, and `sync_channel(0)` holds one message instead of handing it over directly.
+Any other use moves the `Sender`, and the new owner drops it. A `Sender` stored in a field or collection is a diagnostic: its drop can't be tracked. A mutex held across a blocking call no longer excludes other threads, and `sync_channel(0)` holds one message instead of handing it over directly.
 
 ---
 
 ## 13. Non-std code the transpiler emits
 
-There is **no helper library**. Apart from translations of the user's own types, the only code emitted that doesn't come from Java std is the **types** that Java std lacks. Each is emitted only when the program uses it:
+There is **no helper library**. Apart from translations of the user's own types, the code emitted that doesn't come from Java std is the **types** that Java std lacks and a few small static helpers. Each is emitted only when the program uses it:
 
 | Emitted | When | Contents |
 |---|---|---|
 | `Result` (after the class; `Result.java` for multi-module crates) | the program uses `Result` | `sealed interface Result<T, E>` with records `Ok(T value)` and `Err(E error)`, plus the Rust methods that would otherwise be multi-line switches: `unwrap`, `expect`, `is_ok`, `is_err`, `ok`, `err`, `map`, `map_err`, `and_then`, `unwrap_or`, `unwrap_or_else`, `debug`. About 40 lines. |
 | `record Tuple3<A, B, C>(…)` etc. | a 3+-element tuple is used | a nested record with a `debug()` method, on the module class's last line. Pairs use `Map.Entry`. |
-| `@FunctionalInterface interface Fn3<…>` etc. | a closure with 3+ parameters is used | one line, on the module class's last line |
-| `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12) |
-| `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.1) |
+| `@FunctionalInterface interface Fn3<…>`, `Consumer3<…>` etc. | a closure with 3+ parameters is used | one line after the program's class (its own file in multi-module crates) |
+| `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12). Other files of the crate import them from `Main`. |
+| `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.2). A crate of several files has them once, in `ThreadHelpers.java`: they must share one lock. |
+| per-file static helpers: `debug_str`, `debug_float`, `display_float`, `debug_any`, `debug_pretty`, `sci_float`, … (built in `lower/fmt.rs`), and `src/support/helpers/*.java` (128-bit math, ASCII char/str, paths and fs, slices, durations, `try_fold`, generic arithmetic, …) | a call needs one; there is no exact one-line std form | on the last line, via `fmt::file_helper`. The simple-mode post-pass drops the ones nothing calls. |
 
 ---
 
@@ -592,7 +621,6 @@ There is **no helper library**. Apart from translations of the user's own types,
 - `fs`, multi-file modules, `macro_rules!`
 
 **Phase C (later):**
-- generic arithmetic, trait impls on foreign types used through generics
 - `Drop`
 - `#[test]` → a runnable test main
 
@@ -623,11 +651,14 @@ error: src/main.rs:42:17: unsupported: bit operation on a generic type parameter
 
 ## 17. Testing
 
-1. **Differential corpus** in `tests/cases/<name>/` (`main.rs`, plus optional `stdin.txt` and `args`). The harness runs `rustc`/`cargo run`, then `javac` + `java`, and compares stdout and the exit code exactly, and records line drift.
-   - Hand-written per-feature cases come first.
-   - Then light real programs: Rust by Example, Exercism Rust solutions, Advent of Code solutions.
-2. **Golden files.** The generated Java for each case is committed under `tests/cases/<name>/expected/`. Readability regressions show up as diffs in review.
-3. **Drift report** printed on every run, with a CI threshold (§4.4).
+Tests run with `cargo nextest run`.
+
+1. **Differential cases** (`tests/cases.rs`): `tests/cases/NAME.rs`, plus an optional `NAME.stdin`. rustc's stdout and non-zero exit code are recorded once in `NAME.expected` / `NAME.exit` (`UPDATE_EXPECTED=1`). The harness transpiles every case in one run, then runs `javac` + `java` on each and compares stdout and the exit code exactly. `CASE=a,b` picks cases by name; `*_needs_<area>_*` cases run only with `NEEDS=1`. `SIMPLE=1` runs them through `-s`, with `tests/cases/simple-skip` and `simple-diffs` listing the expected gaps.
+2. **Multi-module projects** (`tests/programs.rs`): each `tests/programs/NAME/` is a cargo project, compared the same way against `cargo run` (`PROG=` filter).
+3. **Golden files** (`tests/simple.rs`): `tests/simple/NAME.rs` must transpile with `-s` to exactly `tests/simple/NAME.java` (`UPDATE_GOLDEN=1` rewrites them). Readability regressions show up as diffs in review.
+4. **Core API coverage** (`tests/core_coverage.rs`, §19) and **diagnostics** tests (`tests/*_diagnostics.rs`) that check specific `unsupported` messages.
+5. **Corpus** (`tests/corpus/run.sh`, outside `cargo test`): programs written without regard to what the transpiler supports, through rustc and both modes, one at a time (§19).
+6. **Drift report.** `--line-report` writes `<name>.lines.json`; the case harness prints the share of statements on their exact line (§4.4).
 
 ---
 
@@ -635,32 +666,28 @@ error: src/main.rs:42:17: unsupported: bit operation on a generic type parameter
 
 ```
 src/
-  main.rs        CLI (clap)
-  frontend/      only module importing ra_ap_*; semantic façade
-  lower/         items.rs, exprs.rs, patterns.rs, types.rs, macros.rs, fmt.rs, iter.rs
-  std_map/       data tables: Rust std path/method → Java emission template
+  main.rs        CLI (clap), --run (javac + java)
+  frontend.rs    loads the cargo project through ra_ap_load-cargo; RA type → Ty
+  ty.rs          Ty model and Java type rendering
   jir.rs         Java IR
-  passes/        shadow.rs, cells.rs, hoist.rs, idioms.rs, imports.rs
   emit.rs        line-aware printer
-  diag.rs        error codes + rendering
-  support/Result.java  template for the generated Result type (include_str!)
-tests/           differential harness + cases/
+  javafmt.rs     simple-mode post-pass on the printed Java (tree-sitter-java, §22.6)
+  mode.rs        process-wide exact/simple and throws flags
+  tuples.rs      simple-mode registry of named tuple records
+  lower/         mod.rs (Cx, diagnostics), items, expr, stmt, pat, calls, fmt, macros, iter, generics,
+                 traits, values, views, indexed, wide, …; simple mode: throws, mutret, builders, tuples
+  lower/std_map/ mod.rs (dispatch + shared helpers) and one file per std area:
+                 text, num, big, option, coll, io, fs, mem, ptr, sync
+  support/       Result.java and helpers/*.java, included with include_str!
+tests/           cases.rs, programs.rs, simple.rs, core_coverage.rs, *_diagnostics.rs (§17)
 ```
 
 Dependencies:
-- `ra_ap_hir`, `ra_ap_ide_db`, `ra_ap_syntax`, `ra_ap_load-cargo`, `ra_ap_project_model` (exact-pinned)
-- `clap`, `anyhow`, `thiserror`, `serde`/`serde_json` (line map, report), `itertools`, `walkdir`
-- tests: `duct` (runs cargo, javac, java), `tempfile`, `which`
+- `ra_ap_hir`, `ra_ap_ide_db`, `ra_ap_syntax`, `ra_ap_load-cargo`, `ra_ap_project_model`, `ra_ap_paths`, `ra_ap_vfs` (exact-pinned)
+- `clap`, `anyhow`, `serde_json` (line report), `tempfile`, `which` (finds `javac`/`java`), `tree-sitter` + `tree-sitter-java`
+- dev: `duct`
 
-`std_map` is the main lever for std coverage. Supporting another std API should usually mean adding one table entry, for example:
-
-```rust
-("alloc::vec::Vec::push",   Method("add")),
-("core::str::trim",         Method("strip")),
-("alloc::vec::Vec::get",    Template("{0} < {self}.size() ? Optional.of({self}.get({0})) : Optional.empty()")),
-```
-
-New lowering code should only be needed for structural constructs.
+`std_map` is the main lever for std coverage. It is code, not tables: `lower_std_fn_call` / `lower_std_method` first try every area's `fn_call` and `method` hook with a key from `calls::std_fn_key` (`str::split_once`, `Rc::new`, …). Supporting another std API usually means one more match arm in the right area's hook. New lowering code outside `std_map` should only be needed for structural constructs.
 
 ---
 
@@ -672,13 +699,13 @@ New lowering code should only be needed for structural constructs.
 | M1 | fns, `let`, primitives, arithmetic, `if`/`while`/`loop`/range `for`, `println!` `{}`, shadowing, block expressions | 20 feature cases pass |
 | M2 | structs, impls, class spans, enums + `match`, `Optional`/`Result`/`?`, `List`, `String` mutation, closures, derives, panics | Phase A complete |
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
-| M4 | idioms, `--report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
+| M4 | idioms, `--line-report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
 The sample is `tests/corpus/`: 131 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 131/131 in exact mode; 131/131 in simple mode (49 print `{:?}` text, Java's parse error text or unsigned values differently).
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.
-- A `&mut` to a value Java can't share (a primitive or `String` element, a `&mut str` view) is read-only; a write through it is reported, not lost. Slice views are `subList`s and do write through.
+- A `&mut` to a value Java can't share keeps its place (§8); where that isn't possible (a `&mut str` view, a stream closure's parameter) a write through it is reported, not lost. Slice views are `subList`s and do write through.
 - A range stored in a variable is a one-shot stream: `contains`/`start`/`end`/`is_empty`/`into_inner` read its bounds only when they are literals or immutable locals. `size_hint` is modelled for fresh iterator chains, not partly consumed ones.
 - Transcendental float results can differ from the platform libm in the last bit, and Java prints `f64::from_bits(1)` as `4.9E-324` rather than `5e-324`.
 - Exact mode keeps Rust's ASCII-only meaning of `to_ascii_*case`, `eq_ignore_ascii_case`, `is_digit`/`to_digit` and `f64::min`/`max` with NaN through small helpers; simple mode uses Java's `Character`/`Math` methods and assumes ASCII text without NaN.
@@ -704,12 +731,11 @@ Programs that hit these compile and run, but can print something different from 
 | Area | Difference |
 |---|---|
 | `usize`/`isize` past 2^31 | Only accumulating locals are widened to `long` (§6.1); parameters, returns, fields and indexes stay `int` and wrap. `usize::MAX`/`isize::MAX` are the `int` limits. |
-| `i128`/`u128` | `long`: values past 64 bits are wrong. |
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
 | `{:.N}` of ±infinity | Java prints `Infinity`; Rust prints `inf`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
-| Threads | One runs at a time (§12.1): same output, no parallel speedup. `Condvar`, `Barrier` and thread names are not supported. |
+| Threads | One runs at a time (§12.2): same output, no parallel speedup. Thread names are not supported. |
 | `impl Drop`, `async fn` | Reported as errors: Java has no destructors, and async is a non-goal. |
 
 Performance: `VecDeque` indexing other than the ends is O(i) (a warning is printed); everything else keeps Rust's complexity.

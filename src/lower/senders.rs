@@ -2,11 +2,12 @@
 // unless it was moved; here a Sender counts as kept only if every use borrows it (`tx.send(..)`,
 // `&tx`, `drop(tx)`), and anything else hands it to an owner that drops it itself.
 
-use ra_ap_hir::{Local, PathResolution};
+use ra_ap_hir::{Local, ModuleDef, PathResolution};
 use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasArgList};
 
 use super::Cx;
 use crate::lower::std_map::sync::is_sender;
+use crate::ty::Ty;
 
 // The Java names of the Sender parameters a function body (`list`) owns until it returns.
 pub fn param_drops(cx: &Cx, list: &ast::StmtList) -> Vec<String> {
@@ -100,4 +101,80 @@ fn moves(pe: &ast::PathExpr) -> bool {
         return false;
     }
     true
+}
+
+// A Sender whose drop nobody can see (kept in a struct, a collection, or shared through an `Arc`)
+// would leave the receiver waiting forever, or end it early.
+pub fn report_stored(cx: &mut Cx, root: &SyntaxNode) {
+    const WHY: &str = "(its drop can't be tracked, so the receiver would never see the disconnect)";
+    for n in root.descendants() {
+        let ty = match ast::RecordField::cast(n.clone()) {
+            Some(f) => f.ty(),
+            None => ast::TupleField::cast(n).and_then(|f| f.ty()),
+        };
+        if let Some(t) = ty
+            && holds_sender(&cx.type_ref(&t))
+        {
+            cx.unsupported(t.syntax(), &format!("`Sender` stored in a field {WHY}"));
+        }
+    }
+    for n in cx.expanded_descendants(root) {
+        let Some(e) = ast::Expr::cast(n) else {
+            continue;
+        };
+        if matches!(e, ast::Expr::PathExpr(_) | ast::Expr::MethodCallExpr(_))
+            && e.syntax().parent().is_some_and(|p| {
+                ast::ArgList::can_cast(p.kind()) || ast::ArrayExpr::can_cast(p.kind())
+            })
+            && is_owned_sender(cx, &e)
+            && stored(cx, &e)
+        {
+            cx.unsupported(e.syntax(), &format!("`Sender` stored in a value {WHY}"));
+        }
+    }
+}
+
+fn is_owned_sender(cx: &Cx, e: &ast::Expr) -> bool {
+    let ty = cx.ty(e);
+    !matches!(ty, Ty::Ref { .. }) && is_sender(&ty)
+}
+
+fn holds_sender(t: &Ty) -> bool {
+    match t.strip_refs() {
+        Ty::Vec(t) | Ty::Deque(t) | Ty::Heap(t) | Ty::Option(t) | Ty::Set { t, .. } => {
+            holds_sender(t)
+        }
+        Ty::Map { k, v, .. } => holds_sender(k) || holds_sender(v),
+        Ty::Tuple(ts) => ts.iter().any(holds_sender),
+        t => is_sender(t),
+    }
+}
+
+// An argument of a std call (`v.push(tx)`, `Arc::new(tx)`) or an enum constructor (`Some(tx)`).
+fn stored(cx: &Cx, e: &ast::Expr) -> bool {
+    let Some(parent) = e.syntax().parent() else {
+        return false;
+    };
+    if ast::ArrayExpr::can_cast(parent.kind()) {
+        return true;
+    }
+    let Some(call) = parent.parent() else {
+        return false;
+    };
+    if let Some(m) = ast::MethodCallExpr::cast(call.clone()) {
+        return cx
+            .sema
+            .resolve_method_call(&m)
+            .is_none_or(|f| !super::calls::is_local_fn(cx, f));
+    }
+    let Some(ast::Expr::PathExpr(pe)) = ast::CallExpr::cast(call).and_then(|c| c.expr()) else {
+        return false;
+    };
+    match pe.path().and_then(|p| cx.sema.resolve_path(&p)) {
+        Some(PathResolution::Def(ModuleDef::Function(f))) => {
+            !super::calls::is_local_fn(cx, f) && f.name(cx.db).as_str() != "drop"
+        }
+        Some(PathResolution::Def(ModuleDef::EnumVariant(_))) => true,
+        _ => false,
+    }
 }

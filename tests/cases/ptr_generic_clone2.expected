@@ -1,0 +1,7 @@
+Pair { a: P { x: 1 }, b: 5 } Pair { a: P { x: 2 }, b: 5 }
+P { x: 30 } Node(Leaf(P { x: 3 }), Leaf(P { x: 4 })) Node(Leaf(P { x: 3 }), Leaf(P { x: 4 }))
+1 Leaf(1)
+[[P { x: 70 }], [P { x: 7 }]] P { x: 7 }
+C { n: 100 } [C { n: 1 }, C { n: 2 }] 2
+P { x: 80 } P { x: 8 } Some(P { x: 8 })
+[P { x: 9 }, P { x: 2 }] [("k", P { x: 1 }), ("k", P { x: 2 })]

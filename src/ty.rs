@@ -87,6 +87,66 @@ thread_local! {
     static BIG_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    // The functional interfaces with 3+ parameters a file names: (parameters, returns unit).
+    static FN_SEEN: std::cell::RefCell<std::collections::BTreeSet<(usize, bool)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+thread_local! {
+    static MUT_REF_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn use_mut_ref() {
+    MUT_REF_SEEN.with(|s| s.set(true));
+}
+
+const MUT_REF: &str = include_str!("support/helpers/mut_ref.java");
+
+// A Java type of ours that every file of a package shares.
+pub struct SharedType {
+    pub name: String,
+    // What goes before the declaration, `public` included or not.
+    pub head: &'static str,
+    pub decl: String,
+}
+
+// The `FnN` / `ConsumerN` interfaces and `MutRef` used since the last call.
+pub fn take_shared_types() -> Vec<SharedType> {
+    let seen = FN_SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let mut out: Vec<SharedType> = seen
+        .into_iter()
+        .map(|(n, unit)| {
+            let tys: Vec<String> = (0..n).map(|i| format!("T{i}")).collect();
+            let params: Vec<String> = (0..n).map(|i| format!("T{i} a{i}")).collect();
+            let (tys, params) = (tys.join(", "), params.join(", "));
+            let (name, decl) = if unit {
+                let name = format!("Consumer{n}");
+                let decl = format!("interface {name}<{tys}> {{ void accept({params}); }}");
+                (name, decl)
+            } else {
+                let name = format!("Fn{n}");
+                let decl = format!("interface {name}<{tys}, R> {{ R apply({params}); }}");
+                (name, decl)
+            };
+            SharedType {
+                name,
+                head: "@FunctionalInterface",
+                decl,
+            }
+        })
+        .collect();
+    if MUT_REF_SEEN.with(|s| s.replace(false)) {
+        let (head, decl) = MUT_REF.split_once('\n').unwrap_or(("", MUT_REF));
+        out.push(SharedType {
+            name: "MutRef".into(),
+            head,
+            decl: decl.trim_end().into(),
+        });
+    }
+    out
+}
+
 pub fn take_big_seen() -> bool {
     BIG_SEEN.with(|b| b.replace(false))
 }
@@ -103,6 +163,8 @@ pub enum Ty {
     Big(Int),
     // `Rc<RefCell<i32>>` inside a collection: the one-element array it shares (`List<int[]>`).
     CellArray(Box<Ty>),
+    // A `&mut` to a value Java can't share, kept in a field, a container or a return value.
+    MutRef(Box<Ty>),
     F32,
     F64,
     // `String`, `&str`, `Box<str>`
@@ -132,6 +194,8 @@ pub enum Ty {
         name: String,
         java: String,
         args: Vec<Ty>,
+        // An enum some `&mut` writes through: Java's never change, so it is passed like a number.
+        written: bool,
     },
     // Anything implementing `Iterator`, with its item type.
     Iter(Box<Ty>),
@@ -204,6 +268,10 @@ impl Ty {
             Ty::Int(i) => i.boxed().into(),
             Ty::Big(_) => "BigInteger".into(),
             Ty::CellArray(t) => format!("{}[]", t.java()),
+            Ty::MutRef(t) => {
+                use_mut_ref();
+                format!("MutRef<{}>", t.boxed())
+            }
             Ty::F32 => "Float".into(),
             Ty::F64 => "Double".into(),
             Ty::Ordering => "Integer".into(),
@@ -224,6 +292,8 @@ impl Ty {
             }
             Ty::Deque(t) => format!("ArrayDeque<{}>", t.boxed()),
             Ty::Heap(t) => format!("PriorityQueue<{}>", t.boxed()),
+            // `Some(())` holds the text "()", since an Optional can't hold a null.
+            Ty::Option(t) if *t.strip_refs() == Ty::Unit => "Optional<Object>".into(),
             Ty::Option(t) => format!("Optional<{}>", t.boxed()),
             Ty::Result(t, e) => format!("Result<{}, {}>", t.boxed(), e.boxed()),
             Ty::Tuple(ts) if ts.is_empty() => "Void".into(),
@@ -252,16 +322,83 @@ impl Ty {
         }
     }
 
+    // This type with each type parameter `f` knows replaced.
+    pub fn map_params(&self, f: &dyn Fn(&str) -> Option<Ty>) -> Ty {
+        let go = |t: &Ty| Box::new(t.map_params(f));
+        let all = |ts: &[Ty]| ts.iter().map(|t| t.map_params(f)).collect::<Vec<_>>();
+        match self {
+            Ty::Param(p) | Ty::Other(p) => f(p).unwrap_or_else(|| self.clone()),
+            Ty::Vec(t) => Ty::Vec(go(t)),
+            Ty::Deque(t) => Ty::Deque(go(t)),
+            Ty::Heap(t) => Ty::Heap(go(t)),
+            Ty::Option(t) => Ty::Option(go(t)),
+            Ty::MutRef(t) => Ty::MutRef(go(t)),
+            Ty::Iter(t) => Ty::Iter(go(t)),
+            Ty::Set { ordered, t } => Ty::Set {
+                ordered: *ordered,
+                t: go(t),
+            },
+            Ty::Map { ordered, k, v } => Ty::Map {
+                ordered: *ordered,
+                k: go(k),
+                v: go(v),
+            },
+            Ty::Result(a, b) => Ty::Result(go(a), go(b)),
+            Ty::Tuple(ts) => Ty::Tuple(all(ts)),
+            Ty::Ref { mutable, inner } => Ty::Ref {
+                mutable: *mutable,
+                inner: go(inner),
+            },
+            Ty::Adt {
+                name,
+                java,
+                args,
+                written,
+            } => Ty::Adt {
+                name: name.clone(),
+                java: java.clone(),
+                args: all(args),
+                written: *written,
+            },
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: all(params),
+                ret: go(ret),
+            },
+            _ => self.clone(),
+        }
+    }
+
+    pub fn is_mut_reference(&self) -> bool {
+        matches!(self, Ty::Ref { mutable: true, .. })
+    }
+
+    pub fn mentions_mut_ref(&self) -> bool {
+        match self {
+            Ty::MutRef(_) => true,
+            Ty::Vec(t)
+            | Ty::Set { t, .. }
+            | Ty::Deque(t)
+            | Ty::Heap(t)
+            | Ty::Option(t)
+            | Ty::Iter(t)
+            | Ty::Ref { inner: t, .. } => t.mentions_mut_ref(),
+            Ty::Map { k, v, .. } | Ty::Result(k, v) => k.mentions_mut_ref() || v.mentions_mut_ref(),
+            Ty::Tuple(ts) => ts.iter().any(Ty::mentions_mut_ref),
+            _ => false,
+        }
+    }
+
     // Whether a Java declaration can spell this type (otherwise use `var`).
     pub fn is_nameable(&self) -> bool {
         match self {
-            Ty::Other(n) if simple_parse_error(n) => true,
+            Ty::Other(n) if simple_parse_error(n) || is_any(n) => true,
             Ty::Other(_) | Ty::Never => false,
             Ty::Vec(t)
             | Ty::Set { t, .. }
             | Ty::Deque(t)
             | Ty::Heap(t)
             | Ty::Option(t)
+            | Ty::MutRef(t)
             | Ty::Iter(t) => t.is_nameable(),
             Ty::Map { k, v, .. } | Ty::Result(k, v) => k.is_nameable() && v.is_nameable(),
             Ty::Tuple(ts) => ts.iter().all(Ty::is_nameable),
@@ -278,7 +415,7 @@ pub fn fn_call_method(params: usize, ret_unit: bool) -> &'static str {
     match (params, ret_unit) {
         (0, true) => "run",
         (0, false) => "get",
-        (1 | 2, true) => "accept",
+        (_, true) => "accept",
         _ => "apply",
     }
 }
@@ -304,7 +441,11 @@ fn simple_parse_error(name: &str) -> bool {
 }
 
 fn fn_interface(params: &[Ty], ret: &Ty) -> String {
-    let b = |t: &Ty| t.boxed();
+    // A `&mut i32` parameter is a one-element array here too.
+    let b = |t: &Ty| match t.is_mut_reference() && crate::lower::is_mut_ref_cell_ty(t) {
+        true => format!("{}[]", t.strip_refs().java()),
+        false => t.boxed(),
+    };
     match (params.len(), ret.is_unit()) {
         (0, true) => "Runnable".into(),
         (0, false) => format!("Supplier<{}>", b(ret)),
@@ -317,11 +458,19 @@ fn fn_interface(params: &[Ty], ret: &Ty) -> String {
             b(&params[1]),
             b(ret)
         ),
-        (n, _) => format!(
-            "Fn{}<{}, {}>",
-            n,
-            params.iter().map(b).collect::<Vec<_>>().join(", "),
-            b(ret)
-        ),
+        (n, unit) => {
+            FN_SEEN.with(|s| s.borrow_mut().insert((n, unit)));
+            let mut args: Vec<String> = params.iter().map(b).collect();
+            if unit {
+                return format!("Consumer{n}<{}>", args.join(", "));
+            }
+            args.push(b(ret));
+            format!("Fn{n}<{}>", args.join(", "))
+        }
     }
+}
+
+// `dyn Any` holds anything, as `Object` does.
+fn is_any(name: &str) -> bool {
+    name.starts_with("dyn Any")
 }

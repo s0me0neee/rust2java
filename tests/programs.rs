@@ -93,14 +93,12 @@ fn differential() {
     }
     let work = tempfile::tempdir().unwrap();
     let out_dir = work.path().join("out");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust2java"));
-    cmd.args(programs.iter().map(|p| &p.dir))
-        .arg("-o")
-        .arg(&out_dir);
-    let (_, _, diag) = run_with_stdin(&mut cmd, &None);
 
     let mut failures = Vec::new();
     for program in &programs {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust2java"));
+        cmd.arg(&program.dir).arg("-o").arg(&out_dir);
+        let (_, _, diag) = run_with_stdin(&mut cmd, &None);
         let (want, want_code) = expected(program, work.path());
         let case_diags: Vec<&str> = diag
             .lines()

@@ -1,0 +1,8 @@
+true true true true true false 25
+30 Node(Node(Node(Leaf, 2, Leaf), 3, Leaf), 6, Node(Leaf, 9, Node(Leaf, 10, Leaf)))
+23
+Some(-5) Some(3)
+25
+4 Cons(1, Cons(2, Cons(3, Cons(4, Nil))))
+Some(1) Some(20) 2
+Cons("z", Cons("b", Nil))

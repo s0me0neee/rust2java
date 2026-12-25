@@ -413,9 +413,10 @@ fn lower_vec(cx: &mut Cx, m: &ast::MacroExpr, mc: &ast::MacroCall, out: &mut Vec
             args: vec![copies],
         };
     }
-    let Some(copy) = clone_value(cx, Expr::name(name), inner) else {
-        return cx.unsupported(mc.syntax(), "vec! repetition of this mutable type");
+    let Some(elem) = cx.sema.type_of_expr(&args[0]).map(|t| t.original) else {
+        return cx.unsupported(mc.syntax(), "vec! element type");
     };
+    let copy = super::copies::copy(cx, Expr::name(name), &elem);
     let index = cx.fresh("vec_index");
     let range = Expr::call(Expr::raw("IntStream"), "range", vec![Expr::raw("0"), count]);
     let mapped = Expr::call(
@@ -432,33 +433,6 @@ fn lower_vec(cx: &mut Cx, m: &ast::MacroExpr, mc: &ast::MacroCall, out: &mut Vec
         vec![Expr::raw("ArrayList::new")],
     );
     Expr::call(mapped, "collect", vec![collector])
-}
-
-fn clone_value(cx: &mut Cx, value: Expr, ty: &Ty) -> Option<Expr> {
-    match ty.strip_refs() {
-        t if t.is_primitive() || t.is_str() => Some(value),
-        Ty::Vec(inner) => {
-            let name = cx.fresh("vec_item");
-            let copy = clone_value(cx, Expr::name(&name), inner)?;
-            let stream = Expr::call(value, "stream", vec![]);
-            let mapped = Expr::call(
-                stream,
-                "map",
-                vec![Expr::Lambda {
-                    params: vec![name],
-                    body: LambdaBody::Expr(Box::new(copy)),
-                }],
-            );
-            let collector = Expr::call(
-                Expr::raw("Collectors"),
-                "toCollection",
-                vec![Expr::raw("ArrayList::new")],
-            );
-            Some(Expr::call(mapped, "collect", vec![collector]))
-        }
-        Ty::Adt { .. } => Some(Expr::call(value, "clone", vec![])),
-        _ => None,
-    }
 }
 
 fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt>) -> Expr {
@@ -497,10 +471,13 @@ fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt
             return cx.unsupported(mc.syntax(), "assert comparison arguments");
         }
         let mut values = Vec::new();
+        let mut types = Vec::new();
         for arg in &args {
             let value = expr::lower_expr(cx, arg, out);
             let temp = cx.fresh("assert_value");
             let ty = cx.ty(arg);
+            let (value, ty) = super::slots::plain(cx, arg, value, ty);
+            types.push(ty.clone());
             out.push(Stmt::new(
                 line,
                 StmtKind::Local {
@@ -515,9 +492,10 @@ fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt
             ));
             values.push(Expr::name(temp));
         }
-        let left_ty = cx.ty(&args[0]);
-        let right_ty = cx.ty(&args[1]);
-        if !fmt::debug_supported(&left_ty) || !fmt::debug_supported(&right_ty) {
+        let [left_ty, right_ty] = &types[..] else {
+            unreachable!("two arguments");
+        };
+        if !fmt::debug_supported(left_ty) || !fmt::debug_supported(right_ty) {
             return cx.unsupported(mc.syntax(), "assert comparison Debug type");
         }
         let eq = if left_ty.is_primitive() && right_ty.is_primitive() {
@@ -530,8 +508,8 @@ fn lower_assert(cx: &mut Cx, mc: &ast::MacroCall, name: &str, out: &mut Vec<Stmt
         } else {
             eq
         };
-        let left = fmt::debug(cx, values[0].clone(), &left_ty);
-        let right = fmt::debug(cx, values[1].clone(), &right_ty);
+        let left = fmt::debug(cx, values[0].clone(), left_ty);
+        let right = fmt::debug(cx, values[1].clone(), right_ty);
         let op = if name == "assert_eq" { "==" } else { "!=" };
         let message = Expr::bin(
             Expr::bin(

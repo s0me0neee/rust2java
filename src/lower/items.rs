@@ -26,6 +26,10 @@ struct FieldInfo {
     plain_enum: bool,
     // Safe to share (not copy) when cloning: Java records are immutable, containers are not.
     shallow_clone: bool,
+    // The field's type as written, for a derived `clone()`.
+    ast: Option<ast::Type>,
+    // A const generic kept as a field: not part of the Rust value.
+    hidden: bool,
 }
 
 // The Java type an impl block's items belong to.
@@ -116,7 +120,9 @@ fn entry_point(cx: &mut Cx, file: &ast::SourceFile) -> String {
 }
 
 fn interior_mut_text(t: &str) -> bool {
-    ["Cell", "Mutex", "RwLock", "Atomic"].iter().any(|w| t.contains(w))
+    ["Cell", "Mutex", "RwLock", "Atomic"]
+        .iter()
+        .any(|w| t.contains(w))
 }
 
 // Simple mode: the Rust `main` itself is the Java entry point. False when it returns a value
@@ -182,7 +188,11 @@ fn has_recursion(file: &ast::SourceFile) -> bool {
 pub(crate) fn collect_from_names(cx: &mut Cx, root: &ra_ap_syntax::SyntaxNode) {
     let mut groups: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();
-    for imp in cx.expanded_descendants(root).into_iter().filter_map(ast::Impl::cast) {
+    for imp in cx
+        .expanded_descendants(root)
+        .into_iter()
+        .filter_map(ast::Impl::cast)
+    {
         let Some(tr) = cx.sema.to_impl_def(&imp).and_then(|i| i.trait_ref(cx.db)) else {
             continue;
         };
@@ -203,8 +213,12 @@ pub(crate) fn collect_from_names(cx: &mut Cx, root: &ra_ap_syntax::SyntaxNode) {
             continue;
         }
         for src in sources {
-            let suffix: String = src.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-            cx.from_names.insert((target.clone(), src), format!("from_{suffix}"));
+            let suffix: String = src
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                .collect();
+            cx.from_names
+                .insert((target.clone(), src), format!("from_{suffix}"));
         }
     }
 }
@@ -237,6 +251,7 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
     let mut claimed = vec![false; items.len()];
     // Foreign trait impls share one `<Trait>Impls` class per trait.
     let mut impl_classes: Vec<(String, usize)> = Vec::new();
+    let mut open: Vec<(Trait, String, Vec<super::open::ForeignImpl>)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if claimed[i] {
             continue;
@@ -251,22 +266,35 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
                 members.push(Member::Class(lower_enum(cx, e, adts[i], impls)));
             }
             ast::Item::Impl(imp) => {
+                // An impl of a type from another module goes into that type's class.
                 let adt = impl_self_adt(cx, imp);
-                let defined_here = adt.is_some_and(|a| adts.iter().flatten().any(|x| *x == a));
-                if adt.is_some() && !defined_here {
-                    cx.error(
-                        imp.syntax(),
-                        "impl for a type defined in another file is not supported",
-                    );
-                    continue;
-                }
                 // `impl Debug for dyn Shape` is a default method of the `Shape` interface.
                 if adt.is_some() || dyn_fmt_impl(cx, imp).is_some() {
+                    continue;
+                }
+                let def = cx.sema.to_impl_def(imp);
+                if def.is_some_and(|d| super::open::is_forwarding(cx, d)) {
                     continue;
                 }
                 let Some(class) = lower_foreign_impl(cx, imp) else {
                     continue;
                 };
+                if let Some(d) = def
+                    && let Some(tr) = d.trait_(cx.db)
+                {
+                    let methods = class.members.iter().filter_map(|m| match m {
+                        Member::Method(m) => Some(m.clone()),
+                        _ => None,
+                    });
+                    let foreign = super::open::ForeignImpl {
+                        imp: d,
+                        methods: methods.collect(),
+                    };
+                    match open.iter_mut().find(|(t, ..)| *t == tr) {
+                        Some((_, _, impls)) => impls.push(foreign),
+                        None => open.push((tr, class_name_of(&class.header), vec![foreign])),
+                    }
+                }
                 match impl_classes
                     .iter()
                     .find(|(n, _)| *n == class_name_of(&class.header))
@@ -325,6 +353,25 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
             }
         }
     }
+    for (tr, class, impls) in open {
+        let Some(idx) = impl_classes
+            .iter()
+            .find(|(n, _)| *n == class)
+            .map(|(_, i)| *i)
+        else {
+            continue;
+        };
+        let Some(Member::Class(c)) = members.get(idx) else {
+            continue;
+        };
+        let line = c.close_line;
+        if super::open::is_open(cx.db, tr) {
+            let methods = super::open::dispatchers(cx, tr, &impls, line);
+            if let Member::Class(c) = &mut members[idx] {
+                c.members.extend(methods.into_iter().map(Member::Method));
+            }
+        }
+    }
 }
 
 // A Rust method name as a Java method: keywords get `_`, and so do names Java reserves as final
@@ -362,6 +409,15 @@ pub fn method_java_name(cx: &Cx, func: ra_ap_hir::Function) -> String {
     {
         return format!("{name}_");
     }
+    // Two impls for std types may need the same Java signature.
+    if let Some(ra_ap_hir::AssocItemContainer::Impl(imp)) =
+        func.as_assoc_item(cx.db).map(|a| a.container(cx.db))
+    {
+        let suffix = super::open::clash_suffix(cx, imp, func.self_param(cx.db).is_some());
+        if !suffix.is_empty() {
+            return format!("{name}{suffix}");
+        }
+    }
     escape_keyword(&name)
 }
 
@@ -386,6 +442,86 @@ pub(crate) fn impl_self_adt(cx: &Cx, imp: &ast::Impl) -> Option<Adt> {
         .origin(cx.db)
         .is_local()
         .then_some(adt)
+}
+
+// The impls of `adt` written in other modules (or inside functions): Java wants them in its class.
+fn guest_impls(cx: &Cx, adt: Option<Adt>, home: &[&ast::Impl]) -> Vec<ast::Impl> {
+    let Some(adt) = adt else { return Vec::new() };
+    crate::frontend::package_impls(cx.db)
+        .into_iter()
+        .filter(|i| i.self_ty(cx.db).strip_references().as_adt() == Some(adt))
+        .filter_map(|i| Some(cx.sema.source(i)?.value))
+        .filter(|i| !home.iter().any(|h| h.syntax() == i.syntax()))
+        .collect()
+}
+
+fn source_root(cx: &Cx, node: &SyntaxNode) -> SyntaxNode {
+    cx.sema
+        .ancestors_with_macros(node.clone())
+        .last()
+        .unwrap_or_else(|| node.clone())
+}
+
+// The other files with impls of a type `file` defines.
+pub(crate) fn guest_files(
+    cx: &Cx,
+    file: ra_ap_ide_db::base_db::EditionedFileId,
+) -> Vec<SyntaxNode> {
+    let mut out: Vec<SyntaxNode> = Vec::new();
+    for imp in crate::frontend::package_impls(cx.db) {
+        let Some(adt) = imp.self_ty(cx.db).strip_references().as_adt() else {
+            continue;
+        };
+        let home = match adt {
+            Adt::Struct(s) => cx.sema.source(s).map(|s| s.file_id),
+            Adt::Enum(e) => cx.sema.source(e).map(|s| s.file_id),
+            Adt::Union(_) => None,
+        };
+        if home.is_none_or(|h| h.original_file(cx.db) != file) {
+            continue;
+        }
+        let Some(src) = cx.sema.source(imp) else {
+            continue;
+        };
+        if src.file_id.original_file(cx.db) != file {
+            let root = source_root(cx, src.value.syntax());
+            if !out.contains(&root) {
+                out.push(root);
+            }
+        }
+    }
+    out
+}
+
+// The syntax trees of every source file of the crate.
+pub(crate) fn crate_files(cx: &Cx) -> Vec<SyntaxNode> {
+    let mut out: Vec<SyntaxNode> = Vec::new();
+    for module in crate::frontend::package_modules(cx.db) {
+        let src = module.definition_source(cx.db);
+        if matches!(src.value, ra_ap_hir::ModuleSource::SourceFile(_)) {
+            out.push(
+                cx.sema
+                    .parse(src.file_id.original_file(cx.db))
+                    .syntax()
+                    .clone(),
+            );
+        }
+    }
+    out
+}
+
+// Lowers `guests` onto the type's closing line.
+fn lower_guest_impls(
+    cx: &mut Cx,
+    guests: &[ast::Impl],
+    target: &Target,
+    line: u32,
+) -> (Vec<Member>, Vec<String>) {
+    let refs: Vec<&ast::Impl> = guests.iter().collect();
+    let saved = cx.fixed_line.replace(line);
+    let out = lower_impls(cx, &refs, target);
+    cx.fixed_line = saved;
+    out
 }
 
 fn claim_impls<'a>(
@@ -424,7 +560,21 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
         .and_then(|a| a.as_struct())
         .map(|st| st.kind(cx.db))
         .unwrap_or(StructKind::Record);
-    let fields = field_list_info(cx, s.field_list());
+    let mut fields = field_list_info(cx, s.field_list());
+    if let Some(st) = adt.and_then(|a| a.as_struct()) {
+        for (name, ty) in super::lengths::carried_fields(cx, st, s) {
+            fields.push(FieldInfo {
+                line,
+                name,
+                ty,
+                vis: String::new(),
+                plain_enum: false,
+                shallow_clone: true,
+                ast: None,
+                hidden: true,
+            });
+        }
+    }
     let close_line = impls
         .iter()
         .map(|i| cx.end_line(i.syntax()))
@@ -434,26 +584,10 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
     let generic_decls = generic_param_decls(cx, s.generic_param_list(), s.where_clause());
     let generics = wrap_generics(&generic_decls);
     let derives = derives_of(s);
-    // Simple mode: a struct nothing changes in place is a record (`Main` may read its private
-    // component fields directly, so `p.x` stays as it is).
-    let record = crate::mode::simple()
-        && kind != StructKind::Unit
-        && !fields.is_empty()
-        // `Cell`/`RefCell`/`Mutex`/atomic fields are written through `&self`, as plain field
-        // assignments.
-        && !s
-            .syntax()
-            .descendants()
-            .filter_map(ast::RecordField::cast)
-            .any(|f| f.ty().is_some_and(|t| interior_mut_text(&t.syntax().text().to_string())))
-        && !s
-            .syntax()
-            .descendants()
-            .filter_map(ast::TupleField::cast)
-            .any(|f| f.ty().is_some_and(|t| interior_mut_text(&t.syntax().text().to_string())))
-        && adt
-            .and_then(|a| a.as_struct())
-            .is_some_and(|st| super::values::record_ok(cx, st));
+    // Simple mode: a struct nothing changes in place is a record.
+    let record = adt
+        .and_then(|a| a.as_struct())
+        .is_some_and(|st| is_record(cx, st, s));
     let mut members: Vec<Member> = if record {
         Vec::new()
     } else {
@@ -473,6 +607,12 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
     };
     if !impls.is_empty() {
         let (impl_members, traits) = lower_impls(cx, &impls, &target);
+        members.extend(impl_members);
+        implements.extend(traits);
+    }
+    let guests = guest_impls(cx, adt, &impls);
+    if !guests.is_empty() {
+        let (impl_members, traits) = lower_guest_impls(cx, &guests, &target, close_line);
         members.extend(impl_members);
         implements.extend(traits);
     }
@@ -497,6 +637,9 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
         !record,
         &name,
     ));
+    if record && derives.iter().any(|d| d == "Default") {
+        trailer.push(default_method(cx, &name, &generic_decls, kind, &fields));
+    }
     let impl_clause = if implements.is_empty() {
         String::new()
     } else {
@@ -521,6 +664,36 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
         close_line,
         trailer,
     }
+}
+
+fn is_record(cx: &mut Cx, st: ra_ap_hir::Struct, s: &ast::Struct) -> bool {
+    crate::mode::simple()
+        && st.kind(cx.db) != StructKind::Unit
+        && !st.fields(cx.db).is_empty()
+        // `Cell`/`RefCell`/`Mutex`/atomic fields are written through `&self`, as plain field
+        // assignments.
+        && !s
+            .syntax()
+            .descendants()
+            .filter_map(|n| {
+                ast::RecordField::cast(n.clone())
+                    .and_then(|f| f.ty())
+                    .or_else(|| ast::TupleField::cast(n).and_then(|f| f.ty()))
+            })
+            .any(|t| interior_mut_text(&t.syntax().text().to_string()))
+        && super::values::record_ok(cx, st)
+}
+
+// A record's components are private fields: another file reads them through the accessors.
+pub(super) fn foreign_record(cx: &mut Cx, st: ra_ap_hir::Struct) -> bool {
+    crate::mode::simple()
+        && st.module(cx.db).krate(cx.db).origin(cx.db).is_local()
+        && st.module(cx.db).nearest_non_block_module(cx.db)
+            != cx.module.nearest_non_block_module(cx.db)
+        && cx
+            .sema
+            .source(st)
+            .is_some_and(|src| is_record(cx, st, &src.value))
 }
 
 fn adt_java_name_opt(cx: &Cx, adt: Option<Adt>, fallback: &str) -> String {
@@ -551,6 +724,10 @@ fn canonical_ctor(name: &str, fields: &[FieldInfo]) -> String {
         params.join(", "),
         body.join(" ")
     )
+}
+
+fn visible_fields(fields: &[FieldInfo]) -> Vec<FieldInfo> {
+    fields.iter().filter(|f| !f.hidden).cloned().collect()
 }
 
 // Java enum constants have no callable `clone()`; copying the reference is already a clone.
@@ -635,14 +812,13 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
                     escape_keyword(&f.name().map(|n| n.text().to_string()).unwrap_or_default());
                 let ty = f
                     .ty()
-                    .map(|t| cx.type_ref(&t))
+                    .map(|t| super::slots::declared(cx, &cx.type_ref(&t)))
                     .unwrap_or(Ty::Other("?".into()));
                 let vis = if f.visibility().is_some() {
                     "public ".to_string()
                 } else {
                     String::new()
                 };
-                super::std_map::ptr::note_fn(cx, f.syntax(), &ty);
                 let plain_enum = f.ty().is_some_and(|t| ty_is_plain_enum(cx, &t));
                 let shallow_clone = f.ty().is_some_and(|t| clone_is_shallow(cx, &t));
                 out.push(FieldInfo {
@@ -652,6 +828,8 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
                     vis,
                     plain_enum,
                     shallow_clone,
+                    ast: f.ty(),
+                    hidden: false,
                 });
             }
         }
@@ -659,7 +837,7 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
             for (i, f) in tfl.fields().enumerate() {
                 let ty = f
                     .ty()
-                    .map(|t| cx.type_ref(&t))
+                    .map(|t| super::slots::declared(cx, &cx.type_ref(&t)))
                     .unwrap_or(Ty::Other("?".into()));
                 let vis = if f.visibility().is_some() {
                     "public ".to_string()
@@ -675,6 +853,8 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
                     vis,
                     plain_enum,
                     shallow_clone,
+                    ast: f.ty(),
+                    hidden: false,
                 });
             }
         }
@@ -709,13 +889,45 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
         interface: !plain,
         generics: generic_decls.clone(),
     };
-    let (impl_members, mut implements) = if impls.is_empty() {
+    let (mut impl_members, mut implements) = if impls.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         lower_impls(cx, &impls, &target)
     };
+    let guests = guest_impls(cx, adt, &impls);
+    if !guests.is_empty() {
+        let (members, traits) = lower_guest_impls(cx, &guests, &target, close_line);
+        impl_members.extend(members);
+        implements.extend(traits);
+    }
+    let has_impl = |cx: &Cx, tr: &str| {
+        impls
+            .iter()
+            .copied()
+            .chain(&guests)
+            .any(|imp| std_trait_name(cx, imp).as_deref() == Some(tr))
+    };
     let mut members = Vec::new();
     let mut trailer = Vec::new();
+    if let Some(d) = default_variant(e) {
+        let value = if plain {
+            d
+        } else {
+            format!(
+                "new {d}{}()",
+                if generic_decls.is_empty() { "" } else { "<>" }
+            )
+        };
+        let args = generic_arg_names(&generics);
+        let ty = if args.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}<{}>", args.join(", "))
+        };
+        trailer.push(format!(
+            "static {generics}{ty} default_() {{ return {value}; }}"
+        ));
+    }
     let header;
     if plain {
         let Some(en) = eh else {
@@ -761,14 +973,21 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
     } else {
         let has_debug = derives.iter().any(|d| d == "Debug");
         let has_ord = derives.iter().any(|d| d == "PartialOrd" || d == "Ord");
-        let has_display = impls
-            .iter()
-            .any(|imp| std_trait_name(cx, imp).as_deref() == Some("Display"));
+        let has_display = has_impl(cx, "Display");
+        // An interface can't override Object's methods, so each record forwards to its default.
+        let mut forwards = Vec::new();
+        if has_impl(cx, "PartialEq") {
+            forwards.push("public boolean equals(Object o) { return eq(o); }");
+        }
+        if has_impl(cx, "Hash") {
+            forwards.push("public int hashCode() { return hash(); }");
+        }
         if has_debug && !cx.debug_to_string.contains(&name) {
             trailer.push("String debug();".to_string());
         }
         if derives.iter().any(|d| d == "Clone") {
-            trailer.push(format!("{name} clone();"));
+            let copiers = super::copies::clone_params(cx, e.syntax());
+            trailer.push(format!("{name} clone({});", copiers.join(", ")));
         }
         if has_ord {
             // Java's Comparable needs a method each record can inherit.
@@ -777,7 +996,7 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
         members.extend(impl_members);
         if let Some(en) = eh {
             for (i, v) in en.variants(cx.db).iter().enumerate() {
-                members.push(Member::Class(lower_variant_record(
+                let mut record = lower_variant_record(
                     cx,
                     v,
                     &name,
@@ -788,7 +1007,11 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
                     i,
                     has_display,
                     has_ord,
-                )));
+                );
+                record
+                    .trailer
+                    .extend(forwards.iter().map(|f| f.to_string()));
+                members.push(Member::Class(record));
             }
         }
         if has_ord {
@@ -1007,6 +1230,14 @@ fn lower_inline_module(cx: &mut Cx, m: &ast::Module) -> Member {
 // --- traits ------------------------------------------------------------------------------
 
 fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
+    // `trait Ext: Iterator` is only its static methods over a `Stream`.
+    if cx
+        .sema
+        .to_def(t)
+        .is_some_and(|tr| super::iter_params::is_iter_trait(cx.db, tr))
+    {
+        return None;
+    }
     let name = escape_keyword(&t.name()?.text().to_string());
     let vis = if t.visibility().is_some() {
         "public "
@@ -1015,7 +1246,18 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
     };
     let mut decls = generic_param_decls(cx, t.generic_param_list(), t.where_clause());
     // Associated types are extra type parameters: `trait Shape { type Out; }` -> `Shape<Out>`.
-    decls.extend(trait_assoc_type_names(t).into_iter().map(|n| escape_keyword(&n)));
+    decls.extend(
+        trait_assoc_type_names(t)
+            .into_iter()
+            .map(|n| escape_keyword(&n)),
+    );
+    let self_typed = cx
+        .sema
+        .to_def(t)
+        .is_some_and(|tr| super::open::self_typed(cx.db, tr));
+    if self_typed {
+        decls.insert(0, "Self".into());
+    }
     let generics = if decls.is_empty() {
         String::new()
     } else {
@@ -1024,11 +1266,7 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
     let mut supers = Vec::new();
     if let Some(bounds) = t.type_bound_list() {
         for b in bounds.bounds() {
-            if let Some(bound) = bound_java(cx, &b, &name)
-                && !bound.starts_with("Comparable")
-            {
-                supers.push(bound);
-            }
+            supers.extend(supertrait_java(cx, &b));
         }
     }
     let extends = if supers.is_empty() {
@@ -1135,9 +1373,11 @@ pub(crate) fn impl_trait(cx: &Cx, imp: &ast::Impl) -> Option<Trait> {
 fn inherited_static_defaults(
     cx: &mut Cx,
     tr: ra_ap_hir::Trait,
+    imp: &ast::Impl,
     list: &ast::AssocItemList,
     target: &Target,
 ) -> Vec<Member> {
+    let self_ty = imp.self_ty().map(|t| cx.type_ref(&t));
     let own: std::collections::HashSet<String> = list
         .assoc_items()
         .filter_map(|i| match i {
@@ -1153,13 +1393,16 @@ fn inherited_static_defaults(
         if f.self_param(cx.db).is_some() || own.contains(f.name(cx.db).as_str()) {
             continue;
         }
-        let Some(src) = cx.sema.source(f) else { continue };
+        let Some(src) = cx.sema.source(f) else {
+            continue;
+        };
         let fa = src.value;
         if fa.body().is_none() {
             continue;
         }
         let saved = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
         let saved_static = cx.static_self.replace(target.java.clone());
+        let saved_ty = std::mem::replace(&mut cx.self_ty, self_ty.clone());
         let m = lower_fn_sig(
             cx,
             &fa,
@@ -1171,9 +1414,39 @@ fn inherited_static_defaults(
         );
         cx.static_self = saved_static;
         cx.self_ty_java = saved;
+        cx.self_ty = saved_ty;
         out.push(Member::Method(m));
     }
     out
+}
+
+// `impl<A, B, F: Fn(A) -> B> Iterator for Map<I, F>`: nowhere to declare `B` in Java.
+fn report_undeclared(cx: &mut Cx, imp: &ast::Impl) {
+    let items = imp.assoc_item_list().map(|l| l.syntax().text().to_string());
+    let words: std::collections::HashSet<&str> = items
+        .iter()
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .collect();
+    for p in imp
+        .generic_param_list()
+        .into_iter()
+        .flat_map(|l| l.type_or_const_params())
+    {
+        let ast::TypeOrConstParam::Type(tp) = p else {
+            continue;
+        };
+        let name = tp.name().map(|n| n.text().to_string()).unwrap_or_default();
+        let undeclared = cx
+            .sema
+            .to_def(&tp)
+            .is_some_and(|d| super::iter_params::is_undeclared(cx.db, d));
+        if undeclared && words.contains(name.as_str()) {
+            cx.unsupported(
+                tp.syntax(),
+                &format!("impl type parameter `{name}` that the type itself does not have"),
+            );
+        }
+    }
 }
 
 fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Member>, Vec<String>) {
@@ -1184,6 +1457,7 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
         .iter()
         .any(|imp| std_trait_name(cx, imp).as_deref() == Some("Ord"));
     for imp in impls {
+        report_undeclared(cx, imp);
         let tr = impl_trait(cx, imp);
         let mut tname = String::new();
         if let Some(tr) = tr {
@@ -1225,20 +1499,20 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                         continue;
                     }
                     "PartialEq" | "Eq" | "Hash" => {
-                        // Java forbids a default method that overrides Object's equals/hashCode.
-                        if target.interface {
-                            cx.error(
-                                imp.syntax(),
-                                "manual PartialEq/Eq/Hash on a data enum is not supported \
-                                 (its records already implement equals/hashCode)",
-                            );
-                        } else if tname == "PartialEq" {
-                            if let Some(m) = equals_impl(cx, imp, target) {
-                                members.push(Member::Method(m));
+                        let m = match tname.as_str() {
+                            "PartialEq" => equals_impl(cx, imp, target),
+                            "Hash" => hash_code_impl(cx, imp, target),
+                            _ => None,
+                        };
+                        if let Some(mut m) = m {
+                            // Java forbids a default method that overrides Object's
+                            // equals/hashCode: the variant records forward to these.
+                            if target.interface {
+                                m.header = m
+                                    .header
+                                    .replace("public boolean equals", "default boolean eq")
+                                    .replace("public int hashCode", "default int hash");
                             }
-                        } else if tname == "Hash"
-                            && let Some(m) = hash_code_impl(cx, imp, target)
-                        {
                             members.push(Member::Method(m));
                         }
                         continue;
@@ -1255,7 +1529,10 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
             match item {
                 ast::AssocItem::Fn(f) => {
                     let fname = f.name().map(|n| n.text().to_string()).unwrap_or_default();
-                    let is_static = f.param_list().and_then(|p| p.self_param()).is_none();
+                    let def = cx.sema.to_def(&f);
+                    let cell = def.is_some_and(|d| super::slots::takes_cell(cx, d));
+                    let by_ref = def.is_some_and(|d| super::slots::self_by_ref(cx, d));
+                    let is_static = cell || f.param_list().and_then(|p| p.self_param()).is_none();
                     let vis = if f.visibility().is_some() {
                         "public "
                     } else {
@@ -1289,6 +1566,7 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                                     name: target.java.clone(),
                                     java: target.java.clone(),
                                     args: Vec::new(),
+                                    written: false,
                                 }),
                                 Box::new(err),
                             )
@@ -1311,15 +1589,22 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                         }
                         _ => Boxing::default(),
                     };
+                    let self_ty = cx.sema.to_impl_def(imp).map(|i| i.self_ty(cx.db));
+                    let self_param = self_ty
+                        .filter(|_| cell)
+                        .map(|t| (array_or_ref(&t, cx, by_ref), "self".to_string()));
+                    let name = self_name(cell, by_ref, "this");
+                    let saved_name = std::mem::replace(&mut cx.self_name, name.to_string());
                     let m = lower_fn_sig(
                         cx,
                         &f,
                         &modifiers,
                         static_generics,
-                        None,
+                        self_param,
                         ret_override,
                         &boxing,
                     );
+                    cx.self_name = saved_name;
                     cx.self_ty_java = saved;
                     members.push(Member::Method(m));
                 }
@@ -1335,7 +1620,7 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
         if let Some(tr) = tr
             && tr.module(cx.db).krate(cx.db).origin(cx.db).is_local()
         {
-            members.extend(inherited_static_defaults(cx, tr, &list, target));
+            members.extend(inherited_static_defaults(cx, tr, imp, &list, target));
         }
         if tname == "Iterator"
             && let Some(item) = traits::impl_assoc_type(cx, imp, "Item")
@@ -1405,6 +1690,7 @@ fn equals_impl(cx: &mut Cx, imp: &ast::Impl, target: &Target) -> Option<Method> 
     let saved_self = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
     let saved = cx.save_method_state();
     cx.enter_method();
+    super::lengths::read(cx, &f);
     let obj = cx.declare("o");
     let other = cx.declare(&rust_name);
     let mut prelude = vec![Stmt::new(
@@ -1448,6 +1734,7 @@ fn hash_code_impl(cx: &mut Cx, imp: &ast::Impl, target: &Target) -> Option<Metho
     let saved_self = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
     let saved = cx.save_method_state();
     cx.enter_method();
+    super::lengths::read(cx, &f);
     let mut inputs: Vec<Expr> = Vec::new();
     let mut ok = true;
     if let Some(list) = f.body().and_then(|b| b.stmt_list()) {
@@ -1577,6 +1864,7 @@ fn index_mut_setter(cx: &mut Cx, f: &ast::Fn, target: &Target) -> Option<Method>
     let saved_self = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
     let saved = cx.save_method_state();
     cx.enter_method();
+    super::lengths::read(cx, f);
     let mut jparams: Vec<String> = Vec::new();
     let mut prelude = Vec::new();
     for p in f.param_list().into_iter().flat_map(|pl| pl.params()) {
@@ -1650,6 +1938,7 @@ fn write_method(cx: &mut Cx, imp: &ast::Impl, target: &Target, header: &str) -> 
     let saved_self = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
     let saved_display = std::mem::replace(&mut cx.in_display, true);
     cx.enter_method();
+    super::lengths::read(cx, &fmt_fn);
     let fname = cx.declare("f");
     let mut stmts = vec![Stmt::new(
         line,
@@ -1808,28 +2097,33 @@ fn lower_foreign_impl(cx: &mut Cx, imp: &ast::Impl) -> Option<Class> {
             ast::AssocItem::Fn(f) => {
                 let self_param = f.param_list().and_then(|p| p.self_param());
                 let is_static = self_param.is_none();
-                if let Some(sp) = &self_param
-                    && sp.amp_token().is_some()
-                    && sp.mut_token().is_some()
-                    && (cx.convert(&self_ty).is_primitive() || cx.convert(&self_ty).is_str())
-                {
-                    cx.error(
-                        f.syntax(),
-                        "`&mut self` on a foreign primitive/String type is not supported yet",
-                    );
-                    continue;
-                }
+                let def = cx.sema.to_def(&f);
+                let cell = def.is_some_and(|d| super::slots::takes_cell(cx, d));
+                let by_ref = def.is_some_and(|d| super::slots::self_by_ref(cx, d));
+                let self_name = self_name(cell, by_ref, "self");
                 let saved_self_ty = std::mem::replace(&mut cx.self_ty_java, self_java.clone());
-                let saved_self_name = std::mem::replace(&mut cx.self_name, "self".to_string());
+                let saved_self_name = std::mem::replace(&mut cx.self_name, self_name.to_string());
                 let extra: &[String] = if is_static { &[] } else { &impl_generics };
-                let self_param = (!is_static).then(|| (self_java.clone(), "self".to_string()));
+                let self_java = match cell {
+                    true => array_or_ref(&self_ty, cx, by_ref),
+                    false => self_java.clone(),
+                };
+                let self_param = (!is_static).then(|| (self_java, "self".to_string()));
                 let m = lower_fn_inner(cx, &f, "public static ", extra, self_param);
                 cx.self_ty_java = saved_self_ty;
                 cx.self_name = saved_self_name;
                 members.push(Member::Method(m));
             }
             ast::AssocItem::Const(c) => {
-                if let Some(m) = lower_const(cx, c.name(), c.ty(), c.body(), c.syntax()) {
+                if let Some(mut m) = lower_const(cx, c.name(), c.ty(), c.body(), c.syntax()) {
+                    let suffix = cx
+                        .sema
+                        .to_impl_def(imp)
+                        .map(|i| super::open::clash_suffix(cx, i, false))
+                        .unwrap_or_default();
+                    if let Member::Field { text, .. } = &mut m {
+                        *text = text.replacen(" = ", &format!("{suffix} = "), 1);
+                    }
                     members.push(m);
                 }
             }
@@ -1845,11 +2139,28 @@ fn lower_foreign_impl(cx: &mut Cx, imp: &ast::Impl) -> Option<Class> {
     })
 }
 
+// How a method body reads `self`, and the type its Java parameter has.
+fn self_name(cell: bool, by_ref: bool, plain: &'static str) -> &'static str {
+    match (cell, by_ref) {
+        (true, true) => "self.get()",
+        (true, false) => "self[0]",
+        _ => plain,
+    }
+}
+
+fn array_or_ref<'db>(self_ty: &ra_ap_hir::Type<'db>, cx: &Cx<'_, 'db>, by_ref: bool) -> String {
+    let ty = cx.convert(self_ty);
+    match by_ref {
+        true => Ty::MutRef(Box::new(ty)).java(),
+        false => format!("{}[]", ty.java()),
+    }
+}
+
 // Java class holding the static methods of a trait impl on a foreign type.
 fn foreign_impl_class(cx: &Cx, imp: Impl) -> Option<String> {
     let tr = imp.trait_(cx.db)?;
     let base = format!("{}Impls", escape_keyword(tr.name(cx.db).as_str()));
-    let module = imp.module(cx.db);
+    let module = imp.module(cx.db).nearest_non_block_module(cx.db);
     if module == cx.module {
         Some(base)
     } else {
@@ -1861,6 +2172,35 @@ fn foreign_impl_class(cx: &Cx, imp: Impl) -> Option<String> {
     }
 }
 
+// The Java class holding the static method `f` of an impl becomes.
+pub(super) fn static_owner(cx: &Cx, f: Function) -> String {
+    let Some(AssocItemContainer::Impl(imp)) = f.as_assoc_item(cx.db).map(|a| a.container(cx.db))
+    else {
+        return String::new();
+    };
+    foreign_impl_class(cx, imp)
+        .filter(|_| imp_is_foreign(cx, imp))
+        .unwrap_or_else(|| impl_owner_java(cx, imp))
+}
+
+// The class and method holding `func` of `impl Trait for f64`, when that impl itself defines it.
+pub(crate) fn foreign_impl_class_for<'db>(
+    cx: &Cx<'_, 'db>,
+    tr: Trait,
+    ty: &ra_ap_hir::Type<'db>,
+    func: Function,
+) -> Option<(String, String)> {
+    let want = cx.convert(ty);
+    let imp = Impl::all_for_trait(cx.db, tr)
+        .into_iter()
+        .find(|i| cx.convert(&i.self_ty(cx.db)) == want)?;
+    let own = imp.items(cx.db).into_iter().find_map(|i| match i {
+        ra_ap_hir::AssocItem::Function(f) if f.name(cx.db) == func.name(cx.db) => Some(f),
+        _ => None,
+    })?;
+    Some((foreign_impl_class(cx, imp)?, method_java_name(cx, own)))
+}
+
 fn imp_is_foreign(cx: &Cx, imp: Impl) -> bool {
     match imp.self_ty(cx.db).strip_references().as_adt() {
         Some(adt) => !adt.module(cx.db).krate(cx.db).origin(cx.db).is_local(),
@@ -1869,6 +2209,17 @@ fn imp_is_foreign(cx: &Cx, imp: Impl) -> bool {
 }
 
 // --- functions ---------------------------------------------------------------------------
+
+// A trait method as a static one taking its receiver as `self`.
+pub(super) fn lower_static_copy(
+    cx: &mut Cx,
+    f: &ast::Fn,
+    generics: &[String],
+    self_java: &str,
+) -> Method {
+    let self_param = Some((self_java.to_string(), "self".to_string()));
+    lower_fn_inner(cx, f, "public static ", generics, self_param)
+}
 
 // `modifiers` is e.g. "static " or "public " (with trailing space).
 pub fn lower_fn(cx: &mut Cx, f: &ast::Fn, modifiers: &str) -> Method {
@@ -1882,7 +2233,15 @@ fn lower_fn_inner(
     extra_generics: &[String],
     self_param: Option<(String, String)>,
 ) -> Method {
-    lower_fn_sig(cx, f, modifiers, extra_generics, self_param, None, &Boxing::default())
+    lower_fn_sig(
+        cx,
+        f,
+        modifiers,
+        extra_generics,
+        self_param,
+        None,
+        &Boxing::default(),
+    )
 }
 
 fn lower_fn_sig(
@@ -1902,9 +2261,15 @@ fn lower_fn_sig(
         cx.unsupported(f.syntax(), "`async fn` (a non-goal)");
     }
     let def = cx.sema.to_fn_def(f);
+    cx.fn_def = def;
+    cx.generic_slots
+        .set(def.is_some_and(|d| cx.known.slot_fns.contains(&d.into())));
     let ret = match ret_override {
         Some(t) => t,
         None => match def {
+            Some(d) if super::slots::returns(cx, d.into()) => {
+                super::slots::stored(cx, &cx.convert(&d.ret_type(cx.db)))
+            }
             Some(d) => cx.convert(&d.ret_type(cx.db)),
             None => Ty::Unit,
         },
@@ -1920,7 +2285,16 @@ fn lower_fn_sig(
     let fn_bounds = super::std_map::ptr::fn_bounds(cx, f);
     if let Some((ty, pname)) = &self_param {
         params.push(format!("{ty} {}", cx.declare(pname)));
+        let this = cx.sema.to_def(f).filter(|_| ty.ends_with("[]"));
+        if let Some(local) = this
+            .and_then(|d| d.assoc_fn_params(cx.db).first()?.as_local(cx.db))
+            .filter(|_| cx.self_name == "self[0]")
+        {
+            cx.cells.insert(local);
+        }
     }
+    let outer_self = cx.self_name.clone();
+    owned_self(cx, f, line, &mut prelude);
     // Simple mode: a `&mut` primitive parameter the function returns instead (`mutret`).
     let returned = super::mutret::param_of(cx, f);
     let def = cx.sema.to_def(f);
@@ -1938,18 +2312,18 @@ fn lower_fn_sig(
             let cell = ast_ty
                 .as_ref()
                 .and_then(|t| super::std_map::ptr::array_cell_type_ref(cx, t));
-            super::std_map::ptr::note_fn(cx, p.syntax(), &ty);
+            let by_ref = !builder
+                && !returns
+                && def.is_some_and(|d| super::slots::is_ref_param(cx, d, index, &ty));
             let bound = match &ty {
                 Ty::Param(name) => fn_bounds.iter().find(|(n, _)| n == name).map(|(_, t)| t),
                 _ => None,
             };
-            if let Some(bound_ty) = bound {
-                super::std_map::ptr::note_fn(cx, p.syntax(), bound_ty);
-            }
             let jty = match &cell {
                 Some(inner) => format!("{}[]", inner.java()),
                 None if builder => "StringBuilder".into(),
                 None if returns => ty.strip_refs().java(),
+                None if by_ref => Ty::MutRef(Box::new(ty.strip_refs().clone())).java(),
                 None => bound.map(Ty::java).unwrap_or_else(|| param_type(cx, &ty)),
             };
             match p.pat() {
@@ -1987,7 +2361,7 @@ fn lower_fn_sig(
                         }
                     } else if cell.is_some() {
                         cx.mark_cell_handle(&ip);
-                    } else if is_cell_param(&ty) {
+                    } else if is_cell_param(&ty) && !by_ref {
                         cx.mark_cell(&ip);
                     }
                 }
@@ -2000,12 +2374,35 @@ fn lower_fn_sig(
             }
         }
     }
+    super::lengths::read(cx, f);
     // `T::default()` / `parse::<T>()`: a `Supplier<T>` / parser per type parameter the body needs.
     if let Some(names) = def.and_then(|d| cx.supplier_fns.get(&d)).cloned() {
         for (name, need) in names {
             let t = escape_keyword(&name);
+            if let Need::Static(func) = need {
+                let Some(fty) = super::generics::static_fn_ty(cx, func, &name) else {
+                    continue;
+                };
+                let java = cx.declare(&format!(
+                    "{}_{}",
+                    name.to_lowercase(),
+                    func.name(cx.db).as_str()
+                ));
+                params.push(format!("{} {java}", fty.java()));
+                cx.suppliers.insert((name, need), java);
+                continue;
+            }
+            if need == Need::Const {
+                let jty = super::lengths::param_type(cx, f, &name);
+                let java = cx.declare(&t);
+                params.push(format!("{jty} {java}"));
+                cx.suppliers.insert((name, need), java);
+                continue;
+            }
             let (jty, prefix) = match need {
+                Need::Static(_) | Need::Const => unreachable!(),
                 Need::Default => (format!("Supplier<{t}>"), "def"),
+                Need::Clone => (format!("UnaryOperator<{t}>"), "copy"),
                 // Every read casts it to the trait: Java bounds live on the class, Rust's on the impl.
                 Need::Witness => ("Object".to_string(), "w"),
                 Need::Parse if crate::mode::throws() => (format!("Function<String, {t}>"), "parse"),
@@ -2027,7 +2424,6 @@ fn lower_fn_sig(
         }
     }
     let generics = wrap_generics(&generics);
-    super::std_map::ptr::note_fn(cx, f.syntax(), &ret);
     let ret_java = match super::std_map::ptr::array_cell_ret(cx, f) {
         Some(inner) => format!("{}[]", inner.java()),
         None if returned_name.is_some() => returned_name.as_ref().unwrap().1.clone(),
@@ -2056,6 +2452,8 @@ fn lower_fn_sig(
         block
     });
     cx.ret_ty = None;
+    cx.self_name = outer_self;
+    cx.generic_slots.set(false);
     cx.restore_method_state(saved);
     Method { line, header, body }
 }
@@ -2099,6 +2497,9 @@ pub(crate) fn unbox_call(cx: &Cx, f: Function, call_ty: &Ty, call: Expr) -> Expr
     let own = cx.convert(&f.ret_type(db));
     let container = f.as_assoc_item(db).map(|a| a.container(db));
     let trait_method = matches!(container, Some(AssocItemContainer::Trait(_)));
+    if cx.known.slot_fns.contains(&f) {
+        return call;
+    }
     if call_ty.is_primitive() {
         let boxed = generic_slot(&own)
             || match container {
@@ -2114,10 +2515,27 @@ pub(crate) fn unbox_call(cx: &Cx, f: Function, call_ty: &Ty, call: Expr) -> Expr
             call
         };
     }
-    let object = matches!(own.strip_refs(), Ty::Other(_)) || (trait_method && generic_slot(&own));
+    // `Self` is known to a crate type and to `T extends Vecish<T>`, not to a raw interface.
+    let raw_self = matches!(own.strip_refs(), Ty::Param(n) if n == "Self")
+        && match (container, call_ty.strip_refs()) {
+            (Some(AssocItemContainer::Trait(tr)), Ty::Param(n)) if n != "Self" => {
+                !super::open::only_self_typed(db, tr)
+            }
+            (Some(AssocItemContainer::Trait(tr)), Ty::Adt { java, .. }) => {
+                *java == trait_java_name(db, cx.module, tr)
+            }
+            _ => false,
+        };
+    let object = matches!(own.strip_refs(), Ty::Other(_))
+        || (trait_method && generic_slot(&own))
+        || raw_self;
     if object
+        && call_ty.java() != "Object"
         && call_ty.is_nameable()
-        && !matches!(call_ty.strip_refs(), Ty::Iter(_) | Ty::Fn { .. } | Ty::Unit | Ty::Never)
+        && !matches!(
+            call_ty.strip_refs(),
+            Ty::Iter(_) | Ty::Fn { .. } | Ty::Unit | Ty::Never
+        )
     {
         Expr::Cast(super::stmt::decl_type(call_ty), Box::new(call))
     } else {
@@ -2129,9 +2547,15 @@ pub(crate) fn unbox_call(cx: &Cx, f: Function, call_ty: &Ty, call: Expr) -> Expr
 // types as the impl sets them; raw (None) when it has neither or one can't be named.
 fn local_trait_args(cx: &mut Cx, imp: &ast::Impl, tr: Trait) -> Option<Vec<String>> {
     let mut args = Vec::new();
+    if super::open::self_typed(cx.db, tr) {
+        args.push(cx.type_ref(&imp.self_ty()?).boxed());
+    }
     use ast::HasGenericArgs;
     if let Some(ast::Type::PathType(pt)) = imp.trait_()
-        && let Some(list) = pt.path().and_then(|p| p.segment()).and_then(|s| s.generic_arg_list())
+        && let Some(list) = pt
+            .path()
+            .and_then(|p| p.segment())
+            .and_then(|s| s.generic_arg_list())
     {
         for a in list.generic_args() {
             let ast::GenericArg::TypeArg(ta) = a else {
@@ -2161,6 +2585,55 @@ pub(crate) fn trait_assoc_type_names(t: &ast::Trait) -> Vec<String> {
         .collect()
 }
 
+// `fn turned(mut self)` where the body gives `self` a new value: Java's `this` can't have one.
+fn owned_self(cx: &mut Cx, f: &ast::Fn, line: u32, prelude: &mut Vec<Stmt>) {
+    let this = f.param_list().and_then(|p| p.self_param());
+    if this.is_none_or(|s| s.mut_token().is_none() || s.amp_token().is_some()) {
+        return;
+    }
+    let Some(local) = cx
+        .sema
+        .to_def(f)
+        .and_then(|d| d.assoc_fn_params(cx.db).first()?.as_local(cx.db))
+    else {
+        return;
+    };
+    let ty = cx.convert(&local.ty(cx.db));
+    let cell = super::is_mut_ref_cell_ty(&ty);
+    let assigned = cx.expanded_descendants(f.syntax()).into_iter().any(|n| {
+        ast::BinExpr::cast(n).is_some_and(|b| {
+            matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+                && b.lhs().is_some_and(|l| cx.local_of_path(&l) == Some(local))
+        })
+    });
+    if !cell && !assigned {
+        return;
+    }
+    let java = cx.declare("self");
+    let raw = ty.java();
+    let raw = raw.split('<').next().unwrap_or(&raw);
+    let (jty, init, name) = match cell {
+        true => (
+            format!("{}[]", ty.java()),
+            format!("new {raw}[]{{{}}}", cx.self_name),
+            format!("{java}[0]"),
+        ),
+        false => (ty.java(), cx.self_name.clone(), java.clone()),
+    };
+    if cell {
+        cx.cells.insert(local);
+    }
+    cx.self_name = name;
+    prelude.push(Stmt::new(
+        line,
+        StmtKind::Local {
+            ty: jty,
+            name: java,
+            init: Some(Expr::raw(init)),
+        },
+    ));
+}
+
 pub fn param_type(cx: &mut Cx, ty: &Ty) -> String {
     let _ = cx;
     if let Some(t) = super::iter::mut_iter_param(ty) {
@@ -2168,6 +2641,9 @@ pub fn param_type(cx: &mut Cx, ty: &Ty) -> String {
     }
     if is_cell_param(ty) {
         return format!("{}[]", ty.strip_refs().java());
+    }
+    if super::slots::in_container(cx, ty) {
+        return stmt::decl_type_explicit(&super::slots::declared(cx, ty));
     }
     stmt::decl_type_explicit(ty)
 }
@@ -2189,21 +2665,45 @@ pub fn lower_local_item(cx: &mut Cx, item: &ast::Item, out: &mut Vec<Stmt>) {
     let _ = out;
     let mut members = Vec::new();
     match item {
-        ast::Item::Use(_) => return,
+        ast::Item::Use(_) | ast::Item::MacroRules(_) | ast::Item::TypeAlias(_) => return,
         ast::Item::Fn(f) => members.push(Member::Method(lower_fn(cx, f, "private static "))),
         ast::Item::Const(c) => {
             if let Some(m) = lower_const(cx, c.name(), c.ty(), c.body(), c.syntax()) {
                 members.push(m);
             }
         }
-        ast::Item::Struct(s) => members.push(Member::Class(lower_struct(cx, s, None, Vec::new()))),
+        // Types, traits and impls belong together: the block's first one lowers them all.
         _ => {
-            cx.unsupported(item.syntax(), "item inside a function body");
-            return;
+            let group: Vec<ast::Item> = item
+                .syntax()
+                .parent()
+                .into_iter()
+                .flat_map(|p| p.children().filter_map(ast::Item::cast))
+                .filter(|i| {
+                    !matches!(
+                        i,
+                        ast::Item::Use(_) | ast::Item::Fn(_) | ast::Item::Const(_)
+                    )
+                })
+                .collect();
+            if group.first() != Some(item) {
+                return;
+            }
+            let saved = cx.save_method_state();
+            lower_items(cx, &group, &mut members);
+            cx.restore_method_state(saved);
         }
     }
     for m in &members {
         let text = crate::emit::render_member_flat(m);
+        if let Member::Class(c) = m
+            && cx.file_trailer.iter().any(|t| t.starts_with(&c.header))
+        {
+            cx.unsupported(
+                item.syntax(),
+                "two functions declaring a type of the same name",
+            );
+        }
         cx.file_trailer.push(text);
     }
 }
@@ -2315,6 +2815,10 @@ pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) 
             return cx.unsupported(r.syntax(), "struct literal missing field");
         }
     }
+    args.extend(super::lengths::carried_args(
+        cx,
+        &ast::Expr::RecordExpr(r.clone()),
+    ));
     let ty = cx.ty(&ast::Expr::RecordExpr(r.clone()));
     Expr::New {
         ty: diamond(cx, &target, &ty),
@@ -2390,7 +2894,8 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                         } else {
                             impl_owner_java(cx, imp)
                         };
-                        return Expr::raw(format!("{owner}.{n}"));
+                        let suffix = super::open::clash_suffix(cx, imp, false);
+                        return Expr::raw(format!("{owner}.{n}{suffix}"));
                     }
                     AssocItemContainer::Trait(tr) => {
                         if let Some(e) = trait_const_via_value(cx, path, &n) {
@@ -2404,7 +2909,10 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                             )
                         {
                             let iface = trait_java_name(db, cx.module, tr);
-                            return Expr::raw(format!("(({iface}) {}).{n}()", crate::emit::render_expr(&w)));
+                            return Expr::raw(format!(
+                                "(({iface}) {}).{n}()",
+                                crate::emit::render_expr(&w)
+                            ));
                         }
                         // `U::PER_METER` with no `U` value in scope: Java erases `U`, so there
                         // is nothing to read the impl's constant from.
@@ -2427,12 +2935,26 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
         }
         ModuleDef::Static(s) => qualify(cx, escape_keyword(s.name(db).as_str())),
         ModuleDef::Function(f) => {
+            if let Some((fv, _)) = super::generics::static_supplier(cx, path) {
+                return fv;
+            }
+            if cx.supplier_fns.get(&f).is_some_and(|n| !n.is_empty()) {
+                return cx.unsupported(
+                    path.syntax(),
+                    "function value that needs `T::default()`, `parse::<T>()`, `T::f()` or a const generic from its caller",
+                );
+            }
             let name = escape_keyword(f.name(db).as_str());
             // A method reference's qualifier is the type for impl methods, else the module class.
             if let Some(assoc) = f.as_assoc_item(db)
                 && let AssocItemContainer::Impl(imp) = assoc.container(db)
             {
-                return Expr::raw(format!("{}::{name}", impl_owner_java(cx, imp)));
+                let name = method_java_name(cx, f);
+                let owner = match foreign_impl_class(cx, imp) {
+                    Some(class) if imp_is_foreign(cx, imp) => class,
+                    _ => impl_owner_java(cx, imp),
+                };
+                return Expr::raw(format!("{owner}::{name}"));
             }
             // `.map(Shape::area)`: an instance method of the trait's interface.
             if let Some(assoc) = f.as_assoc_item(db)
@@ -2440,9 +2962,11 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                 && tr.module(db).krate(db).origin(db).is_local()
                 && f.self_param(db).is_some()
             {
-                return Expr::raw(format!("{}::{name}", trait_java_name(db, cx.module, tr)));
+                let owner = super::open::method_ref_owner(cx, tr)
+                    .unwrap_or_else(|| trait_java_name(db, cx.module, tr));
+                return Expr::raw(format!("{owner}::{name}"));
             }
-            let owner = match def.module(db) {
+            let owner = match def.module(db).map(|m| m.nearest_non_block_module(db)) {
                 Some(m) if m != cx.module && m.name(db).is_some() => {
                     module_class_from(db, cx.module, m)
                 }
@@ -2476,6 +3000,10 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                 }
             }
         }
+        ModuleDef::Adt(Adt::Struct(s)) if cx.carried.contains_key(&s) => cx.unsupported(
+            path.syntax(),
+            "constructor as a function value on a struct that uses its const generic",
+        ),
         ModuleDef::Adt(Adt::Struct(s)) => {
             if s.kind(db) == StructKind::Unit {
                 Expr::raw(format!("{}.INSTANCE", adt_java_name(cx, Adt::Struct(s))))
@@ -2495,7 +3023,14 @@ pub fn lower_ctor_call(
     args: Vec<Expr>,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    let _ = out;
+    let mut args = args;
+    if path.syntax().text() == "Some"
+        && let Some(a) = c.arg_list().and_then(|a| a.args().next())
+        && *cx.ty(&a).strip_refs() == Ty::Unit
+    {
+        let done = std::mem::replace(&mut args[0], Expr::str_lit("()"));
+        stmt::push_discard(out, cx.line(c.syntax()), done);
+    }
     if let Some(e) = std_map::lower_std_ctor(cx, c, path, &args) {
         return e;
     }
@@ -2503,10 +3038,19 @@ pub fn lower_ctor_call(
         Some(ra_ap_hir::PathResolution::Def(ModuleDef::Adt(Adt::Struct(s)))) => {
             adt_java_name(cx, Adt::Struct(s))
         }
+        Some(ra_ap_hir::PathResolution::SelfType(imp))
+            if let Some(adt) = imp.self_ty(cx.db).as_adt() =>
+        {
+            adt_java_name(cx, adt)
+        }
         Some(ra_ap_hir::PathResolution::Def(ModuleDef::EnumVariant(v))) => variant_java_name(cx, v),
         _ => return cx.unsupported(c.syntax(), "tuple struct / variant constructor"),
     };
     let ty = cx.ty(&ast::Expr::CallExpr(c.clone()));
+    args.extend(super::lengths::carried_args(
+        cx,
+        &ast::Expr::CallExpr(c.clone()),
+    ));
     Expr::New {
         ty: diamond(cx, &target, &ty),
         args,
@@ -2570,7 +3114,7 @@ pub fn lower_foreign_impl_call(
     let recv_ast = m.receiver()?;
     let recv = expr::lower_expr(cx, &recv_ast, out);
     let args = expr::call_args(cx, m, out);
-    let name = escape_keyword(f.name(cx.db).as_str());
+    let name = method_java_name(cx, f);
     Some(Expr::static_call(
         format!("{class}.{name}"),
         std::iter::once(recv).chain(args).collect(),
@@ -2662,8 +3206,7 @@ fn const_accessor(cx: &mut Cx, c: &ast::Const, trait_name: &str, in_trait: bool)
 fn generic_const_reads(cx: &Cx) -> std::collections::HashSet<(String, String)> {
     use ra_ap_hir::PathResolution;
     let mut found = std::collections::HashSet::new();
-    let krate = cx.module.krate(cx.db);
-    for module in krate.modules(cx.db) {
+    for module in crate::frontend::package_modules(cx.db) {
         let src = module.definition_source(cx.db);
         if !matches!(src.value, ra_ap_hir::ModuleSource::SourceFile(_)) {
             continue;
@@ -2913,21 +3456,12 @@ fn generic_param_decls(
         if crate::frontend::as_ref_target(&tp).is_some() {
             continue;
         }
-        // `I: Iterator<Item = T>` is spelled `Stream<T>` / `ListIterator<T>` where it's used.
-        let is_iter = |b: &ast::TypeBound| {
-            b.ty().is_some_and(|t| {
-                let text = t.syntax().text().to_string();
-                let head = text.split('<').next().unwrap_or("").trim();
-                head == "Iterator" || head.ends_with("::Iterator")
-            })
-        };
-        if tp
-            .type_bound_list()
-            .is_some_and(|bl| bl.bounds().any(|b| is_iter(&b)))
-            || extra
-                .iter()
-                .any(|(n, bs)| *n == name && bs.iter().any(is_iter))
-        {
+        // `I: Iterator` stands for its item type; with `Item = T` it is just `Stream<T>`.
+        let iter = cx
+            .sema
+            .to_def(&tp)
+            .and_then(|p| super::iter_params::of(cx.db, &p.ty(cx.db)));
+        if iter.as_ref().is_some_and(|p| p.fixed.is_some()) {
             continue;
         }
         let mut bounds: Vec<String> = Vec::new();
@@ -2939,7 +3473,10 @@ fn generic_param_decls(
             }
         }
         for (pname, preds) in &extra {
-            if *pname == name {
+            // `I::Item: Ord` bounds the item, which is what `I` is in Java.
+            let of_item = pname.starts_with(&format!("{name}::Item"))
+                || pname.starts_with(&format!("<{name} as ")) && pname.ends_with(">::Item");
+            if *pname == name && iter.is_none() || of_item {
                 for b in preds {
                     if let Some(s) = bound_java(cx, b, &name)
                         && !bounds.contains(&s)
@@ -2958,6 +3495,39 @@ fn generic_param_decls(
     out
 }
 
+// `Item`, bounded by a method's `where Self::Item: Ord`.
+pub(super) fn item_param(cx: &mut Cx, where_clause: Option<ast::WhereClause>) -> String {
+    let mut bounds = Vec::new();
+    for pred in where_clause.into_iter().flat_map(|w| w.predicates()) {
+        if pred.ty().is_some_and(|t| t.syntax().text() == "Self::Item") {
+            for b in pred.type_bound_list().into_iter().flat_map(|l| l.bounds()) {
+                bounds.extend(bound_java(cx, &b, "Item"));
+            }
+        }
+    }
+    if bounds.is_empty() {
+        "Item".into()
+    } else {
+        format!("Item extends {}", bounds.join(" & "))
+    }
+}
+
+fn supertrait_java(cx: &Cx, b: &ast::TypeBound) -> Option<String> {
+    let ast::Type::PathType(pt) = b.ty()? else {
+        return None;
+    };
+    match cx.sema.resolve_path(&pt.path()?)? {
+        ra_ap_hir::PathResolution::Def(ModuleDef::Trait(tr))
+            if tr.module(cx.db).krate(cx.db).origin(cx.db).is_local() =>
+        {
+            let name = trait_java_name(cx.db, cx.module, tr);
+            let typed = super::open::self_typed(cx.db, tr);
+            Some(if typed { format!("{name}<Self>") } else { name })
+        }
+        _ => None,
+    }
+}
+
 fn bound_java(cx: &mut Cx, b: &ast::TypeBound, param: &str) -> Option<String> {
     if b.question_mark_token().is_some() {
         return None;
@@ -2973,22 +3543,22 @@ fn bound_java(cx: &mut Cx, b: &ast::TypeBound, param: &str) -> Option<String> {
     if let Some(ra_ap_hir::PathResolution::Def(ModuleDef::Trait(tr))) = cx.sema.resolve_path(&path)
     {
         if tr.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
-            // `impl Summary for i32`: Integer can't implement the interface, so a generic `T`
-            // could never be such a value in Java.
-            let foreign = ra_ap_hir::Impl::all_for_trait(cx.db, tr)
-                .into_iter()
-                .any(|imp| {
-                    !imp.self_ty(cx.db)
-                        .as_adt()
-                        .is_some_and(|a| a.module(cx.db).krate(cx.db).origin(cx.db).is_local())
-                });
-            if foreign {
-                cx.unsupported(
-                    b.syntax(),
-                    "generic bound on a trait that is implemented for std types",
-                );
-            }
-            return Some(trait_java_name(cx.db, cx.module, tr));
+            return match super::open::kind(cx.db, tr) {
+                super::open::Kind::Closed => {
+                    let name = trait_java_name(cx.db, cx.module, tr);
+                    let typed = super::open::only_self_typed(cx.db, tr);
+                    Some(if typed {
+                        format!("{name}<{param}>")
+                    } else {
+                        name
+                    })
+                }
+                super::open::Kind::Unsupported(what) => {
+                    cx.unsupported(b.syntax(), what);
+                    None
+                }
+                _ => None,
+            };
         }
     }
     match name.as_str() {
@@ -3023,9 +3593,9 @@ fn is_test_only(item: &ast::Item) -> bool {
 
 // Simple mode: types with `#[derive(Debug)]` and neither a Display nor a manual Debug impl print
 // their Debug text from `toString()`, so `{:?}` (and a list of them) needs no `debug()`.
-pub fn debug_to_string_types(root: &SyntaxNode) -> std::collections::HashSet<String> {
+pub fn debug_to_string_types(roots: &[SyntaxNode]) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    for n in root.descendants() {
+    for n in roots.iter().flat_map(|r| r.descendants()) {
         let (name, derives) = if let Some(s) = ast::Struct::cast(n.clone()) {
             (s.name(), derives_of(&s))
         } else if let Some(e) = ast::Enum::cast(n.clone()) {
@@ -3039,7 +3609,11 @@ pub fn debug_to_string_types(root: &SyntaxNode) -> std::collections::HashSet<Str
             out.insert(escape_keyword(name.text().as_ref()));
         }
     }
-    for imp in root.descendants().filter_map(ast::Impl::cast) {
+    for imp in roots
+        .iter()
+        .flat_map(|r| r.descendants())
+        .filter_map(ast::Impl::cast)
+    {
         let fmt_trait = imp
             .trait_()
             .map(|t| t.syntax().text().to_string())
@@ -3113,31 +3687,46 @@ fn derive_methods(
     // which matches Rust's derive unless a component is a float (records compare bits).
     let record = !is_struct;
     let record_safe = record && fields.iter().all(|f| !f.ty.is_float());
+    let (all, fields) = (fields, visible_fields(fields));
+    let fields = fields.as_slice();
+    if all.len() != fields.len() && has("Default") {
+        cx.unsupported(
+            node,
+            "`derive(Default)` on a struct that uses its const generic",
+        );
+    }
     if has("Debug") {
         out.push(debug_method(cx, name, kind, fields, debug_name));
     }
     if has("Clone") {
         let generics = wrap_generics(generic_decls);
+        let copiers = super::copies::clone_params(cx, node).join(", ");
         out.push(match kind {
             StructKind::Unit if is_struct => {
-                format!("public {name} clone() {{ return INSTANCE; }}")
+                format!("public {name} clone({copiers}) {{ return INSTANCE; }}")
             }
             _ if record && fields.iter().all(|f| f.shallow_clone) => {
-                format!("public {name}{generics} clone() {{ return this; }}")
+                format!("public {name}{generics} clone({copiers}) {{ return this; }}")
             }
             _ => {
-                let args: Vec<String> = fields
+                let args: Vec<String> = all
                     .iter()
                     .map(|f| {
-                        if f.plain_enum {
-                            format!("this.{}", f.name)
-                        } else {
-                            clone_value(&f.ty, &format!("this.{}", f.name))
+                        let v = format!("this.{}", f.name);
+                        let ty = f.ast.as_ref().and_then(|t| cx.sema.resolve_type(t));
+                        match ty {
+                            // An `Rc` field is shared, whatever it holds.
+                            _ if f.shallow_clone => v,
+                            Some(t) if super::copies::deep(cx, &t) => {
+                                crate::emit::render_expr(&super::copies::copy(cx, Expr::raw(v), &t))
+                            }
+                            _ if f.plain_enum => v,
+                            _ => clone_value(&f.ty, &v),
                         }
                     })
                     .collect();
                 format!(
-                    "public {name}{generics} clone() {{ return new {name}({}); }}",
+                    "public {name}{generics} clone({copiers}) {{ return new {name}({}); }}",
                     args.join(", ")
                 )
             }
@@ -3152,10 +3741,19 @@ fn derive_methods(
     if has("Ord") || has("PartialOrd") {
         out.push(compare_method(cx, node, name, fields));
     }
-    if has("Default") {
+    if is_struct && has("Default") {
         out.push(default_method(cx, name, generic_decls, kind, fields));
     }
     out
+}
+
+// The `#[default]` variant of an enum deriving Default.
+fn default_variant(e: &ast::Enum) -> Option<String> {
+    let v = e.variant_list()?.variants().find(|v| {
+        v.attrs()
+            .any(|a| a.syntax().text().to_string().replace(' ', "") == "#[default]")
+    })?;
+    Some(escape_keyword(&v.name()?.text().to_string()))
 }
 
 fn this_field(f: &FieldInfo) -> Expr {
@@ -3191,7 +3789,7 @@ fn debug_method(
                     lit.push_str(", ");
                 }
                 segs.push(DebugSeg::Lit(std::mem::take(&mut lit)));
-                segs.push(DebugSeg::Val(debug_value(cx, &f.ty, this_field(f), 0)));
+                segs.push(DebugSeg::Val(debug_field(cx, f)));
             }
             lit.push(')');
         }
@@ -3203,7 +3801,7 @@ fn debug_method(
                 }
                 lit.push_str(&format!("{}: ", f.name));
                 segs.push(DebugSeg::Lit(std::mem::take(&mut lit)));
-                segs.push(DebugSeg::Val(debug_value(cx, &f.ty, this_field(f), 0)));
+                segs.push(DebugSeg::Val(debug_field(cx, f)));
             }
             lit.push_str(" }");
         }
@@ -3339,7 +3937,11 @@ pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
         ]),
         Ty::Result(..) => Expr::call(v, "debug", vec![]),
         Ty::Unit => Expr::str_lit("()"),
-        Ty::F32 | Ty::F64 => Expr::call(Expr::raw("String"), "valueOf", vec![v]),
+        Ty::F32 | Ty::F64 if crate::mode::simple() => {
+            Expr::call(Expr::raw("String"), "valueOf", vec![v])
+        }
+        // A user type prints through its `debug()`, which `String.valueOf` knows nothing of.
+        Ty::Param(_) if !crate::mode::simple() => crate::lower::fmt::debug(cx, v, ty),
         Ty::Param(_) => {
             // Generic Debug: at least match Rust for the common String/char payloads.
             let s1 = format!("s{depth}");
@@ -3373,8 +3975,34 @@ pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
         }
         Ty::Int(i) if wide_unsigned(*i) => crate::lower::fmt::debug(cx, v, ty),
         Ty::Int(_) | Ty::Bool => v,
+        Ty::F32 | Ty::F64 | Ty::Tuple(_) | Ty::Deque(_) | Ty::Heap(_) | Ty::Ordering => {
+            crate::lower::fmt::debug(cx, v, ty)
+        }
         _ => Expr::call(Expr::raw("String"), "valueOf", vec![v]),
     }
+}
+
+// A field's Debug text. `Rc`/`Box` are transparent, a cell names itself: `RefCell { value: 1 }`.
+fn debug_field(cx: &mut Cx, f: &FieldInfo) -> Expr {
+    let value = debug_value(cx, &f.ty, this_field(f), 0);
+    let mut ty = f.ast.as_ref().and_then(|t| cx.sema.resolve_type(t));
+    while let Some(t) = ty {
+        let name = t
+            .as_adt()
+            .filter(|a| !a.module(cx.db).krate(cx.db).origin(cx.db).is_local())
+            .map(|a| a.name(cx.db).as_str().to_string());
+        let (open, close) = match name.as_deref() {
+            Some("Rc" | "Arc" | "Box") => {
+                ty = t.type_arguments().next();
+                continue;
+            }
+            Some(n @ ("Cell" | "RefCell")) => (format!("{n} {{ value: "), " }"),
+            Some(n @ ("Mutex" | "RwLock")) => (format!("{n} {{ data: "), ", poisoned: false, .. }"),
+            _ => break,
+        };
+        return str_concat(vec![Expr::str_lit(&open), value, Expr::str_lit(close)]);
+    }
+    value
 }
 
 fn debug_seq(cx: &mut Cx, v: Expr, inner: &Ty, depth: usize, open: &str, close: &str) -> Expr {
@@ -3596,6 +4224,10 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
         Ty::Deque(_) => "new ArrayDeque<>()".into(),
         Ty::Heap(_) => "new PriorityQueue<>()".into(),
         Ty::Option(_) => "Optional.empty()".into(),
+        Ty::Adt { java, .. } if java == super::std_map::sync::CONDITION => {
+            super::std_map::sync::helpers(cx);
+            "GIL.newCondition()".into()
+        }
         Ty::Adt { java, .. } => format!("{java}.default_()"),
         Ty::Param(p) if let Some(j) = cx.suppliers.get(&(p.clone(), Need::Default)) => {
             format!("{j}.get()")
@@ -3633,6 +4265,7 @@ fn is_pure(e: &ast::Expr) -> bool {
 //   enum with only unit variants  -> Java `enum E { A, B }`; value `E.A`; switch label `A`
 //   any other enum                -> `sealed interface E` + one nested `record` per variant;
 //                                    value `new E.V(..)`; pattern `E.V(var a, var b)`
+//   either, written through `&mut` -> the same values; `&mut E` is an `E[]` or `MutRef<E>` (slots.rs)
 //   record/tuple fields           -> named fields keep their name; tuple fields are `_0, _1, ...`
 //   struct                        -> `static final class S` with the same field naming
 
@@ -3645,7 +4278,7 @@ pub fn enum_is_plain(cx: &Cx, e: ra_ap_hir::Enum) -> bool {
 // Java type name of a local ADT as seen from the current file (`Shape` or `Geometry.Shape`).
 pub fn adt_java_name(cx: &Cx, adt: ra_ap_hir::Adt) -> String {
     let name = escape_keyword(adt.name(cx.db).as_str());
-    let m = adt.module(cx.db);
+    let m = adt.module(cx.db).nearest_non_block_module(cx.db);
     if m == cx.module {
         name
     } else {

@@ -4,7 +4,7 @@ use ra_ap_syntax::ast::RangeItem;
 
 use super::*;
 use crate::lower::generics::Need;
-use crate::lower::strip_parens;
+use crate::lower::{iter, strip_parens};
 
 // Hook for std free functions (`key` as built by `calls::std_fn_key`, e.g. `Rc::new`).
 pub(super) fn fn_call(
@@ -253,9 +253,7 @@ fn view_method(
                     }
                 }
                 _ => {
-                    if cx.lambda_depth > 0 {
-                        return None;
-                    }
+                    cx.hoist_in_lambda = true;
                     let f = expr::lower_expr(cx, &arg_ast?, out);
                     let pred = push_local(
                         cx,
@@ -726,6 +724,40 @@ pub(super) fn lower_str_method(
         .first()
         .map(|a| cx.ty(a))
         .unwrap_or_else(|| Ty::Str);
+    let by_set = matches!(arg0_ty.strip_refs(), Ty::Vec(e) if **e == Ty::Char)
+        && matches!(
+            name,
+            "contains"
+                | "starts_with"
+                | "ends_with"
+                | "find"
+                | "rfind"
+                | "split_once"
+                | "rsplit_once"
+                | "strip_prefix"
+                | "strip_suffix"
+                | "replace"
+                | "replacen"
+        );
+    let set = arg_asts.first().filter(|_| by_set);
+    let chars = set.and_then(iter::char_set);
+    // Any other set of chars is a predicate like a closure.
+    let (b0, arg0_ty) = match set {
+        Some(pat) => (
+            iter::char_predicate(cx, pat, out)?,
+            Ty::Fn {
+                params: vec![Ty::Char],
+                ret: Box::new(Ty::Bool),
+            },
+        ),
+        None => match arg_asts.first() {
+            // A closure kept in a local is a `Function`, not yet a `Predicate`.
+            Some(a) if matches!(arg0_ty.strip_refs(), Ty::Fn { .. }) => {
+                (iter::as_predicate(cx, a, b0), arg0_ty)
+            }
+            _ => (b0, arg0_ty),
+        },
+    };
     // A `StringBuilder` string answers these itself; anything else reads `s.toString()`.
     if let Some(b) = cx.builder_path(recv_ast) {
         let b = Expr::name(b);
@@ -975,31 +1007,7 @@ pub(super) fn lower_str_method(
                 let av = simple(cx, b0, &arg0_ty, line, out);
                 Expr::call(sv, getter, vec![av])
             } else {
-                // A `char` predicate (closure or `char::is_*`): scan the indices.
-                if cx.lambda_depth > 0 {
-                    return Some(cx.unsupported(
-                        _m.syntax(),
-                        "`str::find` with a predicate inside a closure",
-                    ));
-                }
-                let pred = push_local(
-                    cx,
-                    line,
-                    "Function<Character, Boolean>".into(),
-                    Some(b0),
-                    out,
-                    "pred",
-                );
-                let s = render(&sv);
-                let i = cx.fresh("i");
-                let range = if name == "find" {
-                    format!("IntStream.range(0, {s}.length())")
-                } else {
-                    format!("IntStream.iterate({s}.length() - 1, {i} -> {i} >= 0, {i} -> {i} - 1)")
-                };
-                Expr::raw(format!(
-                    "{range}.filter({i} -> {pred}.apply({s}.charAt({i}))).findFirst().orElse(-1)"
-                ))
+                predicate_index(cx, recv_ast, &sv, b0, name == "find", line, out)
             };
             let n = push_local(cx, line, "int".into(), Some(idx), out, "idx");
             return Some(conditional(
@@ -1011,21 +1019,17 @@ pub(super) fn lower_str_method(
         // Both halves of the pair are cut from the same original string.
         "split_once" | "rsplit_once" => {
             let sv = simple(cx, recv, &Ty::Str, line, out);
-            let pat = simple(cx, b0, &arg0_ty, line, out);
-            let plen = pattern_len(&pat, &arg0_ty);
-            let getter = if name == "split_once" {
-                "indexOf"
+            let first = name == "split_once";
+            let (found, plen) = if matches!(arg0_ty.strip_refs(), Ty::Fn { .. }) {
+                let found = predicate_index(cx, recv_ast, &sv, b0, first, line, out);
+                (found, Expr::raw("1"))
             } else {
-                "lastIndexOf"
+                let pat = simple(cx, b0, &arg0_ty, line, out);
+                let plen = pattern_len(&pat, &arg0_ty);
+                let getter = if first { "indexOf" } else { "lastIndexOf" };
+                (Expr::call(sv.clone(), getter, vec![pat]), plen)
             };
-            let at = push_local(
-                cx,
-                line,
-                "int".into(),
-                Some(Expr::call(sv.clone(), getter, vec![pat])),
-                out,
-                "at",
-            );
+            let at = push_local(cx, line, "int".into(), Some(found), out, "at");
             let head = Expr::call(
                 sv.clone(),
                 "substring",
@@ -1043,6 +1047,37 @@ pub(super) fn lower_str_method(
             ));
         }
         "replace" => {
+            if let Some(chars) = chars {
+                let to = match arg_asts.get(1).and_then(iter::literal_pattern) {
+                    Some(t) if !t.contains(['$', '\\']) => b1,
+                    _ => {
+                        cx.import("java.util.regex.Matcher");
+                        Expr::call(Expr::raw("Matcher"), "quoteReplacement", vec![b1])
+                    }
+                };
+                let class = Expr::str_lit(&iter::char_class(&chars));
+                return Some(Expr::call(recv, "replaceAll", vec![class, to]));
+            }
+            if matches!(arg0_ty.strip_refs(), Ty::Fn { .. }) {
+                cx.hoist_in_lambda = true;
+                let ty = "Function<Character, Boolean>".to_string();
+                let pred = push_local(cx, line, ty, Some(b0), out, "pred");
+                let to = render(&simple(cx, b1, &Ty::Str, line, out));
+                let c = cx.fresh_param("c");
+                cx.release_param(&c);
+                let each =
+                    format!("{c} -> {pred}.apply((char) {c}) ? {to} : Character.toString({c})");
+                let parts = Expr::call(
+                    Expr::call(recv, "chars", vec![]),
+                    "mapToObj",
+                    vec![Expr::raw(each)],
+                );
+                return Some(Expr::call(
+                    parts,
+                    "collect",
+                    vec![Expr::raw("Collectors.joining()")],
+                ));
+            }
             return Some(Expr::call(
                 recv,
                 "replace",
@@ -1053,6 +1088,9 @@ pub(super) fn lower_str_method(
         // An empty pattern inserts at every boundary, which indexOf cannot walk.
         "replacen" if empty_str_pat(arg_asts) => {
             return Some(cx.unsupported(_m.syntax(), "replacen with an empty pattern"));
+        }
+        "replacen" if matches!(arg0_ty.strip_refs(), Ty::Fn { .. }) => {
+            return Some(cx.unsupported(_m.syntax(), "replacen by closure/char set"));
         }
         "replacen" => {
             let sv = simple(cx, recv, &Ty::Str, line, out);
@@ -1089,16 +1127,17 @@ pub(super) fn lower_str_method(
             if arg_asts.first().is_some_and(|a| {
                 matches!(strip_parens(a), ast::Expr::ClosureExpr(_))
                     || matches!(cx.ty(a).strip_refs(), Ty::Fn { .. })
+                    || iter::char_set(a).is_none()
+                        && matches!(cx.ty(a).strip_refs(), Ty::Vec(e) if **e == Ty::Char)
             }) =>
         {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(
-                    _m.syntax(),
-                    "`trim_matches` with a predicate inside a closure",
-                ));
-            }
+            cx.hoist_in_lambda = true;
             let sv = simple(cx, recv, &Ty::Str, line, out);
             let s = render(&sv);
+            let b0 = match cx.ty(&arg_asts[0]).strip_refs() {
+                Ty::Vec(_) => Expr::raw(format!("{}::contains", render(&b0))),
+                _ => b0,
+            };
             let pred = push_local(
                 cx,
                 line,
@@ -1127,39 +1166,52 @@ pub(super) fn lower_str_method(
             ));
         }
         "trim_matches" | "trim_start_matches" | "trim_end_matches" => {
-            let pat = match arg_asts.first() {
-                Some(ast::Expr::Literal(l)) => match l.kind() {
-                    ast::LiteralKind::Char(c) => c.value().ok().map(String::from),
-                    ast::LiteralKind::String(s) => s.value().ok().map(|v| v.to_string()),
-                    _ => None,
-                },
-                _ => None,
-            }?;
-            if pat.is_empty() {
-                return Some(recv);
-            }
-            let esc: String = pat
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '_' {
-                        c.to_string()
-                    } else {
-                        format!("\\{c}")
-                    }
-                })
-                .collect();
-            let rep = if pat.chars().count() == 1 {
-                format!("{esc}+")
-            } else {
-                format!("(?:{esc})+")
-            };
-            let regex = match name {
-                "trim_matches" => format!("^{rep}|{rep}$"),
+            let pat = arg_asts.first()?;
+            // `\z`: a `$` also matches before a final newline.
+            let ends = |rep: &str| match name {
+                "trim_matches" => format!("^{rep}|{rep}\\z"),
                 "trim_start_matches" => format!("^{rep}"),
-                _ => format!("{rep}$"),
+                _ => format!("{rep}\\z"),
             };
-            let lit = Expr::raw(crate::jir::java_string_literal(&regex));
-            return Some(Expr::call(recv, "replaceAll", vec![lit, Expr::str_lit("")]));
+            let regex = if let Some(chars) = iter::char_set(pat) {
+                Expr::str_lit(&ends(&format!("{}+", iter::char_class(&chars))))
+            } else if let Some(lit) = iter::literal_pattern(pat) {
+                if lit.is_empty() {
+                    return Some(recv);
+                }
+                let esc: String = lit
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '_' {
+                            c.to_string()
+                        } else {
+                            format!("\\{c}")
+                        }
+                    })
+                    .collect();
+                let rep = if lit.chars().count() == 1 {
+                    format!("{esc}+")
+                } else {
+                    format!("(?:{esc})+")
+                };
+                Expr::raw(crate::jir::java_string_literal(&ends(&rep)))
+            } else {
+                let p = match cx.ty(pat).strip_refs() {
+                    Ty::Str => b0,
+                    Ty::Char => Expr::call(Expr::raw("String"), "valueOf", vec![b0]),
+                    _ => return None,
+                };
+                cx.import("java.util.regex.Pattern");
+                cx.hoist_in_lambda = true;
+                let p = render(&simple(cx, p, &Ty::Str, line, out));
+                let quoted = format!("(?:\" + Pattern.quote({p}) + \")+");
+                Expr::raw(format!("\"{}\"", ends(&quoted).replace("\\z", "\\\\z")))
+            };
+            return Some(Expr::call(
+                recv,
+                "replaceAll",
+                vec![regex, Expr::str_lit("")],
+            ));
         }
         "trim_start" => return Some(Expr::call(recv, "stripLeading", vec![])),
         "trim_end" => return Some(Expr::call(recv, "stripTrailing", vec![])),
@@ -1348,9 +1400,27 @@ pub(super) fn lower_str_method(
                 "endsWith"
             };
             let sv = simple(cx, recv, &Ty::Str, line, out);
-            let av = simple(cx, b0, &arg0_ty, line, out);
-            let plen = pattern_len(&av, &arg0_ty);
-            let av = char_arg(av, &arg0_ty);
+            let by_pred = matches!(arg0_ty.strip_refs(), Ty::Fn { .. });
+            let (cond, plen) = if by_pred {
+                let s = render(&sv);
+                let at = if name == "strip_prefix" {
+                    "0".to_string()
+                } else {
+                    format!("{s}.length() - 1")
+                };
+                let cond = format!(
+                    "!{s}.isEmpty() && ((Predicate<Character>) {}).test({s}.charAt({at}))",
+                    render(&b0)
+                );
+                (Expr::raw(cond), Expr::raw("1"))
+            } else {
+                let av = simple(cx, b0, &arg0_ty, line, out);
+                let plen = pattern_len(&av, &arg0_ty);
+                (
+                    Expr::call(sv.clone(), test, vec![char_arg(av, &arg0_ty)]),
+                    plen,
+                )
+            };
             let inner = if name == "strip_prefix" {
                 Expr::call(sv.clone(), "substring", vec![plen])
             } else {
@@ -1364,7 +1434,7 @@ pub(super) fn lower_str_method(
                 )
             };
             return Some(conditional(
-                Expr::call(sv, test, vec![av]),
+                cond,
                 opt_of(inner),
                 opt_empty(opt_inner(ret).as_ref()),
             ));
@@ -1372,6 +1442,36 @@ pub(super) fn lower_str_method(
         _ => {}
     }
     None
+}
+
+// The index of the first (or last) char the predicate accepts, or -1.
+fn predicate_index(
+    cx: &mut Cx,
+    recv: &ast::Expr,
+    sv: &Expr,
+    pred: Expr,
+    first: bool,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    cx.hoist_in_lambda = true;
+    let ty = "Function<Character, Boolean>".to_string();
+    let pred = push_local(cx, line, ty, Some(pred), out, "pred");
+    // The scan's lambda can't read a local that is assigned again.
+    let s = if cx.local_of_path(recv).is_some_and(|l| l.is_mut(cx.db)) {
+        push_local(cx, line, "String".into(), Some(sv.clone()), out, "text")
+    } else {
+        render(sv)
+    };
+    let i = cx.fresh("i");
+    let range = if first {
+        format!("IntStream.range(0, {s}.length())")
+    } else {
+        format!("IntStream.iterate({s}.length() - 1, {i} -> {i} >= 0, {i} -> {i} - 1)")
+    };
+    Expr::raw(format!(
+        "{range}.filter({i} -> {pred}.apply({s}.charAt({i}))).findFirst().orElse(-1)"
+    ))
 }
 
 fn empty_str_pat(arg_asts: &[ast::Expr]) -> bool {

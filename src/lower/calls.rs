@@ -21,7 +21,11 @@ pub fn std_fn_key(cx: &Cx, f: Function) -> String {
             AssocItemContainer::Impl(imp) => {
                 let self_ty = imp.self_ty(db);
                 let owner = if let Some(adt) = self_ty.as_adt() {
-                    adt.name(db).as_str().to_string()
+                    match adt.name(db).as_str() {
+                        // Both are an `ArrayDeque`, and their methods share names.
+                        "LinkedList" => "VecDeque".into(),
+                        n => n.to_string(),
+                    }
                 } else if let Some(b) = self_ty.as_builtin() {
                     b.name().as_str().to_string()
                 } else if self_ty.is_str() || self_ty.strip_references().is_str() {
@@ -63,6 +67,7 @@ pub fn lower_call(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> Expr {
                 return call;
             }
             Some(PathResolution::Def(ModuleDef::Adt(_)))
+            | Some(PathResolution::SelfType(_))
             | Some(PathResolution::Def(ModuleDef::EnumVariant(_))) => {
                 let args = expr::call_args(cx, c, out);
                 return items::lower_ctor_call(cx, c, &path, args, out);
@@ -83,6 +88,39 @@ pub fn lower_call(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> Expr {
             // Fall back on rust-analyzer's callable info (e.g. `impl Fn` params).
             let ret_unit = cx.ty(&ast::Expr::CallExpr(c.clone())).is_unit();
             Expr::call(f, fn_call_method(args.len(), ret_unit), args)
+        }
+    }
+}
+
+// `compose(f, g)(4)` / `make(|x| ..).run()`: the call is itself called or a receiver.
+fn is_chained(c: &ast::CallExpr) -> bool {
+    let mut node = c.syntax().clone();
+    while let Some(p) = node.parent().filter(|p| ast::ParenExpr::can_cast(p.kind())) {
+        node = p;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    ast::CallExpr::cast(parent.clone())
+        .and_then(|p| p.expr())
+        .is_some_and(|e| e.syntax() == &node)
+        || ast::MethodCallExpr::cast(parent)
+            .and_then(|m| m.receiver())
+            .is_some_and(|r| r.syntax() == &node)
+}
+
+// A chained call has no target type, so javac needs the lambda's parameter types spelled out.
+fn type_lambdas(args: &mut [Expr], tys: &[Ty]) {
+    for (arg, ty) in args.iter_mut().zip(tys) {
+        if let (Expr::Lambda { params, .. }, Ty::Fn { params: want, .. }) = (arg, ty.strip_refs())
+            && params.len() == want.len()
+            && want
+                .iter()
+                .all(|t| t.is_nameable() && !matches!(t, Ty::Param(_)))
+        {
+            for (p, t) in params.iter_mut().zip(want) {
+                *p = format!("{} {p}", t.boxed());
+            }
         }
     }
 }
@@ -113,6 +151,9 @@ fn lower_fn_call(
         .unwrap_or_default();
     let mut args = expr::call_args(cx, c, out);
     let ret = cx.ty(&ast::Expr::CallExpr(c.clone()));
+    if is_chained(c) {
+        type_lambdas(&mut args, &arg_tys);
+    }
     args.extend(super::generics::supplier_args(
         cx,
         f,
@@ -131,6 +172,17 @@ fn lower_fn_call(
             if args.is_empty() {
                 return cx.unsupported(c.syntax(), "method call without receiver");
             }
+            if super::slots::takes_cell(cx, f) {
+                let owner = items::static_owner(cx, f);
+                let call = Expr::static_call(format!("{owner}.{name}"), args);
+                return items::unbox_call(cx, f, &ret, call);
+            }
+            if super::open::loses_self(cx, f) {
+                return cx.unsupported(c.syntax(), super::open::LOST_SELF);
+            }
+            if let Some(owner) = super::open::ufcs_owner(cx, c, f) {
+                return Expr::static_call(format!("{owner}.{name}"), args);
+            }
             let recv = args.remove(0);
             return items::unbox_call(cx, f, &ret, Expr::call(recv, name, args));
         }
@@ -146,12 +198,12 @@ fn lower_fn_call(
                     .and_then(|m| m.receiver())
                     .is_some_and(|r| r.syntax() == c.syntax());
                 // A witness argument is an `Object`: it no longer tells javac the type arguments.
-                let witnessed = cx.supplier_fns.get(&f).is_some_and(|n| {
-                    n.iter().any(|(_, k)| *k == super::generics::Need::Witness)
-                }) && cx
-                    .sema
-                    .source(f)
-                    .is_some_and(|s| ast::HasGenericParams::generic_param_list(&s.value).is_none());
+                let witnessed =
+                    cx.supplier_fns.get(&f).is_some_and(|n| {
+                        n.iter().any(|(_, k)| *k == super::generics::Need::Witness)
+                    }) && cx.sema.source(f).is_some_and(|s| {
+                        ast::HasGenericParams::generic_param_list(&s.value).is_none()
+                    });
                 let name = match cx.ty(&ast::Expr::CallExpr(c.clone())) {
                     Ty::Adt { args: targs, .. }
                         if (chained && args.is_empty() || witnessed)
@@ -169,6 +221,11 @@ fn lower_fn_call(
                 if let Some(e) = items::lower_trait_static_call(cx, path, f, args.clone()) {
                     return e;
                 }
+                if let Some((fv, Ty::Fn { params, ret })) =
+                    super::generics::static_supplier(cx, path)
+                {
+                    return Expr::call(fv, fn_call_method(params.len(), ret.is_unit()), args);
+                }
                 let qualifier = path
                     .qualifier()
                     .map(|q| q.syntax().text().to_string())
@@ -180,9 +237,9 @@ fn lower_fn_call(
             }
         };
     }
-    let module = f.module(db);
-    // Block-local items have no module name; they live in the enclosing class.
-    let call = if module == cx.module || module.name(db).is_none() {
+    // Block-local items live in the enclosing class.
+    let module = f.module(db).nearest_non_block_module(db);
+    let call = if module == cx.module {
         Expr::static_call(name, args)
     } else {
         Expr::call(
@@ -198,6 +255,56 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
     let Some(recv_ast) = m.receiver() else {
         return cx.unsupported(m.syntax(), "method call");
     };
+    let writes = cx
+        .sema
+        .type_of_expr(&recv_ast)
+        .is_some_and(|t| t.adjusted().is_mutable_reference());
+    let held = if writes {
+        super::slots::hold_call(cx, &recv_ast, out)
+    } else {
+        Vec::new()
+    };
+    let e = lower_call_on(cx, m, recv_ast, out);
+    super::slots::release(cx, held);
+    e
+}
+
+// `s.step(n)` where `step` takes its `self` in an array: `St.step(s, n)`.
+fn lower_cell_call(
+    cx: &mut Cx,
+    m: &ast::MethodCallExpr,
+    f: Function,
+    recv: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    let mut args = vec![super::slots::receiver(cx, f, recv, out)];
+    let mut tys = vec![cx.ty(recv)];
+    args.extend(expr::call_args(cx, m, out));
+    tys.extend(
+        m.arg_list()
+            .map(|a| a.args().map(|x| cx.ty(&x)).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
+    let ret = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+    args.extend(super::generics::supplier_args(
+        cx,
+        f,
+        &tys,
+        &ret,
+        m.syntax(),
+    ));
+    let owner = items::static_owner(cx, f);
+    let name = items::method_java_name(cx, f);
+    let call = Expr::static_call(format!("{owner}.{name}"), args);
+    items::unbox_call(cx, f, &ret, call)
+}
+
+fn lower_call_on(
+    cx: &mut Cx,
+    m: &ast::MethodCallExpr,
+    recv_ast: ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Expr {
     let name = m
         .name_ref()
         .map(|n| n.text().to_string())
@@ -216,6 +323,18 @@ pub fn lower_method_call(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stm
     if let Some(f) = target
         && is_local_fn(cx, f)
     {
+        if name == "clone"
+            && is_derived(cx, f)
+            && let Some(e) = super::copies::method(cx, m, out)
+        {
+            return e;
+        }
+        if super::slots::takes_cell(cx, f) {
+            return lower_cell_call(cx, m, f, &recv_ast, out);
+        }
+        if let Some(e) = super::open::method_call(cx, m, f, out) {
+            return e;
+        }
         if let Some(e) = items::lower_foreign_impl_call(cx, m, f, out) {
             return e;
         }

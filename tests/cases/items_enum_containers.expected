@@ -1,0 +1,16 @@
+i Doing("ab", 2) Some(Doing("st", 2)) [Done, Doing("hz", 3)]
+{"x": [Doing("x0", 1), Doing("L", 9)]} [(Done, 6)]
+5
+[[Some(Todo { pri: 1 }), None], [Some(Doing("g", 1))]]
+[[Some(Doing("g", 1)), Some(Todo { pri: 1 })], [Some(Doing("gg", 2))]]
+2
+Doing("mm", 2)
+Doing("mm", 2) Doing("mm!", 3) false
+99
+3
+[Doing("bob", 3), Done]
+99
+2
+[]
+Some(Doing("r", 7))
+Doing("r", 7) None

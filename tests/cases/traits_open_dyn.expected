@@ -1,0 +1,28 @@
+int 5
+int 5/int 5
+2f x3:2f
+int 5
+string abc
+dog fido
+[int 1, int 2, int 3]
+[some yes, none]
+pair 1 z
+int 3/int 3 two dogs
+t1:int 3/int 3 t1:sq 1.5/sq 1.5
+int 200
+dot & float 4.0 (4)
+<int 9>
+<dog w>
+int 1 | int 1/int 1
+float 2.5 | 2f
+string hey | string hey/string hey
+dog ace | two dogs
+dot | dot/dot
+[yes] | [yes]/[yes]
+int 7
+dog rex
+string s
+float 1.5
+int 8
+int 9
+39

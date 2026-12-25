@@ -1,0 +1,5 @@
+Ok([Num(3.5), Op('*'), LP, Id("x1"), Op('+'), Num(2.0), RP])
+Err("bad '$' at 2")
+id a
+Op('+')
+err invalid float literal

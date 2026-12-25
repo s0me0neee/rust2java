@@ -37,7 +37,11 @@ pub fn lower_for(cx: &mut Cx, f: &ast::ForExpr, out: &mut Vec<Stmt>) {
     let label = cx.loops.pop().unwrap().java_label;
     let mut after = None;
     out.push(match stmt {
-        ForStmt::CountedThen { header, body, after: a } => {
+        ForStmt::CountedThen {
+            header,
+            body,
+            after: a,
+        } => {
             after = Some(a);
             Stmt::new(
                 line,
@@ -258,6 +262,20 @@ fn lower_for_kind(
                     .insert(local, (seq.clone(), at, super::ElemAliasKind::List));
                 continue;
             }
+            // `for (i, (a, _)) in v.iter_mut().enumerate()`: `a` names its part of `v[i]`.
+            if let ast::Pat::TuplePat(tp) = field
+                && let super::indexed::Item::Elem {
+                    seq, text: false, ..
+                } = item
+                && let Ty::Tuple(ts) = cx.pat_ty(field).strip_refs().clone()
+                && tp.fields().any(|p| cx.pat_ty(&p).is_mut_reference())
+                && plain_fields(tp, &ts)
+            {
+                let at = alias_index(cx, f, item.at(&idx), line, &mut binds);
+                let slot = super::ElemAliasKind::List;
+                bind_slot_fields(cx, tp, &ts, seq, &at, slot, &mut binds);
+                continue;
+            }
             super::pat::bind_pattern(cx, field, value, &mut binds);
         }
         let mut body = loop_body(cx, f);
@@ -269,7 +287,7 @@ fn lower_for_kind(
     // `for x in v.iter_mut()` over immutable Java values: index loop where `*x` reads/writes `v[i]`.
     if let ast::Pat::IdentPat(ip) = p
         && let Some(name) = simple_ident(p)
-        && let Some(list_ast) = iter_mut_of_list(cx, iterable)
+        && let Some(list_ast) = iter_mut_of_list(cx, iterable, super::stmt::written_through(cx, ip))
     {
         let list = expr::lower_expr(cx, &list_ast, out);
         let list_ty = cx.ty(&list_ast);
@@ -278,15 +296,25 @@ fn lower_for_kind(
         let (list, after) = match list_ty.strip_refs() {
             Ty::Deque(t) => {
                 if deque_loop_escapes(cx, f, &list_ast) {
-                    return unsupported_for(cx, f, "`iter_mut` over a deque whose body returns or reads the deque");
+                    return unsupported_for(
+                        cx,
+                        f,
+                        "`iter_mut` over a deque whose body returns or reads the deque",
+                    );
                 }
                 let items = cx.fresh("items");
                 let d = render(&list);
                 out.push(Stmt::new(
                     line,
-                    StmtKind::Raw(format!("List<{}> {items} = new ArrayList<>({d});", t.boxed())),
+                    StmtKind::Raw(format!(
+                        "List<{}> {items} = new ArrayList<>({d});",
+                        t.boxed()
+                    )),
                 ));
-                (Expr::name(items.clone()), Some(format!("{d}.clear(); {d}.addAll({items});")))
+                (
+                    Expr::name(items.clone()),
+                    Some(format!("{d}.clear(); {d}.addAll({items});")),
+                )
             }
             _ => (list, None),
         };
@@ -303,14 +331,18 @@ fn lower_for_kind(
         binds.append(&mut body.stmts);
         body.stmts = binds;
         return match after {
-            Some(after) => ForStmt::CountedThen { header, body, after },
+            Some(after) => ForStmt::CountedThen {
+                header,
+                body,
+                after,
+            },
             None => ForStmt::Counted { header, body },
         };
     }
 
     // `for (a, b) in v.iter_mut()` over tuples: index loop, each field naming its part of `v[i]`.
     if let ast::Pat::TuplePat(tp) = p
-        && let Some(list_ast) = iter_mut_of_list(cx, iterable)
+        && let Some(list_ast) = iter_mut_of_list(cx, iterable, false)
         && let Ty::Vec(t) = cx.ty(&list_ast).strip_refs()
         && let Ty::Tuple(ts) = t.strip_refs().clone()
         && plain_fields(tp, &ts)
@@ -696,14 +728,30 @@ fn deque_loop_escapes(cx: &Cx, f: &ast::ForExpr, deque: &ast::Expr) -> bool {
     })
 }
 
-fn iter_mut_of_list(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
+// `written`: the loop variable is written through, so a list of Optionals needs its slots too.
+fn iter_mut_of_list(cx: &Cx, e: &ast::Expr, written: bool) -> Option<ast::Expr> {
     let target = match strip_parens(e) {
         ast::Expr::MethodCallExpr(m) if method_name(&m) == "iter_mut" => m.receiver()?,
         ast::Expr::RefExpr(r) if r.mut_token().is_some() => r.expr()?,
+        // `for c in row` with `row: &mut Vec<_>`
+        place @ (ast::Expr::PathExpr(_) | ast::Expr::FieldExpr(_))
+            if cx.raw_ty(&place).is_mut_reference() =>
+        {
+            place
+        }
         _ => return None,
     };
     match cx.ty(&target).strip_refs() {
         Ty::Vec(t) | Ty::Deque(t) if super::is_cell_value_ty(t) => Some(target),
+        Ty::Vec(t)
+            if written
+                && (matches!(
+                    t.strip_refs(),
+                    Ty::Option(_) | Ty::Adt { written: true, .. }
+                ) || cx.generic_slots.get() && matches!(t.strip_refs(), Ty::Param(_))) =>
+        {
+            Some(target)
+        }
         // A tuple field write rebuilds the tuple, so it goes back through `v.set(i, ..)`.
         Ty::Vec(t) if matches!(t.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2) => Some(target),
         _ => None,
@@ -719,14 +767,15 @@ fn iter_mut_for_each(
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     if cx.lambda_depth > 0
-        || !m
-            .syntax()
-            .parent()
-            .is_some_and(|p| ast::ExprStmt::can_cast(p.kind()))
+        || !m.syntax().parent().is_some_and(|p| {
+            ast::ExprStmt::can_cast(p.kind())
+                || ast::MatchArm::can_cast(p.kind())
+                || ast::StmtList::can_cast(p.kind())
+        })
     {
         return None;
     }
-    let list_ast = iter_mut_of_list(cx, recv_ast)?;
+    let list_ast = iter_mut_of_list(cx, recv_ast, true)?;
     let Some(ast::Expr::ClosureExpr(c)) = arg_exprs(m).into_iter().next() else {
         return None;
     };
@@ -734,10 +783,15 @@ fn iter_mut_for_each(
     let [param] = params.as_slice() else {
         return None;
     };
-    let Some(ast::Pat::IdentPat(ip)) = param.pat() else {
-        return None;
+    let pat = param.pat()?;
+    let tuple = match (&pat, cx.ty(&list_ast).strip_refs()) {
+        (ast::Pat::IdentPat(_), _) => None,
+        (ast::Pat::TuplePat(tp), Ty::Vec(t)) => match t.strip_refs() {
+            Ty::Tuple(ts) if plain_fields(tp, ts) => Some((tp.clone(), ts.clone())),
+            _ => return None,
+        },
+        _ => return None,
     };
-    let name = ip.name()?.text().to_string();
     let body = c.body()?;
     // A `return` would leave the closure call, which is a `continue` here; keep it simple.
     if body
@@ -754,12 +808,17 @@ fn iter_mut_for_each(
     let idx = cx.fresh("i");
     let header = format!("int {idx} = 0; {idx} < {}.size(); {idx}++", render(&list));
     cx.push_scope();
-    let _ = cx.declare(&name);
-    if let Some(local) = cx.sema.to_def(&ip) {
-        cx.elem_aliases
-            .insert(local, (render(&list), idx, super::ElemAliasKind::List));
-    }
     let mut stmts = Vec::new();
+    if let Some((tp, ts)) = tuple {
+        let slot = super::ElemAliasKind::List;
+        bind_slot_fields(cx, &tp, &ts, &render(&list), &idx, slot, &mut stmts);
+    } else if let ast::Pat::IdentPat(ip) = &pat {
+        let _ = cx.declare(&ip.name()?.text());
+        if let Some(local) = cx.sema.to_def(ip) {
+            cx.elem_aliases
+                .insert(local, (render(&list), idx, super::ElemAliasKind::List));
+        }
+    }
     stmt::lower_to_dest(cx, &body, &Dest::Discard, &mut stmts);
     cx.pop_scope();
     let close_line = cx.end_line(body.syntax());
@@ -776,10 +835,18 @@ fn iter_mut_for_each(
 
 // The index an element alias reads: a closure in the body (`s.spawn(move || *slot = ..)`) can
 // only capture a copy that stays fixed for the iteration.
-fn alias_index(cx: &mut Cx, f: &ast::ForExpr, at: String, line: u32, binds: &mut Vec<Stmt>) -> String {
-    let captured = f
-        .loop_body()
-        .is_some_and(|b| b.syntax().descendants().any(|n| ast::ClosureExpr::can_cast(n.kind())));
+fn alias_index(
+    cx: &mut Cx,
+    f: &ast::ForExpr,
+    at: String,
+    line: u32,
+    binds: &mut Vec<Stmt>,
+) -> String {
+    let captured = f.loop_body().is_some_and(|b| {
+        b.syntax()
+            .descendants()
+            .any(|n| ast::ClosureExpr::can_cast(n.kind()))
+    });
     if !captured {
         return at;
     }
@@ -876,7 +943,9 @@ fn for_each_source(
     // `for v in rx` / `&rx` / `rx.iter()`: received values, until every Sender is gone.
     let rx = match strip_parens(iterable) {
         ast::Expr::RefExpr(r) => r.expr(),
-        ast::Expr::MethodCallExpr(m) if matches!(method_name(&m).as_str(), "iter" | "into_iter") => {
+        ast::Expr::MethodCallExpr(m)
+            if matches!(method_name(&m).as_str(), "iter" | "into_iter") =>
+        {
             m.receiver()
         }
         e => Some(e),
@@ -1387,7 +1456,7 @@ pub(super) fn ensure_simple(cx: &mut Cx, e: Expr, ty: &Ty, line: u32, out: &mut 
         }
     }
     let simple = plain(&e);
-    if simple || cx.lambda_depth > 0 {
+    if simple || (cx.lambda_depth > 0 && !cx.hoist_in_lambda) {
         return e;
     }
     let tmp = cx.fresh("src");
@@ -1735,7 +1804,11 @@ fn lower_source(
         (Ty::Result(..), "iter") => Expr::call(Expr::call(recv, "ok", vec![]), "stream", vec![]),
         // Received values block until the last Sender is gone (`thread_helpers.java`).
         (t, "iter" | "into_iter" | "try_iter") if super::std_map::sync::is_receiver(t) => {
-            let java = if name == "try_iter" { "try_iter" } else { "iter" };
+            let java = if name == "try_iter" {
+                "try_iter"
+            } else {
+                "iter"
+            };
             Expr::call(recv, java, vec![])
         }
         (Ty::Vec(t) | Ty::Deque(t), "iter_mut") if !super::is_cell_value_ty(t) => {
@@ -1744,9 +1817,7 @@ fn lower_source(
         // Copy the drained part, clear it from the source, then stream the copy; `splice` then
         // inserts its replacement where the part was.
         (Ty::Vec(t), "drain" | "splice") => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), &format!("`{name}` inside a closure"));
-            }
+            cx.hoist_in_lambda = true;
             let recv = ensure_simple(cx, recv, &recv_ty, line, out);
             let (start, part) = match args.first().map(strip_parens) {
                 Some(ast::Expr::RangeExpr(r)) if r.syntax().text() != ".." => {
@@ -1795,7 +1866,9 @@ fn lower_source(
             {
                 let with = lower_arg(cx, with_ast, out);
                 let with = match cx.ty(with_ast).strip_refs() {
-                    Ty::Iter(_) => Expr::call(with, "collect", vec![Expr::raw("Collectors.toList()")]),
+                    Ty::Iter(_) => {
+                        Expr::call(with, "collect", vec![Expr::raw("Collectors.toList()")])
+                    }
                     _ => with,
                 };
                 out.push(Stmt::new(
@@ -1806,9 +1879,13 @@ fn lower_source(
             Expr::call(Expr::name(tmp), "stream", vec![])
         }
         // A whole-collection drain: copy, clear, stream the copy (map entries copied as pairs).
-        (Ty::Map { ordered: false, .. } | Ty::Set { ordered: false, .. } | Ty::Deque(_), "drain")
-            if cx.lambda_depth == 0
-                && args.first().is_none_or(|a| strip_parens(a).syntax().text() == "..") =>
+        (
+            Ty::Map { ordered: false, .. } | Ty::Set { ordered: false, .. } | Ty::Deque(_),
+            "drain",
+        ) if cx.lambda_depth == 0
+            && args
+                .first()
+                .is_none_or(|a| strip_parens(a).syntax().text() == "..") =>
         {
             let recv = ensure_simple(cx, recv, &recv_ty, line, out);
             let rs = render(&recv);
@@ -1834,7 +1911,10 @@ fn lower_source(
                     init: Some(Expr::raw(copy)),
                 },
             ));
-            out.push(Stmt::new(line, StmtKind::Expr(Expr::call(recv, "clear", vec![]))));
+            out.push(Stmt::new(
+                line,
+                StmtKind::Expr(Expr::call(recv, "clear", vec![])),
+            ));
             Expr::call(Expr::name(tmp), "stream", vec![])
         }
         // `s.drain(a..b)`: the removed text's chars; the rest is reassigned to `s`.
@@ -1869,7 +1949,9 @@ fn lower_source(
                     init: Some(Expr::raw(format!("{ps}.substring({start}, {end})"))),
                 },
             ));
-            let rest = Expr::raw(format!("{ps}.substring(0, {start}) + {ps}.substring({end})"));
+            let rest = Expr::raw(format!(
+                "{ps}.substring(0, {start}) + {ps}.substring({end})"
+            ));
             let assign = expr::place_assign(cx, recv_ast, "=", rest, out);
             out.push(Stmt::new(line, StmtKind::Expr(assign)));
             let c = cx.fresh("c");
@@ -2122,8 +2204,13 @@ fn lower_source(
             | "rsplit_terminator",
         ) => {
             super::fmt::file_helper(cx, super::std_map::STR_MATCH_HELPERS);
-            let pat = text_pattern(cx, &args[0], out)
-                .unwrap_or_else(|p| Expr::Cast("Predicate<Character>".into(), Box::new(p)));
+            let pat = match char_predicate(cx, &args[0], out) {
+                Some(p) => Expr::Cast("Predicate<Character>".into(), Box::new(p)),
+                None => match text_pattern(cx, &args[0], out) {
+                    Ok(p) => p,
+                    Err(_) => return cx.unsupported(m.syntax(), &format!("{name}() pattern")),
+                },
+            };
             let s = ensure_simple(cx, recv, &recv_ty, line, out);
             let rev = Expr::raw(if name.starts_with('r') {
                 "true"
@@ -2179,19 +2266,18 @@ fn lower_source(
         // Non-overlapping occurrences of a literal pattern, or the chars a predicate accepts.
         (Ty::Str, "matches") => {
             let pat_ast = args[0].clone();
-            let pat = match text_pattern(cx, &pat_ast, out) {
-                Ok(pat) => pat,
-                Err(p) if matches!(cx.ty(&pat_ast).strip_refs(), Ty::Fn { .. }) => {
-                    lambda_params!(cx; c);
-                    let chars = Expr::call(
-                        Expr::call(recv, "chars", vec![]),
-                        "mapToObj",
-                        vec![Expr::raw(format!("{c} -> (char) {c}"))],
-                    );
-                    let kept = Expr::call(chars, "filter", vec![p]);
-                    return Expr::call(kept, "map", vec![Expr::raw("String::valueOf")]);
-                }
-                _ => return cx.unsupported(m.syntax(), "matches() pattern"),
+            if let Some(p) = char_predicate(cx, &pat_ast, out) {
+                lambda_params!(cx; c);
+                let chars = Expr::call(
+                    Expr::call(recv, "chars", vec![]),
+                    "mapToObj",
+                    vec![Expr::raw(format!("{c} -> (char) {c}"))],
+                );
+                let kept = Expr::call(chars, "filter", vec![p]);
+                return Expr::call(kept, "map", vec![Expr::raw("String::valueOf")]);
+            }
+            let Ok(pat) = text_pattern(cx, &pat_ast, out) else {
+                return cx.unsupported(m.syntax(), "matches() pattern");
             };
             let quoted = regex_of(cx, literal_pattern(&pat_ast), pat);
             cx.import("java.util.regex.Pattern");
@@ -2209,13 +2295,15 @@ fn lower_source(
         }
         // `rsplit`: the `split` pieces, last first.
         (Ty::Str, "rsplit") => {
-            let pat_ast = args[0].clone();
-            let Ok(pat) = text_pattern(cx, &pat_ast, out) else {
-                return cx.unsupported(m.syntax(), "rsplit by closure/char set");
+            let list = match split_by(cx, &args[0], out) {
+                SplitBy::Regex(r) => Expr::call(
+                    Expr::raw("Arrays"),
+                    "asList",
+                    vec![Expr::call(recv, "split", vec![r, Expr::raw("-1")])],
+                ),
+                SplitBy::Pred(p) => split_predicate(cx, recv, p, Expr::raw("-1"), line, out),
+                SplitBy::Other => return cx.unsupported(m.syntax(), "rsplit() pattern"),
             };
-            let quoted = regex_of(cx, literal_pattern(&pat_ast), pat);
-            let parts = Expr::call(recv, "split", vec![quoted, Expr::raw("-1")]);
-            let list = Expr::call(Expr::raw("Arrays"), "asList", vec![parts]);
             Expr::call(Expr::call(list, "reversed", vec![]), "stream", vec![])
         }
         // `rsplitn(n, sep)`: split the reversed text by the reversed separator, then un-reverse.
@@ -2223,6 +2311,9 @@ fn lower_source(
             let limit = lower_arg(cx, &args[0], out);
             let pat_ast = args[1].clone();
             let pat_ty = cx.ty(&pat_ast);
+            if let Some(p) = char_predicate(cx, &pat_ast, out) {
+                return rsplitn_predicate(cx, recv, p, limit, line, out);
+            }
             let p = lower_arg(cx, &pat_ast, out);
             let rev = |e: Expr| {
                 Expr::call(
@@ -2241,7 +2332,7 @@ fn lower_source(
             let pat = match pat_ty.strip_refs() {
                 Ty::Str => rev(p),
                 Ty::Char => Expr::call(Expr::raw("String"), "valueOf", vec![p]),
-                _ => return cx.unsupported(m.syntax(), "rsplitn by closure/char set"),
+                _ => return cx.unsupported(m.syntax(), "rsplitn() pattern"),
             };
             let reversed = literal_pattern(&pat_ast).map(|s| s.chars().rev().collect());
             let quoted = regex_of(cx, reversed, pat);
@@ -2260,11 +2351,21 @@ fn lower_source(
         }
         // `split_terminator`: `split` without one trailing empty piece.
         (Ty::Str, "split_terminator") if cx.lambda_depth == 0 => {
-            let pat_ast = args[0].clone();
-            let Ok(pat) = text_pattern(cx, &pat_ast, out) else {
-                return cx.unsupported(m.syntax(), "split_terminator by closure/char set");
+            let quoted = match split_by(cx, &args[0], out) {
+                SplitBy::Regex(r) => r,
+                SplitBy::Pred(p) => {
+                    let parts = split_predicate(cx, recv, p, Expr::raw("-1"), line, out);
+                    let text = render(&parts);
+                    out.push(Stmt::new(
+                        line,
+                        StmtKind::Raw(format!(
+                            "if ({text}.getLast().isEmpty()) {text}.removeLast();"
+                        )),
+                    ));
+                    return Expr::call(parts, "stream", vec![]);
+                }
+                SplitBy::Other => return cx.unsupported(m.syntax(), "split_terminator() pattern"),
             };
-            let quoted = regex_of(cx, literal_pattern(&pat_ast), pat);
             let parts = super::std_map::push_local(
                 cx,
                 line,
@@ -2284,30 +2385,18 @@ fn lower_source(
             } else {
                 (Expr::raw("-1"), args[0].clone())
             };
-            // `&['-', '_']` is a set of separators, i.e. one regex character class.
-            if let Some(chars) = char_set(&pat_ast) {
-                let class = Expr::str_lit(&char_class(&chars));
-                let parts = Expr::call(recv, "split", vec![class, limit]);
-                return Expr::call(Expr::raw("Arrays"), "stream", vec![parts]);
+            match split_by(cx, &pat_ast, out) {
+                SplitBy::Regex(r) => Expr::call(
+                    Expr::raw("Arrays"),
+                    "stream",
+                    vec![Expr::call(recv, "split", vec![r, limit])],
+                ),
+                SplitBy::Pred(p) => {
+                    let parts = split_predicate(cx, recv, p, limit, line, out);
+                    Expr::call(parts, "stream", vec![])
+                }
+                SplitBy::Other => cx.unsupported(m.syntax(), "split() pattern"),
             }
-            let pat_ty = cx.ty(&pat_ast);
-            let by_pred = matches!(strip_parens(&pat_ast), ast::Expr::ClosureExpr(_))
-                || matches!(pat_ty.strip_refs(), Ty::Fn { .. });
-            let p = lower_arg(cx, &pat_ast, out);
-            if by_pred {
-                return split_predicate(cx, m, recv, p, limit, line, out);
-            }
-            let pat = match pat_ty.strip_refs() {
-                Ty::Str => p,
-                Ty::Char => Expr::call(Expr::raw("String"), "valueOf", vec![p]),
-                _ => return cx.unsupported(m.syntax(), "split by closure/char set"),
-            };
-            let quoted = regex_of(cx, literal_pattern(&pat_ast), pat);
-            Expr::call(
-                Expr::raw("Arrays"),
-                "stream",
-                vec![Expr::call(recv, "split", vec![quoted, limit])],
-            )
         }
         _ => cx.unsupported(
             m.syntax(),
@@ -2316,8 +2405,62 @@ fn lower_source(
     }
 }
 
+enum SplitBy {
+    Regex(Expr),
+    Pred(Expr),
+    Other,
+}
+
+fn split_by(cx: &mut Cx, pat: &ast::Expr, out: &mut Vec<Stmt>) -> SplitBy {
+    // `&['-', '_']` is a set of separators, i.e. one regex character class.
+    if let Some(chars) = char_set(pat) {
+        return SplitBy::Regex(Expr::str_lit(&char_class(&chars)));
+    }
+    if let Some(p) = char_predicate(cx, pat, out) {
+        return SplitBy::Pred(p);
+    }
+    match text_pattern(cx, pat, out) {
+        Ok(p) => SplitBy::Regex(regex_of(cx, literal_pattern(pat), p)),
+        Err(_) => SplitBy::Other,
+    }
+}
+
+// A closure, `char::is_whitespace` or set of chars as a `Predicate<Character>`.
+pub(super) fn char_predicate(cx: &mut Cx, pat: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Expr> {
+    if let Some(chars) = char_set(pat) {
+        let set = render(&Expr::str_lit(&chars.iter().collect::<String>()));
+        lambda_params!(cx; c);
+        return Some(Expr::raw(format!("{c} -> {set}.indexOf({c}) >= 0")));
+    }
+    let ty = cx.ty(pat);
+    let by_fn = matches!(strip_parens(pat), ast::Expr::ClosureExpr(_))
+        || matches!(ty.strip_refs(), Ty::Fn { .. });
+    let by_set = matches!(ty.strip_refs(), Ty::Vec(e) if **e == Ty::Char);
+    if !by_fn && !by_set {
+        return None;
+    }
+    let p = lower_arg(cx, pat, out);
+    Some(if by_set {
+        Expr::raw(format!("{}::contains", render(&p)))
+    } else {
+        as_predicate(cx, pat, p)
+    })
+}
+
+pub(super) fn as_predicate(cx: &Cx, pat: &ast::Expr, p: Expr) -> Expr {
+    let pat = match strip_parens(pat) {
+        ast::Expr::RefExpr(r) => r.expr().unwrap_or_else(|| pat.clone()),
+        p => p,
+    };
+    if cx.local_of_path(&pat).is_some() || matches!(pat, ast::Expr::FieldExpr(_)) {
+        Expr::raw(format!("{}::apply", render(&p)))
+    } else {
+        p
+    }
+}
+
 // Literal chars of `&['-', '_']` / `['-', '_']` / `&['-', '_'][..]`, if it is one.
-fn char_set(e: &ast::Expr) -> Option<Vec<char>> {
+pub(super) fn char_set(e: &ast::Expr) -> Option<Vec<char>> {
     use ast::RangeItem;
     let e = match strip_parens(e) {
         ast::Expr::RefExpr(r) => r.expr()?,
@@ -2360,7 +2503,7 @@ fn text_pattern(cx: &mut Cx, pat: &ast::Expr, out: &mut Vec<Stmt>) -> Result<Exp
 }
 
 // The text of a string or char literal pattern (`","`, `&","`, `' '`).
-fn literal_pattern(e: &ast::Expr) -> Option<String> {
+pub(super) fn literal_pattern(e: &ast::Expr) -> Option<String> {
     let e = match strip_parens(e) {
         ast::Expr::RefExpr(r) => strip_parens(&r.expr()?),
         other => other,
@@ -2388,7 +2531,7 @@ fn regex_of(cx: &mut Cx, literal: Option<String>, pat: Expr) -> Expr {
 }
 
 // Regex character class matching any of `chars`.
-fn char_class(chars: &[char]) -> String {
+pub(super) fn char_class(chars: &[char]) -> String {
     let mut text = String::from("[");
     for c in chars {
         match c {
@@ -2410,16 +2553,13 @@ fn char_class(chars: &[char]) -> String {
 // `s.split(|c| ...)`: cut the string wherever the predicate holds (no regex for that).
 fn split_predicate(
     cx: &mut Cx,
-    m: &ast::MethodCallExpr,
     recv: Expr,
     pred: Expr,
     limit: Expr,
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if cx.lambda_depth > 0 {
-        return cx.unsupported(m.syntax(), "split by a predicate inside a closure");
-    }
+    cx.hoist_in_lambda = true;
     let s = ensure_simple(cx, recv, &Ty::Str, line, out);
     let parts = cx.fresh("parts");
     let from = cx.fresh("from");
@@ -2446,6 +2586,35 @@ fn split_predicate(
         line,
         StmtKind::Raw(format!("{parts}.add({sv}.substring({from}));")),
     ));
+    Expr::name(parts)
+}
+
+fn rsplitn_predicate(
+    cx: &mut Cx,
+    recv: Expr,
+    pred: Expr,
+    limit: Expr,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Expr {
+    cx.hoist_in_lambda = true;
+    let s = render(&ensure_simple(cx, recv, &Ty::Str, line, out));
+    let n = render(&ensure_simple(cx, limit, &Ty::Int(Int::Usize), line, out));
+    let (parts, to, i) = (cx.fresh("parts"), cx.fresh("to"), cx.fresh("i"));
+    let pred = render(&pred);
+    out.push(Stmt::new(
+        line,
+        StmtKind::Raw(format!(
+            "List<String> {parts} = new ArrayList<>(); int {to} = {s}.length();"
+        )),
+    ));
+    out.push(Stmt::new(line, StmtKind::Raw(format!(
+        "for (int {i} = {to} - 1; {i} >= 0 && {parts}.size() < {n} - 1; {i}--) if (((Predicate<Character>) {pred}).test({s}.charAt({i}))) {{ {parts}.add({s}.substring({i} + 1, {to})); {to} = {i}; }}"
+    ))));
+    out.push(Stmt::new(
+        line,
+        StmtKind::Raw(format!("{parts}.add({s}.substring(0, {to}));")),
+    ));
     Expr::call(Expr::name(parts), "stream", vec![])
 }
 
@@ -2456,6 +2625,22 @@ pub(super) fn map_witness(out_item: &Ty, f: &Expr) -> Option<String> {
     let needed = match out_item.strip_refs() {
         Ty::Adt { java, args, .. } if args.is_empty() => text.contains(&format!("new {java}.")),
         Ty::Result(..) => text.contains("new Ok<") || text.contains("new Err<"),
+        // `{ ..; return new ArrayList<>(..); }` gives a Stream<ArrayList<T>>, not a Stream<List<T>>.
+        Ty::Vec(_) | Ty::Set { .. } | Ty::Map { .. } | Ty::Deque(_) => {
+            matches!(
+                f,
+                Expr::Lambda {
+                    body: LambdaBody::Block(_),
+                    ..
+                }
+            ) && text.split("return ").skip(1).any(|r| {
+                let e = r.split(';').next().unwrap_or_default();
+                ["ArrayList", "Hash", "Tree", "ArrayDeque"]
+                    .iter()
+                    .any(|c| e.starts_with(&format!("new {c}")))
+                    || e.ends_with("::new))")
+            })
+        }
         _ => false,
     };
     (needed && out_item.is_nameable()).then(|| out_item.strip_refs().boxed())
@@ -2951,12 +3136,7 @@ fn lower_adaptor_core(
             },
         },
         "enumerate" => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(
-                    m.syntax(),
-                    "enumerate() on a non-list iterator inside a closure",
-                );
-            }
+            cx.hoist_in_lambda = true;
             cx.import("java.util.concurrent.atomic.AtomicInteger");
             let idx = cx.fresh("index");
             out.push(Stmt::new(
@@ -2978,7 +3158,7 @@ fn lower_adaptor_core(
                 ))],
             )
         }
-        "zip" => lower_zip(cx, m, &args[0], src, &item, line, out),
+        "zip" => lower_zip(cx, &args[0], src, &item, line, out),
         "rev" => Expr::call(
             Expr::call(call("toList", vec![]), "reversed", vec![]),
             "stream",
@@ -2988,12 +3168,7 @@ fn lower_adaptor_core(
         "take" => call("limit", vec![lower_arg(cx, &args[0], out)]),
         "step_by" => {
             let k = lower_arg(cx, &args[0], out);
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(
-                    m.syntax(),
-                    "step_by() on a non-range iterator inside a closure",
-                );
-            }
+            cx.hoist_in_lambda = true;
             // A counter keeps it lazy: the source may be endless (`Fib.step_by(2).take(5)`).
             let k = if matches!(&k, Expr::Raw(r) if r.chars().all(|c| c.is_ascii_digit())) {
                 k
@@ -3169,9 +3344,7 @@ fn lower_adaptor_core(
         }
         // The items again and again; none at all if there are none.
         "cycle" => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), "cycle() inside a closure");
-            }
+            cx.hoist_in_lambda = true;
             let t = item.boxed();
             let items = super::std_map::push_local(
                 cx,
@@ -3254,7 +3427,19 @@ fn lower_adaptor_core(
             };
             lower_adaptor_core(cx, m, fwd, rev, item, ret_ty, line, out)
         }
-        "copied" | "cloned" | "into_iter" | "iter" | "by_ref" | "peekable" | "fuse" => src,
+        "copied" | "cloned" => {
+            let copied = cx
+                .sema
+                .type_of_expr(&ast::Expr::MethodCallExpr(m.clone()))
+                .and_then(|t| t.original.iterator_item(cx.db));
+            match copied {
+                Some(t) if super::copies::fresh(cx, &t) => {
+                    super::copies::map_each(cx, src, &t, true)
+                }
+                _ => src,
+            }
+        }
+        "into_iter" | "iter" | "by_ref" | "peekable" | "fuse" => src,
         "count" | "len" => Expr::Cast("int".into(), Box::new(call("count", vec![]))),
         // `c.to_uppercase().to_string()`: the Display text of a char iterator.
         "to_string" if matches!(item.strip_refs(), Ty::Char | Ty::Int(Int::U8)) => {
@@ -3580,7 +3765,6 @@ fn typed_lambda(cx: &mut Cx, a: &ast::Expr, param: &Ty, out: &mut Vec<Stmt>) -> 
 
 fn lower_zip(
     cx: &mut Cx,
-    m: &ast::MethodCallExpr,
     other_ast: &ast::Expr,
     src: Expr,
     item: &Ty,
@@ -3593,9 +3777,7 @@ fn lower_zip(
     if let ast::Expr::RangeExpr(r) = strip_parens(other_ast)
         && r.end().is_none()
     {
-        if cx.lambda_depth > 0 {
-            return cx.unsupported(m.syntax(), "zip with an open range inside a closure");
-        }
+        cx.hoist_in_lambda = true;
         let start = r
             .start()
             .map(|s| expr::lower_expr(cx, &s, out))
@@ -3622,9 +3804,7 @@ fn lower_zip(
             ))],
         );
     }
-    if cx.lambda_depth > 0 {
-        return cx.unsupported(m.syntax(), "zip inside a closure");
-    }
+    cx.hoist_in_lambda = true;
     let other = lower_arg(cx, other_ast, out);
     let other_stream = into_stream(other, &other_ty);
     let other_item = match other_ty.strip_refs() {
@@ -3745,9 +3925,7 @@ fn lower_collect(
             ))
         }
         Ty::Result(ok, err) if matches!(ok.strip_refs(), Ty::Vec(_)) => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), "collect into Result inside a closure");
-            }
+            cx.hoist_in_lambda = true;
             cx.needs_result = true;
             let Ty::Vec(t) = ok.strip_refs() else {
                 unreachable!()
@@ -3764,9 +3942,7 @@ fn lower_collect(
         }
         // `Result<String, E>` from `Result<char | String, E>` items: append until the first Err.
         Ty::Result(ok, err) if ok.is_str() => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), "collect into Result inside a closure");
-            }
+            cx.hoist_in_lambda = true;
             cx.needs_result = true;
             let Ty::Result(piece, _) = item.strip_refs() else {
                 return cx.unsupported(
@@ -3786,9 +3962,7 @@ fn lower_collect(
             Expr::name(res)
         }
         Ty::Option(inner) if matches!(inner.strip_refs(), Ty::Vec(_)) => {
-            if cx.lambda_depth > 0 {
-                return cx.unsupported(m.syntax(), "collect into Option inside a closure");
-            }
+            cx.hoist_in_lambda = true;
             let Ty::Vec(t) = inner.strip_refs() else {
                 unreachable!()
             };
@@ -3801,6 +3975,10 @@ fn lower_collect(
                 render(&src)
             ))));
             Expr::name(res)
+        }
+        // A crate type's own `FromIterator`: its static `from_iter(Stream)`.
+        Ty::Adt { java, .. } if !super::std_map::sync::is_runtime_class(java) => {
+            Expr::static_call(format!("{java}.from_iter"), vec![src])
         }
         _ => cx.unsupported(m.syntax(), &format!("collect into `{}`", target.describe())),
     }

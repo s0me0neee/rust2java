@@ -1,0 +1,8 @@
+0: [Running("bob", 2), Finished]
+1: [Running("bob", 1), Finished]
+2: [Finished, Finished]
+3: [Finished, Finished]
+shift one 2
+[7, 2, 30]
+[Finished, Running("cy", 5)]
+2 shift one 40 night

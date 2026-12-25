@@ -1,7 +1,7 @@
 // Std Option and Result methods.
 
 use super::*;
-use crate::jir::{Arm, ArmBody};
+use crate::jir::{Arm, ArmBody, Block};
 use crate::lower::stmt;
 use ra_ap_syntax::SyntaxNode;
 
@@ -231,6 +231,12 @@ pub(super) fn lower_option_method(
                 &inner.unwrap_or(Ty::Other("?".into())),
             )],
         )),
+        "map" if matches!(ret.strip_refs(), Ty::Option(t) if **t == Ty::Unit) => {
+            if discarded(m) {
+                return Some(Expr::call(recv, "ifPresent", vec![b0]));
+            }
+            Some(Expr::call(recv, "map", vec![yielding_unit(cx, b0, line)]))
+        }
         "map" | "and_then" | "filter" => {
             let java = if name == "and_then" { "flatMap" } else { name };
             Some(Expr::call(recv, java, vec![b0]))
@@ -279,19 +285,11 @@ pub(super) fn lower_option_method(
         "ok_or" => {
             cx.needs_result = true;
             let v = cx.fresh("v");
-            let ok_ty = inner
-                .as_ref()
-                .map(|t| t.boxed())
-                .unwrap_or_else(|| "Object".into());
-            let err_ty = match ret.strip_refs() {
-                Ty::Result(_, e) => e.boxed(),
-                _ => "Object".into(),
-            };
-            let result_ty = format!("Result<{}, {}>", ok_ty, err_ty);
+            let result_ty = result_java(ret);
             let mapped = Expr::call(
                 recv,
                 format!("<{result_ty}>map"),
-                vec![Expr::raw(format!("{v} -> new Ok<>({v})"))],
+                vec![Expr::raw(ok_of(&v, inner.as_ref()))],
             );
             Some(Expr::call(
                 mapped,
@@ -302,18 +300,14 @@ pub(super) fn lower_option_method(
         "ok_or_else" => {
             cx.needs_result = true;
             let v = cx.fresh("v");
-            let ok_ty = inner
-                .as_ref()
-                .map(|t| t.boxed())
-                .unwrap_or_else(|| "Object".into());
             let err_ty = match ret.strip_refs() {
                 Ty::Result(_, e) => (**e).clone(),
                 _ => Ty::Other("?".into()),
             };
             let mapped = Expr::call(
                 recv,
-                format!("<Result<{}, {}>>map", ok_ty, err_ty.boxed()),
-                vec![Expr::raw(format!("{v} -> new Ok<>({v})"))],
+                format!("<{}>map", result_java(ret)),
+                vec![Expr::raw(ok_of(&v, inner.as_ref()))],
             );
             let fallback = lambda_call(b0, &err_ty);
             Some(Expr::call(
@@ -329,8 +323,10 @@ pub(super) fn lower_option_method(
             ))
         }
         // `OnceCell::get` / `get_mut` / `into_inner` (a `OnceCell` is an `Optional`).
-        "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "cloned" | "copied" | "get"
-        | "get_mut" | "into_inner" => Some(recv),
+        "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "get" | "get_mut" | "into_inner" => {
+            Some(recv)
+        }
+        "cloned" | "copied" => Some(cloned(cx, m, recv)),
         // `OnceCell::set`: `Err(v)` when already set.
         "set" => {
             cx.needs_result = true;
@@ -616,11 +612,35 @@ pub(super) fn opt_inner_from_recv(m: &ast::MethodCallExpr, cx: &Cx) -> Option<Ty
     m.receiver().and_then(|r| opt_inner_of(cx, &r))
 }
 
+// `m.get(&k).cloned()`: a new object when the crate changes such values in place.
+fn cloned(cx: &mut Cx, m: &ast::MethodCallExpr, recv: Expr) -> Expr {
+    use crate::lower::copies;
+    let inner = cx
+        .sema
+        .type_of_expr(&ast::Expr::MethodCallExpr(m.clone()))
+        .and_then(|t| t.original.type_arguments().next());
+    let Some(t) = inner.filter(|t| copies::fresh(cx, t)) else {
+        return recv;
+    };
+    // `Optional<ArrayList<..>>` is fine for a plain `unwrap()` or a declared target.
+    let chained = m
+        .syntax()
+        .parent()
+        .and_then(ast::MethodCallExpr::cast)
+        .is_some_and(|p| {
+            !matches!(
+                method_name(&p).as_str(),
+                "unwrap" | "expect" | "unwrap_or_default"
+            )
+        });
+    copies::map_each(cx, recv, &t, chained)
+}
+
 // ---- Result ----------------------------------------------------------------------------------
 
 pub(super) fn lower_result_method(
     cx: &mut Cx,
-    _m: &ast::MethodCallExpr,
+    m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
     recv: Expr,
     args: Vec<Expr>,
@@ -641,7 +661,7 @@ pub(super) fn lower_result_method(
     }
     if crate::mode::throws() {
         return crate::lower::throws::result_method(
-            cx, _m, recv_ast, recv, args, name, ret, line, out,
+            cx, m, recv_ast, recv, args, name, ret, line, out,
         );
     }
     let types = result_types(cx, recv_ast);
@@ -751,9 +771,8 @@ pub(super) fn lower_result_method(
             ))
         }
         "transpose" => transpose(cx, recv, ret, line, out),
-        "clone" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "cloned" | "copied" => {
-            Some(recv)
-        }
+        "cloned" | "copied" => Some(cloned(cx, m, recv)),
+        "clone" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" => Some(recv),
         _ => None,
     }
 }
@@ -814,6 +833,8 @@ fn transpose(cx: &mut Cx, recv: Expr, ret: &Ty, line: u32, out: &mut Vec<Stmt>) 
 
 pub(super) fn is_unwrapped_source(cx: &Cx, recv_ast: &ast::Expr) -> bool {
     match recv_ast {
+        ast::Expr::CallExpr(c) if super::ptr::is_try_unwrap(cx, c) => true,
+        ast::Expr::MethodCallExpr(mc) if super::any::is_downcast_unwrap(cx, mc) => true,
         ast::Expr::MethodCallExpr(mc) => {
             matches!(
                 method_name(mc).as_str(),
@@ -1287,5 +1308,40 @@ fn int_error(s: &str, unsigned: bool, radix: Option<u32>, has_radix: bool) -> St
         format!(
             "({s}.isEmpty() ? \"cannot parse integer from empty string\" : ({s}.matches(\"[+-]?[0-9]+\") ? ({s}.startsWith(\"-\") ? \"number too small to fit in target type\" : \"number too large to fit in target type\") : \"invalid digit found in string\"))"
         )
+    }
+}
+
+// `o.map(|x| println!("{x}"))`: Java's `map` needs a value back, the `()` stand-in.
+fn yielding_unit(cx: &mut Cx, f: Expr, line: u32) -> Expr {
+    let (params, mut stmts) = match f {
+        Expr::Lambda { params, body } => match body {
+            LambdaBody::Expr(b) => {
+                let mut stmts = Vec::new();
+                crate::lower::stmt::push_discard(&mut stmts, line, *b);
+                (params, stmts)
+            }
+            LambdaBody::Block(b) => (params, b.stmts),
+        },
+        f => {
+            let x = cx.fresh("x");
+            let call = Expr::call(f, "accept", vec![Expr::name(&x)]);
+            (vec![x], vec![Stmt::new(line, StmtKind::Expr(call))])
+        }
+    };
+    stmts.push(Stmt::new(line, StmtKind::Return(Some(Expr::str_lit("()")))));
+    Expr::Lambda {
+        params,
+        body: LambdaBody::Block(Block {
+            stmts,
+            close_line: line,
+        }),
+    }
+}
+
+// `Some(())` holds a stand-in for the `()` that an `Ok(())` can hold as null.
+fn ok_of(v: &str, inner: Option<&Ty>) -> String {
+    match inner {
+        Some(t) if *t.strip_refs() == Ty::Unit => format!("{v} -> new Ok<>(null)"),
+        _ => format!("{v} -> new Ok<>({v})"),
     }
 }

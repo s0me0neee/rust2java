@@ -1,0 +1,6 @@
+Cfg { mode: Idle, tags: [], ratio: 0.0 }
+[]
+None
+(Idle, "")
+Cfg { mode: Busy(3), tags: ["x"], ratio: 0.0 } Cfg { mode: Idle, tags: [], ratio: 0.0 }
+[5]

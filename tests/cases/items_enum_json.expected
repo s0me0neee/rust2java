@@ -1,0 +1,10 @@
+Num(1.0)
+Op('+')
+Num(2.0)
+Arr([Num(2), Num(0), Obj({"a": Num(6)})])
+Arr([Num(2), Num(0), Obj({"a": Arr([Num(7)])})])
+Arr([Num(30), Num(0), Obj({"a": Arr([Num(7)])})])
+Obj({"k": Num(4)})
+Obj({"k": Num(5)})
+4 [[Dead, Dead], [Alive, Alive]]
+5 [[Alive, Alive], [Dead, Dead]]

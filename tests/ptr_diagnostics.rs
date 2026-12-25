@@ -18,8 +18,6 @@ fn main() {
     let shared = Rc::new(RefCell::new(vec![1]));
     shared.replace(vec![2]);
     *shared.borrow_mut() = vec![3];
-    let f = |a: i32, b: i32, c: i32| a + b + c;
-    println!("{}", f(1, 2, 3));
 }"#,
     )
     .unwrap();
@@ -37,28 +35,37 @@ fn main() {
         "Debug/Display of a `Cell`/`RefCell` value",
         "replacing a shared object-backed cell",
         "replacing a shared object through `borrow_mut`",
-        "functional values with more than two arguments",
     ] {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }
 }
 
 #[test]
-fn lost_writes_through_mut_option_are_reported() {
+fn writes_java_would_lose_are_reported() {
     let work = tempfile::tempdir().unwrap();
-    let source = work.path().join("aliases.rs");
+    let source = work.path().join("lost.rs");
     std::fs::write(
         &source,
-        r#"struct Node { next: Option<Box<Node>> }
-fn set(o: &mut Option<Box<Node>>) { *o = None; }
-fn bump(o: &mut Option<i32>) { if let Some(x) = o { *x += 1; } }
+        r#"use std::rc::Rc;
+trait State { fn next(&self) -> Box<dyn State>; }
+struct A;
+impl State for A { fn next(&self) -> Box<dyn State> { Box::new(A) } }
+fn go(s: &mut Box<dyn State>) { *s = s.next(); }
+fn skip(s: &mut &[i32]) { *s = &s[1..]; }
+fn share(r: &mut Rc<Vec<i32>>) { *r = Rc::new(vec![]); }
+fn take(r: &mut Rc<Vec<i32>>) -> Rc<Vec<i32>> { std::mem::take(r) }
+fn inc(n: &mut i32) -> i32 { *n += 1; *n }
 fn main() {
-    let mut n = Node { next: None };
-    let slot = &mut n.next;
-    *slot = None;
-    set(&mut n.next);
-    let mut c = Some(1);
-    bump(&mut c);
+    let mut s: Box<dyn State> = Box::new(A);
+    go(&mut s);
+    let mut all = &[1, 2][..];
+    skip(&mut all);
+    let mut r = Rc::new(vec![1]);
+    share(&mut r);
+    println!("{} {}", take(&mut r).len(), all.len());
+    let mut v = vec![Some(1), None];
+    let n: i32 = v.iter_mut().flatten().map(|n| inc(n)).sum();
+    println!("{n} {v:?}");
 }"#,
     )
     .unwrap();
@@ -70,16 +77,16 @@ fn main() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    // `set(&mut n.next);` as a statement is supported (cell + write-back); the alias is not.
-    assert_eq!(
-        stderr
-            .matches("`&mut` to a field/element of immutable Java type")
-            .count(),
-        1,
-        "{stderr}"
-    );
+    for line in [5, 6, 7, 8] {
+        let at = format!("lost.rs:{line}:");
+        let whole = "replacing the whole value behind this `&mut`";
+        assert!(
+            stderr.lines().any(|l| l.contains(&at) && l.contains(whole)),
+            "line {line}: {stderr}"
+        );
+    }
     assert!(
-        stderr.contains("writing through a `&mut` binding"),
+        stderr.contains("passing on this `&mut` to a value Java can't share"),
         "{stderr}"
     );
 }

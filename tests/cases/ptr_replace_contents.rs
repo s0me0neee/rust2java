@@ -1,0 +1,13 @@
+use std::collections::{BTreeMap, HashSet, VecDeque}; use std::mem;
+#[derive(Debug, Default, Clone)] struct P { x: i32, v: Vec<i32> }
+fn take_all(v: &mut Vec<i32>) -> Vec<i32> { mem::take(v) } fn rep(v: &mut Vec<i32>, n: Vec<i32>) -> Vec<i32> { mem::replace(v, n) } fn sw(a: &mut Vec<i32>, b: &mut Vec<i32>) { mem::swap(a, b); }
+fn tm(m: &mut BTreeMap<i32, i32>) -> usize { let old = mem::take(m); m.insert(old.len() as i32, 1); old.len() } fn tp(p: &mut P) -> P { mem::take(p) } fn sp(a: &mut P, b: &mut P) { mem::swap(a, b); } fn rp(p: &mut P) -> P { mem::replace(p, P { x: 7, v: vec![7] }) }
+fn dbl(v: &mut Vec<i32>) { *v = v.iter().map(|x| x * 2).collect(); } fn keep(v: &mut Vec<i32>) { *v = v[1..].to_vec(); } fn lines(v: &mut Vec<String>) { *v = vec!["a".to_string()]; } fn st(s: &mut HashSet<i32>) { *s = s.iter().map(|x| x + 1).collect(); } fn dq(d: &mut VecDeque<i32>) { *d = VecDeque::from(vec![4, 5]); } fn arr(a: &mut [i32; 2]) { *a = [a[1], a[0]]; }
+struct W { buf: Vec<i32>, p: P } impl W { fn flush(&mut self) -> Vec<i32> { let b = &mut self.buf; let out = mem::take(b); b.push(1); out } fn all(&mut self) { for v in [&mut self.buf, &mut self.p.v] { *v = vec![0]; } } fn reset(&mut self) { *self = W { buf: vec![], p: P::default() }; } fn swap(&mut self) { mem::swap(&mut self.buf, &mut self.p.v); } }
+fn boxed(p: &mut Box<P>) { **p = P { x: 6, v: vec![] }; p.x += 1; } fn boxed2(p: &mut Box<P>) { *p = Box::new(P { x: 16, v: vec![] }); }
+fn main() {
+    let mut v = vec![1, 2, 3]; println!("{:?}", take_all(&mut v)); println!("{v:?}"); v.push(4); println!("{:?}", rep(&mut v, vec![8, 9])); println!("{v:?}"); let mut w = vec![0]; sw(&mut v, &mut w); println!("{v:?} {w:?}"); dbl(&mut w); println!("{w:?}"); keep(&mut w); println!("{w:?}");
+    let mut m = BTreeMap::from([(1, 1), (2, 2)]); println!("{}", tm(&mut m)); println!("{m:?}"); let mut p = P { x: 1, v: vec![2] }; println!("{:?}", tp(&mut p)); println!("{p:?}"); println!("{:?}", rp(&mut p)); let mut q = P { x: 3, v: vec![] }; sp(&mut p, &mut q); println!("{p:?} {q:?}");
+    let mut l = vec![]; lines(&mut l); println!("{l:?}"); let mut s = HashSet::from([1]); st(&mut s); println!("{s:?}"); let mut d = VecDeque::new(); dq(&mut d); println!("{d:?}"); let mut a = [1, 2]; arr(&mut a); println!("{a:?}");
+    let mut x = W { buf: vec![5], p: P { x: 1, v: vec![6] } }; println!("{:?} {:?}", x.flush(), x.buf); x.swap(); println!("{:?} {:?}", x.buf, x.p); x.all(); println!("{:?} {:?}", x.buf, x.p); x.reset(); println!("{:?} {:?}", x.buf, x.p); let mut b = Box::new(P::default()); boxed(&mut b); println!("{b:?}"); boxed2(&mut b); println!("{b:?}");
+}

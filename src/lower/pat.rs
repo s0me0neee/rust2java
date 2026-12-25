@@ -11,6 +11,8 @@ use crate::ty::Ty;
 // A Rust binding created by a pattern. Extraction bindings need a `var name = value;` in the
 // body; the others are Java pattern variables that the condition already introduces.
 struct Bind {
+    // Set when the binding must live in a one-element array.
+    cell: Option<ast::IdentPat>,
     line: u32,
     rust: String,
     java: String,
@@ -39,6 +41,15 @@ enum Mode {
 
 // Lowers an `if`/`while` condition. Bindings introduced by `let` patterns are pushed to `binds`
 // (placed at the start of the body); statements needed before the test go to `out`.
+// `x` in `Some(x)` / `Ok(x)`.
+fn some_or_ok(p: &ast::Pat) -> Option<ast::Pat> {
+    let ast::Pat::TupleStructPat(tp) = p else {
+        return None;
+    };
+    let path = tp.path()?.syntax().text().to_string();
+    matches!(path.as_str(), "Some" | "Ok").then(|| tp.fields().next())?
+}
+
 pub fn lower_condition(
     cx: &mut Cx,
     cond: &ast::Expr,
@@ -77,6 +88,28 @@ pub fn lower_condition(
             continue;
         }
         let first = i == 0;
+        if first && let Some(test) = super::entry::condition(cx, &p, &init, out) {
+            tests.push(test);
+            continue;
+        }
+        if first && let Some(sub) = some_or_ok(&p) {
+            if let Some((test, v)) = super::std_map::any::condition(cx, &init, out) {
+                match (&sub, &test, &v) {
+                    // `v instanceof P p`; a number is unboxed in the body instead.
+                    (ast::Pat::IdentPat(ip), Expr::InstanceOf(e, class), Expr::Cast(t, _))
+                        if class == t && !in_while =>
+                    {
+                        let name = cx.declare(&ident_name(ip));
+                        tests.push(Expr::InstanceOf(e.clone(), format!("{class} {name}")));
+                    }
+                    _ => {
+                        tests.push(test);
+                        bind_pattern(cx, &sub, v, binds);
+                    }
+                }
+                continue;
+            }
+        }
         let value = if first {
             match mut_element_condition(cx, &p, &init, false, out) {
                 Some((test, true)) => {
@@ -115,7 +148,7 @@ pub fn lower_condition(
     if aliased {
         cx.pop_alias();
     }
-    emit_binds(&all, binds);
+    emit_binds(cx, &all, binds);
     and(tests).unwrap_or(Expr::raw("true"))
 }
 
@@ -451,7 +484,9 @@ fn nullable_some(
             let mut fields = tp.fields();
             match (fields.next(), fields.next()) {
                 (Some(ast::Pat::IdentPat(ip)), None)
-                    if ip.pat().is_none() && !cx.binding_captured(&ip) =>
+                    if ip.pat().is_none()
+                        && !cx.binding_captured(&ip)
+                        && super::slots::pattern_alias(cx, &ip).is_none() =>
                 {
                     ip.name()
                 }
@@ -571,7 +606,11 @@ fn assign_test(assign: Expr, ty: &Ty) -> Expr {
 fn is_place(e: &Expr) -> bool {
     match e {
         Expr::Name(_) => true,
-        Expr::Raw(r) => r == "this",
+        // `self[0]`, the value a one-element array holds.
+        Expr::Raw(r) => {
+            let name = r.strip_suffix("[0]").unwrap_or("");
+            r == "this" || !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }
         Expr::Field(base, _) => is_place(base),
         _ => false,
     }
@@ -639,6 +678,7 @@ fn pop_idiom(cx: &mut Cx, p: &ast::Pat, init: &ast::Expr) -> Option<(Expr, Optio
             let java = cx.declare(&rust);
             let ty = cx.pat_ty(&inner);
             Some(Bind {
+                cell: cx.binding_needs_cell(ip, &ty).then(|| ip.clone()),
                 line,
                 rust,
                 java,
@@ -710,6 +750,7 @@ fn get_idiom(cx: &mut Cx, p: &ast::Pat, init: &ast::Expr) -> Option<(Expr, Optio
             let java = cx.declare(&rust);
             let ty = cx.pat_ty(&inner);
             Some(Bind {
+                cell: cx.binding_needs_cell(ip, &ty).then(|| ip.clone()),
                 line,
                 rust,
                 java,
@@ -765,7 +806,7 @@ pub fn lower_let_else(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
             els: None,
         },
     ));
-    emit_binds(&lowered.binds, out);
+    emit_binds(cx, &lowered.binds, out);
 }
 
 // `let (a, b) = e;` and other irrefutable destructuring lets.
@@ -794,14 +835,19 @@ pub fn lower_destructuring_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt
         cx.unsupported(l.syntax(), "destructuring `let` without a value");
         return;
     };
+    let mark = out.len();
     let value = place(cx, &init, out);
     let mut lowered = PatLowering::default();
     let conds = lower_pat(cx, &p, value, Mode::Extract, &mut lowered);
+    // `let (a, b) = &mut t;` names parts of `t`; nothing reads the copy.
+    if lowered.binds.is_empty() && super::slots::is_borrowed_place(&init) {
+        out.truncate(mark);
+    }
     // A total pattern's tests (an array's length) always pass.
     if !conds.is_empty() && !is_total(cx, &p) {
         cx.unsupported(l.syntax(), "refutable pattern in `let` without `else`");
     }
-    emit_binds(&lowered.binds, out);
+    emit_binds(cx, &lowered.binds, out);
 }
 
 // Binds an irrefutable pattern against `value`, declaring Java locals.
@@ -815,7 +861,7 @@ pub fn bind_pattern(cx: &mut Cx, p: &ast::Pat, value: Expr, out: &mut Vec<Stmt>)
             "pattern needs a test but only bindings are allowed here",
         );
     }
-    emit_binds(&lowered.binds, out);
+    emit_binds(cx, &lowered.binds, out);
 }
 
 // Boolean test for a pattern (no bindings reach the caller); `matches!` uses this.
@@ -916,7 +962,9 @@ pub fn lower_match_stmt(cx: &mut Cx, m: &ast::MatchExpr, dest: &Dest, out: &mut 
         Dest::Return if cx.ret_ty.as_ref().is_none_or(Ty::is_unit) => Dest::Discard,
         d => d.clone(),
     };
-    if super::std_map::coll::lower_search_match(cx, m, &search_dest, out) {
+    if super::std_map::coll::lower_search_match(cx, m, &search_dest, out)
+        || super::entry::lower_match(cx, m, &scrut, &arms, &search_dest, out)
+    {
         return;
     }
     if crate::mode::throws()
@@ -961,6 +1009,7 @@ pub fn try_match_expr(cx: &mut Cx, m: &ast::MatchExpr, out: &mut Vec<Stmt>) -> O
     let scrut = m.expr()?;
     if cx.ty(&ast::Expr::MatchExpr(m.clone())).is_unit()
         || crate::mode::throws() && matches!(cx.ty(&scrut).strip_refs(), Ty::Result(..))
+        || super::entry::is_entry(cx, &scrut)
     {
         return None;
     }
@@ -992,6 +1041,7 @@ pub fn try_match_expr(cx: &mut Cx, m: &ast::MatchExpr, out: &mut Vec<Stmt>) -> O
         };
         if let Some(g) = arm.guard() {
             label = format!("{label} when {}", guard_text(cx, &g, &binds));
+            binds.binds.extend(guard_copies(cx, &g));
         }
         let body = match arm.expr() {
             Some(b) => arm_body_expr(cx, &b, aline, &binds),
@@ -1073,6 +1123,7 @@ pub(super) fn switch_over(
         };
         if let Some(g) = arm.guard() {
             label = format!("{label} when {}", guard_text(cx, &g, &binds));
+            binds.binds.extend(guard_copies(cx, &g));
         }
         let body = match arm.expr() {
             Some(b) => arm_body_stmt(cx, &b, dest, aline, &binds),
@@ -1123,7 +1174,7 @@ fn bound_match(
     if let Some(p) = arm.pat() {
         lower_pat(cx, &p, value, Mode::Extract, &mut lowered);
     }
-    emit_binds(&lowered.binds, out);
+    emit_binds(cx, &lowered.binds, out);
     if let Some(b) = arm.expr() {
         stmt::lower_to_dest(cx, &b, dest, out);
     }
@@ -1142,10 +1193,29 @@ fn guard_text(cx: &mut Cx, g: &ast::MatchGuard, binds: &PatLowering) -> String {
     crate::emit::render_expr(&e)
 }
 
+// Java wants a variable its guard reads to never change, so the arm writes to a copy.
+fn guard_copies(cx: &mut Cx, g: &ast::MatchGuard) -> Vec<Bind> {
+    super::slots::guarded_payloads(cx, g.syntax())
+        .into_iter()
+        .map(|(rust, was, java, ty)| Bind {
+            cell: None,
+            line: cx.line(g.syntax()),
+            rust,
+            java,
+            value: Expr::name(was),
+            ty,
+            extracted: true,
+        })
+        .collect()
+}
+
 fn lower_guard(cx: &mut Cx, g: &ast::MatchGuard, pre: &mut Vec<Stmt>, binds: &PatLowering) -> Expr {
     cx.push_alias();
+    let mut early = Vec::new();
     for b in binds.binds.iter().filter(|b| b.extracted) {
-        cx.bind_alias(&b.rust, crate::emit::render_expr(&b.value));
+        let value = crate::emit::render_expr(&b.value);
+        early.extend(super::slots::read_early(cx, &b.java, &value));
+        cx.bind_alias(&b.rust, value);
     }
     let e = g
         .syntax()
@@ -1153,6 +1223,7 @@ fn lower_guard(cx: &mut Cx, g: &ast::MatchGuard, pre: &mut Vec<Stmt>, binds: &Pa
         .find_map(ast::Expr::cast)
         .map(|e| expr::lower_expr(cx, &e, pre))
         .unwrap_or_else(|| Expr::raw("true"));
+    cx.elem_aliases.extend(early);
     cx.pop_alias();
     e
 }
@@ -1228,7 +1299,7 @@ pub(super) fn chain_over(
             conds.push(e);
         }
         let mut stmts = Vec::new();
-        emit_binds(&lowered.binds, &mut stmts);
+        emit_binds(cx, &lowered.binds, &mut stmts);
         let close_line = match arm.expr() {
             Some(b) => {
                 stmt::lower_to_dest(cx, &b, dest, &mut stmts);
@@ -1273,9 +1344,17 @@ fn arm_body_stmt(
     binds: &PatLowering,
 ) -> ArmBody {
     let mut stmts = Vec::new();
-    emit_binds(&binds.binds, &mut stmts);
+    emit_binds(cx, &binds.binds, &mut stmts);
     stmt::lower_to_dest(cx, body, dest, &mut stmts);
     let close_line = cx.end_line(body.syntax());
+    // `{ int n2 = n; { .. } }`: Java names are unique in a method, so one block will do.
+    if stmts.len() > 1
+        && let Some(StmtKind::Block(b)) = stmts
+            .pop_if(|s| matches!(s.kind, StmtKind::Block(_)))
+            .map(|s| s.kind)
+    {
+        stmts.extend(b.stmts);
+    }
     match stmts.len() {
         1 => match stmts.remove(0).kind {
             StmtKind::Throw(e) => ArmBody::Throw(e),
@@ -1292,7 +1371,7 @@ fn arm_body_stmt(
 
 fn arm_body_expr(cx: &mut Cx, body: &ast::Expr, line: u32, binds: &PatLowering) -> ArmBody {
     let mut stmts = Vec::new();
-    emit_binds(&binds.binds, &mut stmts);
+    emit_binds(cx, &binds.binds, &mut stmts);
     let close_line = cx.end_line(body.syntax());
     let block = |stmts: Vec<Stmt>| ArmBody::Block(Block { stmts, close_line });
     // Simple mode: an `Err(e)` arm of a returned match throws.
@@ -1394,12 +1473,12 @@ fn pattern_text(cx: &mut Cx, p: &ast::Pat, declare: bool) -> Option<String> {
         ast::Pat::TupleStructPat(tp) => {
             let v = variant_of(cx, tp.path().as_ref()?)?;
             let pats = positional_pats(tp, v.fields(cx.db).len());
-            variant_label(cx, v, &pats, declare)
+            variant_label(cx, p, v, &pats, declare)
         }
         ast::Pat::RecordPat(rp) => {
             let v = variant_of(cx, rp.path().as_ref()?)?;
             let pats = record_pats(cx, rp, &v.fields(cx.db));
-            variant_label(cx, v, &pats, declare)
+            variant_label(cx, p, v, &pats, declare)
         }
         _ => None,
     }
@@ -1491,6 +1570,7 @@ fn def_label(cx: &mut Cx, p: &ast::Pat, res: PathResolution) -> Option<String> {
 
 fn variant_label(
     cx: &mut Cx,
+    p: &ast::Pat,
     v: ra_ap_hir::EnumVariant,
     pats: &[FieldPat],
     declare: bool,
@@ -1504,7 +1584,18 @@ fn variant_label(
     for fp in pats {
         comps.push(component_text(cx, fp, declare)?);
     }
+    if declare {
+        note_parts(cx, p, &comps);
+    }
     Some(format!("{ctor}({})", comps.join(", ")))
+}
+
+// The variables of `St.Run(var n, var unused)`, for writes that rebuild the value.
+fn note_parts(cx: &mut Cx, p: &ast::Pat, comps: &[String]) {
+    let parts = comps
+        .iter()
+        .map(|c| c.strip_prefix("var ").map(str::to_string));
+    cx.variant_parts.insert(p.syntax().clone(), parts.collect());
 }
 
 // One component of a tuple/record pattern (`S { x }` is the binder itself).
@@ -1525,7 +1616,13 @@ fn component_text(cx: &mut Cx, fp: &FieldPat, declare: bool) -> Option<String> {
         }
         Some(ast::Pat::IdentPat(ip)) if ip.pat().is_none() && bind_pat_def(cx, ip).is_none() => {
             let name = if declare {
-                cx.declare(&ident_name(ip))
+                let java = cx.declare(&ident_name(ip));
+                if let Some(alias) = super::slots::pattern_alias(cx, ip)
+                    && super::slots::is_payload(&alias)
+                {
+                    super::slots::bind_payload(cx, ip, alias, &java);
+                }
+                java
             } else {
                 "x".to_string()
             };
@@ -1548,14 +1645,20 @@ fn nested_component_text(cx: &mut Cx, p: &ast::Pat, declare: bool) -> Option<Str
                 return None;
             }
             let v = variant_of(cx, tp.path().as_ref()?)?;
-            variant_label(cx, v, &positional_pats(tp, v.fields(cx.db).len()), declare)
+            variant_label(
+                cx,
+                p,
+                v,
+                &positional_pats(tp, v.fields(cx.db).len()),
+                declare,
+            )
         }
         ast::Pat::RecordPat(rp) => {
             if matches!(cx.pat_ty(p).strip_refs(), Ty::Option(_)) {
                 return None;
             }
             let v = variant_of(cx, rp.path().as_ref()?)?;
-            variant_label(cx, v, &record_pats(cx, rp, &v.fields(cx.db)), declare)
+            variant_label(cx, p, v, &record_pats(cx, rp, &v.fields(cx.db)), declare)
         }
         _ => None,
     }
@@ -1668,7 +1771,14 @@ fn lower_pat(
             if let Some(def) = bind_pat_def(cx, ip) {
                 return def_pat(cx, p, def, value);
             }
-            if mode != Mode::Test {
+            let alias = match mode {
+                Mode::Test => None,
+                _ => super::slots::pattern_alias(cx, ip),
+            };
+            let payload = alias.clone().filter(super::slots::is_payload);
+            if let (Some(alias), Some(local), None) = (alias, cx.sema.to_def(ip), &payload) {
+                cx.elem_aliases.insert(local, alias);
+            } else if mode != Mode::Test {
                 let line = cx.line(p.syntax());
                 let rust = ident_name(ip);
                 let java = cx.declare(&rust);
@@ -1678,7 +1788,13 @@ fn lower_pat(
                     cx.mark_cell_handle(ip);
                     ty = Ty::Other("cell array".into());
                 }
+                let cell =
+                    (payload.is_none() && cx.binding_needs_cell(ip, &ty)).then(|| ip.clone());
+                if let Some(alias) = payload {
+                    super::slots::bind_payload(cx, ip, alias, &java);
+                }
                 out.binds.push(Bind {
+                    cell,
                     line,
                     rust,
                     java,
@@ -1840,13 +1956,9 @@ fn tuple_struct_pat(
     if let Ty::Option(_) = ty.strip_refs() {
         let mut conds = vec![Expr::call(value.clone(), "isPresent", vec![])];
         if let Some(inner) = tp.fields().next() {
-            conds.extend(lower_pat(
-                cx,
-                &inner,
-                Expr::call(value, "get", vec![]),
-                mode,
-                out,
-            ));
+            let value = super::slots::opened(cx, p, &inner, &value)
+                .unwrap_or_else(|| Expr::call(value, "get", vec![]));
+            conds.extend(lower_pat(cx, &inner, value, mode, out));
         }
         return conds;
     }
@@ -1870,10 +1982,11 @@ fn tuple_struct_pat(
             }
             let names = items::java_field_names(cx, &s.fields(cx.db));
             let owner = items::adt_java_name(cx, Adt::Struct(s));
+            let accessor = items::foreign_record(cx, s);
             let mut conds = Vec::new();
             for (i, sub) in tp.fields().enumerate() {
                 let Some(name) = names.get(i) else { continue };
-                let v = struct_field(&value, &owner, name, mode);
+                let v = struct_field(&value, &owner, name, mode, accessor);
                 conds.extend(lower_pat(cx, &sub, v, mode, out));
             }
             conds
@@ -1906,6 +2019,7 @@ fn record_pat(
             let decl = s.fields(cx.db);
             let names = items::java_field_names(cx, &decl);
             let owner = items::adt_java_name(cx, Adt::Struct(s));
+            let accessor = items::foreign_record(cx, s);
             let mut conds = Vec::new();
             let Some(list) = rp.record_pat_field_list() else {
                 return conds;
@@ -1925,7 +2039,7 @@ fn record_pat(
                 let Some(jname) = names.get(i) else { continue };
                 let Some(sub) = f.pat() else { continue };
                 let _ = field_ty(cx, &f).unwrap_or_else(|| cx.convert(&decl[i].ty(cx.db)));
-                let field = struct_field(&value, &owner, jname, mode);
+                let field = struct_field(&value, &owner, jname, mode, accessor);
                 conds.extend(lower_pat(cx, &sub, field, mode, out));
             }
             conds
@@ -1971,6 +2085,7 @@ fn variant_pat(
                 }
             });
         }
+        note_parts(cx, p, &comps);
         let mut all = vec![Expr::InstanceOf(
             Box::new(value),
             format!("{ctor}({})", comps.join(", ")),
@@ -1981,6 +2096,7 @@ fn variant_pat(
     let decl = v.fields(cx.db);
     let names = variant_field_names(cx, v);
     let mut conds = vec![Expr::InstanceOf(Box::new(value.clone()), ctor.clone())];
+    let mut parts = vec![None; pats.len()];
     for (i, fp) in pats.iter().enumerate() {
         let Some(name) = names.get(i) else { continue };
         let _ = &decl;
@@ -1997,8 +2113,23 @@ fn variant_pat(
         // The accessor runs on a raw record, so restore the component type for nested tests.
         let v = Expr::Cast(ty.boxed(), Box::new(raw));
         conds.extend(lower_pat(cx, sub, v, mode, out));
+        if mode == Mode::Extract
+            && let ast::Pat::IdentPat(ip) = strip_pat(sub)
+            && ip.pat().is_none()
+            && bind_pat_def(cx, &ip).is_none()
+        {
+            parts[i] = Some(cx.lookup(&ident_name(&ip)));
+        }
     }
+    cx.variant_parts.insert(p.syntax().clone(), parts);
     conds
+}
+
+fn strip_pat(p: &ast::Pat) -> ast::Pat {
+    match p {
+        ast::Pat::ParenPat(x) => x.pat().map_or_else(|| p.clone(), |i| strip_pat(&i)),
+        _ => p.clone(),
+    }
 }
 
 // Java component names of a variant: `Result.java` calls them `value` / `error`.
@@ -2014,14 +2145,16 @@ fn variant_field_names(cx: &Cx, v: ra_ap_hir::EnumVariant) -> Vec<String> {
     items::java_field_names(cx, &v.fields(cx.db))
 }
 
-fn struct_field(value: &Expr, owner: &str, name: &str, mode: Mode) -> Expr {
-    if mode == Mode::Extract {
-        Expr::Field(
-            Box::new(Expr::Cast(owner.to_string(), Box::new(value.clone()))),
-            name.to_string(),
-        )
+fn struct_field(value: &Expr, owner: &str, name: &str, mode: Mode, accessor: bool) -> Expr {
+    let base = if mode == Mode::Extract {
+        Expr::Cast(owner.to_string(), Box::new(value.clone()))
     } else {
-        Expr::Field(Box::new(value.clone()), name.to_string())
+        value.clone()
+    };
+    if accessor {
+        Expr::call(base, name, vec![])
+    } else {
+        Expr::Field(Box::new(base), name.to_string())
     }
 }
 
@@ -2095,9 +2228,12 @@ fn def_pat(cx: &mut Cx, p: &ast::Pat, def: ModuleDef, value: Expr) -> Vec<Expr> 
                     .unwrap_or_default()
                     .as_str(),
             );
-            let qualified = match def.module(cx.db) {
+            let qualified = match def.module(cx.db).map(|m| m.nearest_non_block_module(cx.db)) {
                 Some(m) if m != cx.module => {
-                    format!("{}.{name}", crate::frontend::module_class_name(cx.db, m))
+                    format!(
+                        "{}.{name}",
+                        crate::frontend::module_class_from(cx.db, cx.module, m)
+                    )
                 }
                 _ => name,
             };
@@ -2162,6 +2298,7 @@ fn slice_pat(cx: &mut Cx, sp: &ast::SlicePat, value: Expr, out: &mut PatLowering
             Expr::bin(size(), "-", Expr::raw(post.to_string()))
         };
         out.binds.push(Bind {
+            cell: None,
             line,
             rust,
             java,
@@ -2482,7 +2619,10 @@ pub(crate) fn place(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
         stmt::lower_to_dest(cx, e, &Dest::Discard, out);
         return Expr::raw("null");
     }
-    let v = expr::lower_expr(cx, e, out);
+    let v = match super::slots::scrutinee(cx, e, out) {
+        Some(v) => v,
+        None => expr::lower_expr(cx, e, out),
+    };
     if is_place(&v) {
         return v;
     }
@@ -2498,14 +2638,27 @@ pub(crate) fn place(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
     Expr::name(tmp)
 }
 
-fn emit_binds(binds: &[Bind], out: &mut Vec<Stmt>) {
+fn emit_binds(cx: &mut Cx, binds: &[Bind], out: &mut Vec<Stmt>) {
     for b in binds.iter().filter(|b| b.extracted) {
+        let mut ty = stmt::decl_type(&b.ty);
+        let mut init = b.value.clone();
+        if let Some(ip) = &b.cell {
+            cx.mark_cell(ip);
+            let elem = b.ty.strip_refs().java();
+            let raw = elem.split('<').next().unwrap_or(&elem);
+            let value = crate::emit::render_expr(&init);
+            init = Expr::raw(match raw == elem {
+                true => format!("{{{value}}}"),
+                false => format!("new {raw}[]{{{value}}}"),
+            });
+            ty = format!("{elem}[]");
+        }
         out.push(Stmt::new(
             b.line,
             StmtKind::Local {
-                ty: stmt::decl_type(&b.ty),
+                ty,
                 name: b.java.clone(),
-                init: Some(b.value.clone()),
+                init: Some(init),
             },
         ));
     }

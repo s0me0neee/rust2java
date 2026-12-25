@@ -1,0 +1,9 @@
+S { o: Some(18), name: Some("a!"), pair: (1, 2), list: [Some(2), Some(0)] }
+Some(4)
+Some(3)
+Some(7)
+Some(17)
+(2, 6)
+Some("hi there...")
+(2, "xy")
+Some(100)

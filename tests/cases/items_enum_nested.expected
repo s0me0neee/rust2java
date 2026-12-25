@@ -1,0 +1,9 @@
+W N W
+[N, E] [E, W]
+[Turn(N), Go { dir: W, n: 0 }, Many([]), Many([Opt(Some(8)), Opt(Some(1)), Turn(N)]), Pair((2, "p+"), false)]
+[Turn(W), Go { dir: N, n: 1 }, Go { dir: E, n: 0 }, Many([Opt(Some(4)), Opt(None)]), Pair((1, "p"), true)]
+Many([Opt(Some(16))])
+Pair((2, "<p+"), false)
+N (0, 0) 6
+Turn(S)
+Opt(None)

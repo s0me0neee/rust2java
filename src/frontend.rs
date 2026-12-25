@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use ra_ap_hir::{Adt, Crate, HirDisplay, Module, ModuleSource, Semantics};
+use ra_ap_hir::{Crate, HirDisplay, Module, ModuleSource, Semantics};
 use ra_ap_ide_db::RootDatabase;
 use ra_ap_ide_db::base_db::{EditionedFileId, LangCrateOrigin};
 use ra_ap_load_cargo::{LoadCargoConfig, ProcMacroServerChoice, load_workspace_at};
@@ -24,6 +24,8 @@ pub struct Project {
 
 pub struct Unit {
     pub package: String,
+    // The program's crate, then the project's libraries it uses.
+    pub crates: Vec<Crate>,
     pub module: Module,
     pub file_id: EditionedFileId,
     pub path: PathBuf,
@@ -118,15 +120,25 @@ impl Project {
     pub fn units(&self) -> Vec<Unit> {
         let db = &self.db;
         let mut units = Vec::new();
-        for krate in Crate::all(db) {
-            if !krate.origin(db).is_local() {
-                continue;
-            }
-            let package = krate
-                .display_name(db)
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "main".into())
-                .replace('-', "_");
+        let local: Vec<Crate> = Crate::all(db)
+            .into_iter()
+            .filter(|k| k.origin(db).is_local() && !self.is_test_target(*k))
+            .collect();
+        // A program goes into one Java package with the project's libraries it uses.
+        let programs: Vec<Vec<Crate>> = local
+            .iter()
+            .filter(|k| has_main(db, **k))
+            .map(|k| with_dependencies(db, *k))
+            .collect();
+        let unused = local
+            .iter()
+            .filter(|k| !programs.iter().any(|p| p.contains(k)))
+            .map(|k| with_dependencies(db, *k));
+        let packages: Vec<Vec<Crate>> = programs.iter().cloned().chain(unused).collect();
+        for (package, krate) in packages.iter().flat_map(|p| p.iter().map(move |k| (p, *k))) {
+            enter_package(package);
+            let crates = package.clone();
+            let package = crate_name(db, package[0]);
             let package = self.renamed.get(&package).cloned().unwrap_or(package);
             for module in krate.modules(db) {
                 let Some(file_id) = module.definition_source_file_id(db).file_id() else {
@@ -140,7 +152,7 @@ impl Project {
                     continue;
                 }
                 let path = self.vfs.file_path(file_id.file_id(db)).to_string();
-                let is_root = module.is_crate_root(db);
+                let is_root = module.is_crate_root(db) && krate == crates[0];
                 let class_name = if is_root {
                     "Main".to_string()
                 } else {
@@ -148,6 +160,7 @@ impl Project {
                 };
                 units.push(Unit {
                     package: package.clone(),
+                    crates: crates.clone(),
                     module,
                     file_id,
                     path: PathBuf::from(path),
@@ -157,6 +170,72 @@ impl Project {
             }
         }
         units
+    }
+}
+
+fn has_main(db: &RootDatabase, krate: Crate) -> bool {
+    krate
+        .root_module(db)
+        .declarations(db)
+        .into_iter()
+        .any(|d| matches!(d, ra_ap_hir::ModuleDef::Function(f) if f.name(db).as_str() == "main"))
+}
+
+fn crate_name(db: &RootDatabase, krate: Crate) -> String {
+    krate
+        .display_name(db)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "main".into())
+        .replace('-', "_")
+}
+
+fn with_dependencies(db: &RootDatabase, krate: Crate) -> Vec<Crate> {
+    let mut out = vec![krate];
+    let mut next = 0;
+    while next < out.len() {
+        let near = out[next].dependencies(db).into_iter().map(|d| d.krate);
+        next += 1;
+        for k in near {
+            if k.origin(db).is_local() && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+thread_local! {
+    // The crates of the Java package being written; a library may belong to several.
+    static PACKAGE: std::cell::RefCell<Vec<Crate>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn enter_package(crates: &[Crate]) {
+    PACKAGE.with(|p| *p.borrow_mut() = crates.to_vec());
+}
+
+pub fn package_modules(db: &RootDatabase) -> Vec<Module> {
+    PACKAGE
+        .with(|p| p.borrow().clone())
+        .into_iter()
+        .flat_map(|k| k.modules(db))
+        .collect()
+}
+
+pub fn package_impls(db: &RootDatabase) -> Vec<ra_ap_hir::Impl> {
+    PACKAGE
+        .with(|p| p.borrow().clone())
+        .into_iter()
+        .flat_map(|k| ra_ap_hir::Impl::all_in_crate(db, k))
+        .collect()
+}
+
+impl Project {
+    // `tests/x.rs`, `benches/x.rs`: run by cargo's harness, not part of any program.
+    fn is_test_target(&self, krate: Crate) -> bool {
+        let root = krate.root_file(&self.db);
+        let path = PathBuf::from(self.vfs.file_path(root).to_string());
+        let dir = path.parent().and_then(|p| p.file_name());
+        dir.is_some_and(|d| d == "tests" || d == "benches") && !has_main(&self.db, krate)
     }
 }
 
@@ -175,10 +254,11 @@ pub fn pascal_case(s: &str) -> String {
 // `mod geometry` -> `Geometry`, unless a type inside is also `Geometry` (Java forbids a nested class
 // named like an enclosing one); then the Rust name itself: `vec2.Vec2`.
 pub fn module_class_name(db: &RootDatabase, module: Module) -> String {
-    let rust = module
-        .name(db)
-        .map(|n| n.as_str().to_string())
-        .unwrap_or_default();
+    let rust = match module.name(db) {
+        Some(n) => n.as_str().to_string(),
+        // A library's root.
+        None => crate_name(db, module.krate(db)),
+    };
     let pascal = pascal_case(&rust);
     let mut stack = vec![module];
     while let Some(m) = stack.pop() {
@@ -211,7 +291,12 @@ pub fn module_class_name(db: &RootDatabase, module: Module) -> String {
 // Fully qualified Java class path of a module, e.g. `Main`, `Geometry`, `Geometry.Inner`.
 pub fn module_java_path(db: &RootDatabase, module: Module) -> String {
     if module.is_crate_root(db) {
-        return "Main".into();
+        let lead = PACKAGE.with(|p| p.borrow().first().copied());
+        return if lead == Some(module.krate(db)) {
+            "Main".into()
+        } else {
+            module_class_name(db, module)
+        };
     }
     let name = module_class_name(db, module);
     if matches!(
@@ -243,6 +328,10 @@ pub fn top_module(db: &RootDatabase, mut module: Module) -> Module {
 
 // Module class name as seen from `from`: relative inside one file, qualified across files.
 pub fn module_class_from(db: &RootDatabase, from: Module, module: Module) -> String {
+    let (from, module) = (
+        from.nearest_non_block_module(db),
+        module.nearest_non_block_module(db),
+    );
     if from == module {
         return module_java_path(db, module);
     }
@@ -259,10 +348,11 @@ pub fn module_class_from(db: &RootDatabase, from: Module, module: Module) -> Str
 // Java name of a trait as seen from module `from`.
 pub fn trait_java_name(db: &RootDatabase, from: Module, tr: ra_ap_hir::Trait) -> String {
     let name = tr.name(db).as_str().to_string();
-    if tr.module(db) == from {
+    let module = tr.module(db).nearest_non_block_module(db);
+    if module == from {
         name
     } else {
-        format!("{}.{}", module_class_from(db, from, tr.module(db)), name)
+        format!("{}.{}", module_class_from(db, from, module), name)
     }
 }
 
@@ -361,17 +451,19 @@ fn shared_cell(
     sema: &Semantics<'_, RootDatabase>,
     from: Module,
     ty: &ra_ap_hir::Type<'_>,
+    // A Java tuple can't change, so any cell in one is an array.
+    in_tuple: bool,
 ) -> Option<Ty> {
     let db = sema.db;
     let mut t = ty.clone();
-    let mut shared = false;
+    let mut shared = in_tuple;
     loop {
         match t.as_adt()?.name(db).as_str() {
             "Rc" | "Arc" => shared = true,
             "Box" | "Pin" => {}
             "Cell" | "RefCell" | "Mutex" | "RwLock" => {
                 let inner = convert(sema, from, &t.type_arguments().next()?);
-                return (shared && crate::lower::is_cell_value_ty(&inner))
+                return (shared && crate::lower::is_array_cell_ty(&inner))
                     .then(|| Ty::CellArray(Box::new(inner)));
             }
             name => {
@@ -383,6 +475,17 @@ fn shared_cell(
         let next = t.type_arguments().next()?;
         t = next;
     }
+}
+
+// Enums written through a `&mut`, found in earlier rounds; global since `convert` has no `Cx`.
+static WRITTEN_ENUMS: std::sync::RwLock<Vec<ra_ap_hir::Enum>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_written_enums(enums: &[ra_ap_hir::Enum]) {
+    *WRITTEN_ENUMS.write().unwrap() = enums.to_vec();
+}
+
+pub fn is_written(e: ra_ap_hir::Enum) -> bool {
+    WRITTEN_ENUMS.read().unwrap().contains(&e)
 }
 
 pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir::Type<'_>) -> Ty {
@@ -428,7 +531,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
         }
     }
     let elem_ty = |e: &ra_ap_hir::Type<'_>| {
-        shared_cell(sema, from, e).unwrap_or_else(|| convert(sema, from, e))
+        shared_cell(sema, from, e, false).unwrap_or_else(|| convert(sema, from, e))
     };
     if let Some(elem) = ty.as_slice() {
         return Ty::Vec(Box::new(elem_ty(&elem)));
@@ -452,9 +555,19 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
         return Ty::Tuple(
             ty.tuple_fields(db)
                 .iter()
-                .map(|t| convert(sema, from, t))
+                .map(|t| shared_cell(sema, from, t, true).unwrap_or_else(|| convert(sema, from, t)))
                 .collect(),
         );
+    }
+    if let Some(p) = crate::lower::iter_params::of(db, ty) {
+        let item = match &p.fixed {
+            Some(t) => convert(sema, from, t),
+            None => Ty::Param(p.name),
+        };
+        return Ty::Iter(Box::new(item));
+    }
+    if let Some(owner) = crate::lower::iter_params::item_owner(db, ty) {
+        return Ty::Param(owner);
     }
     // `f: impl Fn(A) -> B` is an unnamed parameter; it maps like the bound it stands for.
     // `F: Fn(i32) -> bool` is used as its functional interface (`Predicate<Integer>`) too.
@@ -481,7 +594,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
         {
             return t;
         }
-        return Ty::Param(p.name(db).as_str().to_string());
+        return Ty::Param(crate::lower::iter_params::java_name(db, p));
     }
     // `I: IntoIterator<Item = T>` too: call sites pass a stream of their collection.
     if let Some(item) = into_iter_item(sema, from, ty) {
@@ -490,23 +603,43 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     // `dyn Trait` / `impl Trait` of a crate trait become its interface; std traits (Fn*, Iterator)
     // fall through to the callable / iterator mappings below.
     if let Some(tr) = ty
+        .as_type_param(db)
+        .and_then(|p| crate::lower::open::self_param_of(db, p))
+        && crate::lower::open::self_typed(db, tr)
+    {
+        return Ty::Param("Self".into());
+    }
+    if let Some(tr) = ty
         .as_dyn_trait()
         .or_else(|| ty.as_impl_traits(db).and_then(|mut it| it.next()))
         && tr.module(db).krate(db).origin(db).is_local()
     {
+        // Any value may be behind it, std ones too.
+        if crate::lower::open::is_open(db, tr) {
+            return Ty::Param("Object".into());
+        }
         return Ty::Adt {
             name: tr.name(db).as_str().to_string(),
             java: trait_java_name(db, from, tr),
             args: vec![],
+            written: false,
         };
+    }
+    // `dyn Debug` / `dyn Display`: printed by its runtime class, like a generic value.
+    if let Some(tr) = ty.as_dyn_trait()
+        && matches!(tr.name(db).as_str(), "Debug" | "Display")
+        && tr.module(db).krate(db).origin(db).is_lang()
+    {
+        return Ty::Param("Object".into());
     }
     let args: Vec<Ty> = ty
         .type_arguments()
-        .map(|t| shared_cell(sema, from, &t).unwrap_or_else(|| convert(sema, from, &t)))
+        .map(|t| shared_cell(sema, from, &t, false).unwrap_or_else(|| convert(sema, from, &t)))
         .collect();
     let arg = |i: usize| Box::new(args.get(i).cloned().unwrap_or(Ty::Other("?".into())));
     if let Some(adt) = ty.as_adt() {
-        let module = adt.module(db);
+        // A type declared inside a function is hoisted to its file's class.
+        let module = adt.module(db).nearest_non_block_module(db);
         let krate = module.krate(db);
         let name = adt.name(db).as_str().to_string();
         if krate.origin(db).is_local() {
@@ -517,10 +650,20 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             } else {
                 format!("{}.{}", module_class_from(sema.db, from, module), class)
             };
-            let args = match adt {
-                Adt::Struct(_) | Adt::Enum(_) | Adt::Union(_) => args.clone(),
+            let args = crate::lower::iter_params::adt_args(db, adt, ty.type_arguments().collect())
+                .iter()
+                .flatten()
+                .map(|t| {
+                    shared_cell(sema, from, t, false).unwrap_or_else(|| convert(sema, from, t))
+                })
+                .collect();
+            let written = matches!(adt, ra_ap_hir::Adt::Enum(e) if is_written(e));
+            return Ty::Adt {
+                name,
+                java,
+                args,
+                written,
             };
-            return Ty::Adt { name, java, args };
         }
         if matches!(
             krate.origin(db),
@@ -559,7 +702,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                         t: arg(0),
                     };
                 }
-                "VecDeque" => return Ty::Deque(arg(0)),
+                "VecDeque" | "LinkedList" => return Ty::Deque(arg(0)),
                 "BinaryHeap" => return Ty::Heap(arg(0)),
                 // A `OnceCell` is an `Optional` written at most once.
                 "Option" | "OnceCell" => return Ty::Option(arg(0)),
@@ -587,13 +730,29 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                         name: java.to_string(),
                         java: java.to_string(),
                         args: vec![*arg(0)],
+                        written: false,
                     };
                 }
+                // Qualified: a program may well have its own `Condition`.
+                "Condvar" | "Barrier" => {
+                    let java = match name.as_str() {
+                        "Condvar" => crate::lower::std_map::sync::CONDITION,
+                        _ => crate::lower::std_map::sync::PHASER,
+                    };
+                    return Ty::Adt {
+                        name,
+                        java: java.to_string(),
+                        args: Vec::new(),
+                        written: false,
+                    };
+                }
+                "WaitTimeoutResult" | "BarrierWaitResult" => return Ty::Bool,
                 "Scope" => {
                     return Ty::Adt {
                         name: "Scope".into(),
                         java: "Scope".into(),
                         args: Vec::new(),
+                        written: false,
                     };
                 }
                 n if let Some(inner) = crate::ty::atomic_inner(n, args.first().cloned()) => {

@@ -1,6 +1,6 @@
 // Statements, blocks and statement-context control flow (if / loops / labeled blocks).
 
-use ra_ap_syntax::{AstNode, ast, ast::HasLoopBody, ast::HasName};
+use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasLoopBody, ast::HasName};
 
 use super::{Cx, LoopFrame, expr, macros, pat};
 use crate::jir::{Block, Expr, Stmt, StmtKind};
@@ -56,7 +56,12 @@ pub fn lower_stmt_list(cx: &mut Cx, list: &ast::StmtList, dest: &Dest, out: &mut
         let body: Vec<Stmt> = out.drain(at..).collect();
         let handler = names
             .iter()
-            .map(|n| Stmt::new(end_line, StmtKind::Expr(Expr::call(Expr::name(n), "drop", vec![]))))
+            .map(|n| {
+                Stmt::new(
+                    end_line,
+                    StmtKind::Expr(Expr::call(Expr::name(n), "drop", vec![])),
+                )
+            })
             .collect();
         let line = body.first().map_or(end_line, |s| s.line);
         out.push(Stmt::new(
@@ -139,6 +144,23 @@ fn hold_for_write_backs(cx: &mut Cx, v: Expr, ty: &Ty, line: u32, out: &mut Vec<
     ));
     out.append(&mut cx.write_backs);
     Expr::name(name)
+}
+
+// `f(&mut self.pos) + 1`: the call runs first, then its array is written back, then the rest.
+pub(super) fn with_write_backs(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
+    let saved = cx.write_back_call.replace(e.syntax().clone());
+    let outer = std::mem::take(&mut cx.write_backs);
+    let mut v = expr::lower_expr_inner(cx, e, out);
+    let (ty, line) = (cx.ty(e), cx.line(e.syntax()));
+    if ty.is_unit() && !cx.write_backs.is_empty() {
+        push_discard(out, line, v);
+        out.append(&mut cx.write_backs);
+        v = Expr::raw("null");
+    }
+    let v = hold_for_write_backs(cx, v, &ty, line, out);
+    cx.write_back_call = saved;
+    cx.write_backs = outer;
+    v
 }
 
 // `var` for a long generic type, when the initializer alone determines exactly that type. Boxed
@@ -285,9 +307,14 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
         }
         return;
     }
+    if super::std_map::sync::lower_wait_let(cx, l, out) {
+        return;
+    }
     let mut ty = match l.ty() {
-        Some(t) => cx.type_ref(&t),
-        None => cx.pat_ty(&p),
+        Some(t) if !matches!(&p, ast::Pat::IdentPat(ip) if super::slots::pat_is_slot(cx, ip)) => {
+            cx.type_ref(&t)
+        }
+        _ => cx.pat_ty(&p),
     };
     if let ast::Pat::IdentPat(ip) = &p
         && cx
@@ -368,13 +395,26 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
     // A `&mut str` / `&mut i32` from a call that is only read (`let s = c.encode_utf8(&mut b)`)
     // is a plain value.
     if let Some(inner) = super::std_map::ptr::ref_mut_pat(cx, ip)
+        && !matches!(ty, Ty::MutRef(_))
         && !l.initializer().is_some_and(|i| option_ref_init(cx, &i))
         && !(l.initializer().is_some_and(|i| expr::is_call_result(&i)) && !written_through(cx, ip))
     {
-        if lower_slot_let(cx, l, ip, &inner, out) {
+        if lower_slot_let(cx, l, ip, &inner, out)
+            || l.initializer()
+                .is_some_and(|init| super::slots::alias_let(cx, ip, &init, out))
+        {
             return;
         }
         lower_ref_let(cx, l, ip, &rust_name, &inner, out);
+        return;
+    }
+    // `let r = &mut self.d;` of a type parameter, in a function that writes through one.
+    if cx.generic_slots.get()
+        && ty.is_mut_reference()
+        && matches!(ty.strip_refs(), Ty::Param(_))
+        && l.initializer()
+            .is_some_and(|init| super::slots::alias_let(cx, ip, &init, out))
+    {
         return;
     }
     if cx.binding_needs_cell(ip, &ty) {
@@ -579,22 +619,42 @@ fn lower_slot_let(
     inner: &Ty,
     out: &mut Vec<Stmt>,
 ) -> bool {
-    use ast::HasArgList;
     if !super::is_mut_ref_cell_ty(inner) {
         return false;
     }
     let (Some(init), Some(local)) = (l.initializer(), cx.sema.to_def(ip)) else {
         return false;
     };
-    if list_slot_let(cx, &init, ip, out) {
-        return true;
+    let Some(slot) = slot_source(cx, &init, inner, out) else {
+        return false;
+    };
+    cx.elem_aliases.insert(local, slot);
+    true
+}
+
+// The element or map slot that `init` points at.
+pub(super) fn slot_source(
+    cx: &mut Cx,
+    init: &ast::Expr,
+    inner: &Ty,
+    out: &mut Vec<Stmt>,
+) -> Option<(String, String, super::ElemAliasKind)> {
+    use ast::HasArgList;
+    if let Some(slot) = list_slot(cx, init, out) {
+        return Some(slot);
+    }
+    if let Some(slot) = filled_option(cx, init, out) {
+        return Some(slot);
+    }
+    if let Some((map, key)) = super::entry::slot_let(cx, init, out) {
+        return Some((map, key, super::ElemAliasKind::Map));
     }
     // `m.get_mut(&k)?` / `m.get_mut(&k).ok_or(e)?`: the `?` check runs first, then the alias.
-    let (outer, call, checked) = match super::strip_parens(&init) {
+    let (outer, call, checked) = match super::strip_parens(init) {
         ast::Expr::TryExpr(t) => {
             let Some(ast::Expr::MethodCallExpr(e)) = t.expr().map(|e| super::strip_parens(&e))
             else {
-                return false;
+                return None;
             };
             match e.receiver().map(|r| super::strip_parens(&r)) {
                 Some(ast::Expr::MethodCallExpr(call))
@@ -612,11 +672,11 @@ fn lower_slot_let(
             let Some(ast::Expr::MethodCallExpr(call)) =
                 outer.receiver().map(|r| super::strip_parens(&r))
             else {
-                return false;
+                return None;
             };
             (Some(outer), call, false)
         }
-        _ => return false,
+        _ => return None,
     };
     let outer_name = outer
         .as_ref()
@@ -627,16 +687,16 @@ fn lower_slot_let(
         ("entry", "or_insert" | "or_default" | "or_insert_with") => Some(outer_name.as_str()),
         ("get_mut", "unwrap" | "expect") => None,
         ("get_mut", "") if checked => None,
-        _ => return false,
+        _ => return None,
     };
     let (Some(map_ast), Some(key_ast)) = (
         call.receiver(),
         call.arg_list().and_then(|a| a.args().next()),
     ) else {
-        return false;
+        return None;
     };
     if !matches!(cx.ty(&map_ast).strip_refs(), Ty::Map { .. }) {
-        return false;
+        return None;
     }
     let key_ast = match super::strip_parens(&key_ast) {
         ast::Expr::RefExpr(r) => r.expr().unwrap_or(key_ast),
@@ -646,9 +706,9 @@ fn lower_slot_let(
         .as_ref()
         .and_then(|o| o.arg_list())
         .and_then(|a| a.args().next());
-    let line = cx.line(l.syntax());
+    let line = cx.line(init.syntax());
     // Throws mode: `m.get_mut(&k).ok_or(e)?` is `if (!m.containsKey(k)) throw ..;`.
-    let missing = match super::strip_parens(&init) {
+    let missing = match super::strip_parens(init) {
         ast::Expr::TryExpr(t) if crate::mode::throws() => {
             match t.expr().map(|e| super::strip_parens(&e)) {
                 Some(ast::Expr::MethodCallExpr(e)) => {
@@ -665,7 +725,7 @@ fn lower_slot_let(
         _ => None,
     };
     if checked && missing.is_none() {
-        let check = expr::lower_expr(cx, &init, out);
+        let check = expr::lower_expr(cx, init, out);
         push_discard(out, line, check);
     }
     let map = super::pat::place(cx, &map_ast, out);
@@ -690,7 +750,7 @@ fn lower_slot_let(
     }
     let ensure = match fill {
         Some("or_insert") => {
-            let Some(v) = arg else { return false };
+            let Some(v) = arg else { return None };
             let v = expr::lower_expr_as(cx, &v, inner, out);
             Some(Expr::call(map.clone(), "putIfAbsent", vec![key.clone(), v]))
         }
@@ -710,33 +770,30 @@ fn lower_slot_let(
                     vec![key.clone(), f],
                 ))
             }
-            _ => return false,
+            _ => return None,
         },
         None => None,
     };
     if let Some(e) = ensure {
         out.push(Stmt::new(line, StmtKind::Expr(e)));
     }
-    cx.elem_aliases.insert(
-        local,
-        (render(&map), render(&key), super::ElemAliasKind::Map),
-    );
-    true
+    Some((render(&map), render(&key), super::ElemAliasKind::Map))
 }
 
 // `let q = v.last_mut().unwrap();`: the binding names the list slot, read with `get`, written with
 // `set` (a tuple field write rebuilds the tuple there).
-fn list_slot_let(cx: &mut Cx, init: &ast::Expr, ip: &ast::IdentPat, out: &mut Vec<Stmt>) -> bool {
+fn list_slot(
+    cx: &mut Cx,
+    init: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Option<(String, String, super::ElemAliasKind)> {
     use ast::HasArgList;
-    let Some(local) = cx.sema.to_def(ip) else {
-        return false;
-    };
     let ast::Expr::MethodCallExpr(outer) = super::strip_parens(init) else {
-        return false;
+        return None;
     };
     let Some(ast::Expr::MethodCallExpr(call)) = outer.receiver().map(|r| super::strip_parens(&r))
     else {
-        return false;
+        return None;
     };
     let name = super::iter::method_name(&call);
     if !matches!(
@@ -744,13 +801,13 @@ fn list_slot_let(cx: &mut Cx, init: &ast::Expr, ip: &ast::IdentPat, out: &mut Ve
         "unwrap" | "expect"
     ) || !matches!(name.as_str(), "first_mut" | "last_mut" | "get_mut")
     {
-        return false;
+        return None;
     }
     let Some(list_ast) = call.receiver() else {
-        return false;
+        return None;
     };
     if !matches!(cx.ty(&list_ast).strip_refs(), Ty::Vec(_)) {
-        return false;
+        return None;
     }
     let line = cx.line(init.syntax());
     let list = super::pat::place(cx, &list_ast, out);
@@ -777,14 +834,30 @@ fn list_slot_let(cx: &mut Cx, init: &ast::Expr, ip: &ast::IdentPat, out: &mut Ve
             Some(i) if matches!(cx.ty(&i).strip_refs(), Ty::Int(_)) => {
                 super::pat::place(cx, &i, out)
             }
-            _ => return false,
+            _ => return None,
         },
     };
-    cx.elem_aliases.insert(
-        local,
-        (render(&list), render(&index), super::ElemAliasKind::List),
-    );
-    true
+    Some((render(&list), render(&index), super::ElemAliasKind::List))
+}
+
+// The patterns `scrut` is matched against (`if let Some(n) = o`, `match o { .. }`).
+pub(super) fn matched_pats(parent: &SyntaxNode, scrut: &SyntaxNode) -> Vec<ast::Pat> {
+    if let Some(l) = ast::LetExpr::cast(parent.clone()) {
+        return l.pat().into_iter().collect();
+    }
+    if let Some(l) = ast::LetStmt::cast(parent.clone()) {
+        return l
+            .pat()
+            .filter(|p| !matches!(p, ast::Pat::IdentPat(_)))
+            .into_iter()
+            .collect();
+    }
+    ast::MatchExpr::cast(parent.clone())
+        .filter(|m| m.expr().is_some_and(|e| e.syntax() == scrut))
+        .and_then(|m| m.match_arm_list())
+        .into_iter()
+        .flat_map(|l| l.arms().filter_map(|a| a.pat()))
+        .collect()
 }
 
 // Whether a `&mut` binding may write through: assigned through, given a mutating method, or
@@ -824,6 +897,16 @@ pub(super) fn written_through(cx: &Cx, ip: &ast::IdentPat) -> bool {
         if ast::ArgList::can_cast(parent.kind()) {
             return true;
         }
+        if matched_pats(&parent, pe.syntax()).iter().any(|p| {
+            p.syntax()
+                .descendants()
+                .filter_map(ast::IdentPat::cast)
+                .any(|ip| {
+                    super::std_map::ptr::ref_mut_pat(cx, &ip).is_some() && written_through(cx, &ip)
+                })
+        }) {
+            return true;
+        }
         // `w.1 += 5`: a field write rebuilds the value in the slot.
         let place = pe
             .syntax()
@@ -841,15 +924,16 @@ pub(super) fn written_through(cx: &Cx, ip: &ast::IdentPat) -> bool {
         {
             return true;
         }
-        if let Some(p) = ast::PrefixExpr::cast(parent.clone())
-            && p.op_kind() == Some(ast::UnaryOp::Deref)
-            && p.syntax()
-                .parent()
-                .and_then(ast::BinExpr::cast)
-                .is_some_and(|b| {
-                    matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
-                        && b.lhs().is_some_and(|l| l.syntax() == p.syntax())
-                })
+        // `*n = 1`, `**n = 1`
+        let derefs = parent.ancestors().take_while(|n| {
+            ast::PrefixExpr::cast(n.clone())
+                .is_some_and(|p| p.op_kind() == Some(ast::UnaryOp::Deref))
+        });
+        if let Some(p) = derefs.last()
+            && p.parent().and_then(ast::BinExpr::cast).is_some_and(|b| {
+                matches!(b.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+                    && b.lhs().is_some_and(|l| *l.syntax() == p)
+            })
         {
             return true;
         }
@@ -963,6 +1047,7 @@ fn formatter_fn_type(ty: &Ty) -> Option<String> {
         name: "Formatter".into(),
         java: "StringBuilder".into(),
         args: vec![],
+        written: false,
     };
     let mut saw = false;
     let params: Vec<Ty> = params
@@ -980,6 +1065,7 @@ fn formatter_fn_type(ty: &Ty) -> Option<String> {
             name: "Void".into(),
             java: "Void".into(),
             args: vec![],
+            written: false,
         },
         t => t.clone(),
     };
@@ -1051,9 +1137,8 @@ pub fn lower_to_dest(cx: &mut Cx, e: &ast::Expr, dest: &Dest, out: &mut Vec<Stmt
     }
     match e {
         ast::Expr::BlockExpr(b) => {
-            if b.unsafe_token().is_some() || b.async_token().is_some() || b.const_token().is_some()
-            {
-                let u = cx.unsupported(b.syntax(), "unsafe/async/const block");
+            if b.unsafe_token().is_some() || b.async_token().is_some() {
+                let u = cx.unsupported(b.syntax(), "unsafe/async block");
                 out.push(Stmt::new(line, StmtKind::Expr(u)));
                 return;
             }
@@ -1452,4 +1537,38 @@ fn lower_while(cx: &mut Cx, w: &ast::WhileExpr, out: &mut Vec<Stmt>) {
             },
         ));
     }
+}
+
+// `o.get_or_insert(v)` / `o.as_mut().unwrap()`: the value inside `o`, once it is filled.
+fn filled_option(
+    cx: &mut Cx,
+    init: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Option<(String, String, super::ElemAliasKind)> {
+    let ast::Expr::MethodCallExpr(m) = super::strip_parens(init) else {
+        return None;
+    };
+    let name = super::iter::method_name(&m);
+    let recv = super::strip_parens(&m.receiver()?);
+    let (o, fills) = match (name.as_str(), &recv) {
+        ("get_or_insert" | "get_or_insert_with" | "get_or_insert_default" | "insert", _) => {
+            (recv, true)
+        }
+        ("unwrap" | "expect", ast::Expr::MethodCallExpr(inner))
+            if super::iter::method_name(inner) == "as_mut" =>
+        {
+            (inner.receiver()?, false)
+        }
+        _ => return None,
+    };
+    let holds_cell =
+        matches!(cx.ty(&o).strip_refs(), Ty::Option(t) if super::is_mut_ref_cell_ty(t));
+    if !holds_cell || !expr::stable_place(&o) {
+        return None;
+    }
+    if fills {
+        let _ = expr::lower_expr_inner(cx, init, out);
+    }
+    let (list, at, kind) = super::slots::place_alias(cx, &o)?;
+    Some((list, at, super::ElemAliasKind::Some(Box::new(kind))))
 }

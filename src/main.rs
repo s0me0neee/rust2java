@@ -125,6 +125,21 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
     // A crate that is one source file becomes one Java file with everything in it.
     let single =
         |unit: &frontend::Unit| units.iter().filter(|u| u.package == unit.package).count() == 1;
+    // `mod util` in both a program and its library: one file would replace the other.
+    for (i, unit) in units.iter().enumerate() {
+        let same = |u: &&frontend::Unit| {
+            u.package == unit.package && u.class_name.eq_ignore_ascii_case(&unit.class_name)
+        };
+        if let Some(other) = units[..i].iter().find(same) {
+            bail!(
+                "{} and {} both become {}/{}.java",
+                other.path.display(),
+                unit.path.display(),
+                unit.package,
+                unit.class_name
+            );
+        }
+    }
     let out_dir = match target {
         Target::Dir(dir) => dir,
         _ if !units.iter().all(single) => bail!(
@@ -142,10 +157,26 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         Target::Stdout if args.run => Some(tempfile::tempdir()?),
         _ => None,
     };
-    for unit in &units {
+    let mut known = lower::Learned::default();
+    let all = loop {
+        frontend::set_written_enums(&known.enums);
+        let all: Vec<lower::Lowered> = units
+            .iter()
+            .map(|unit| {
+                tuples::enable(args.simple && single(unit));
+                lower::lower_unit(&sema, unit, single(unit), &known)
+            })
+            .collect();
+        // Functions that copy a `T` get a parameter for it, which their callers must then have.
+        let before = known.clone();
+        all.iter().for_each(|l| known.add(&l.learned));
+        if known == before {
+            break all;
+        }
+    };
+    let mut printed = Vec::new();
+    for (unit, mut lowered) in units.iter().zip(all) {
         let single = single(unit);
-        tuples::enable(args.simple && single);
-        let mut lowered = lower::lower_unit(&sema, unit);
         for d in &lowered.diags {
             eprintln!(
                 "error: {}:{}:{}: {}",
@@ -176,20 +207,58 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         }
         let (mut java, report) = emit::print_file(
             &lowered.file,
-            lowered.comments,
+            std::mem::take(&mut lowered.comments),
             &lowered.trailer,
             lowered.last_line,
         );
+        if lowered.thread_file && names_threads(&java) {
+            let import = format!("import static {}.ThreadHelpers.*;", unit.package);
+            java = java.replacen(
+                "import java.util.*;",
+                &format!("import java.util.*; {import}"),
+                1,
+            );
+        }
         if lowered.needs_result && single {
             java.push_str(&embedded_result());
         }
+        if single {
+            for t in &lowered.shared_types {
+                let sep = if t.head.starts_with('@') { ' ' } else { '\n' };
+                java.push_str(&format!("\n{}{sep}{}\n", t.head, t.decl));
+            }
+        }
+        printed.push((unit, single, lowered, java, report));
+    }
+    // After every file is printed: the cleanup must know what the crate's other files call.
+    for i in 0..printed.len() {
+        let elsewhere: Vec<String> = if args.simple {
+            let package = &printed[i].0.package;
+            printed
+                .iter()
+                .enumerate()
+                .filter(|(j, p)| *j != i && p.0.package == *package)
+                .flat_map(|(_, p)| p.3.split(|c: char| !c.is_alphanumeric() && c != '_'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let own_classes: Vec<String> = printed
+            .iter()
+            .filter(|p| p.0.package == printed[i].0.package)
+            .map(|p| p.0.class_name.clone())
+            .collect();
+        let (unit, single, lowered, java, report) = &printed[i];
+        let (single, mut java) = (*single, java.clone());
         if args.simple {
             let blank = |l: usize| lowered.blank_lines.contains(&(l as u32));
             if lowered.diags.is_empty() {
-                java = javafmt::drop_unused(&java);
+                java = javafmt::drop_unused(&java, &elsewhere);
             }
             match javafmt::relayout(&java, &blank, &lowered.hints) {
-                Some(j) => java = javafmt::explicit_imports(&j),
+                Some(j) => java = javafmt::explicit_imports(&j, &own_classes),
                 None if lowered.diags.is_empty() => {
                     let (l, c) = javafmt::first_error(&java).unwrap_or_default();
                     eprintln!(
@@ -235,6 +304,30 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
                 RESULT_JAVA.replace("PACKAGE", &unit.package),
             )?;
         }
+        if lowered.thread_file {
+            std::fs::write(
+                dir.join("ThreadHelpers.java"),
+                format!(
+                    "package {};\n\nimport java.util.*;\nimport java.util.function.*;\nimport java.util.stream.*;\n\nfinal class ThreadHelpers {{\n{}}}\n",
+                    unit.package,
+                    lower::std_map::sync::THREAD_HELPERS
+                ),
+            )?;
+        }
+        if !single {
+            for t in &lowered.shared_types {
+                let imports = if t.decl.starts_with("record") {
+                    "import java.util.function.*;\n\n"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "package {};\n\n{imports}{}\npublic {}\n",
+                    unit.package, t.head, t.decl
+                );
+                std::fs::write(dir.join(format!("{}.java", t.name)), text)?;
+            }
+        }
         std::fs::write(&java_path, java)?;
         if !args.quiet && scratch.is_none() {
             let shown = java_path.strip_prefix(".").unwrap_or(&java_path);
@@ -265,6 +358,14 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn names_threads(java: &str) -> bool {
+    java.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| {
+            w.starts_with("thr_")
+                || matches!(w, "GIL" | "JoinHandle" | "Sender" | "Receiver" | "Scope")
+        })
 }
 
 // `Result`/`Ok`/`Err` as package-private types after the program's class.

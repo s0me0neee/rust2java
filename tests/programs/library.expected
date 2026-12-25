@@ -1,0 +1,5 @@
+hello x 7
+hello y
+Pt { x: 10, y: 2 } Pt { x: 1, y: 2 } false
+Some(Pt { x: 10, y: 2 }) Pt { x: 0, y: 2 }
+24 3

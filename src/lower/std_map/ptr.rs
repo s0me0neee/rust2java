@@ -7,7 +7,7 @@ use ra_ap_syntax::{
 };
 
 use super::*;
-use crate::lower::{calls, is_cell_value_ty, strip_parens};
+use crate::lower::{calls, is_array_cell_ty, is_cell_value_ty, strip_parens};
 
 // ---- representation --------------------------------------------------------------------------
 
@@ -45,13 +45,17 @@ fn is_lock_owner(owner: &str) -> bool {
 }
 
 fn is_atomic_owner(owner: &str) -> bool {
-    owner == "Atomic" || (owner.starts_with("Atomic") && crate::ty::atomic_inner(owner, None).is_some())
+    owner == "Atomic"
+        || (owner.starts_with("Atomic") && crate::ty::atomic_inner(owner, None).is_some())
 }
 
 // The cell behind a guard binding of a number (`let g = c.borrow_mut()`, `m.lock().unwrap()`):
 // the binding must alias the array, or writes through it would change a copy.
 pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
-    let ty = cx.sema.type_of_pat(&ast::Pat::IdentPat(ip.clone()))?.original;
+    let ty = cx
+        .sema
+        .type_of_pat(&ast::Pat::IdentPat(ip.clone()))?
+        .original;
     let guard = ty.as_adt()?.name(cx.db);
     if !matches!(
         guard.as_str(),
@@ -59,6 +63,11 @@ pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(as
     ) {
         return None;
     }
+    lock_source(cx, init)
+}
+
+// The cell a `.lock().unwrap()` / `.borrow_mut()` expression opens, if it holds a number.
+pub(super) fn lock_source(cx: &Cx, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
     let mut call = match strip_parens(init) {
         ast::Expr::MethodCallExpr(m) => m,
         _ => return None,
@@ -82,11 +91,16 @@ pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(as
 
 // `m.lock()` / `rw.read()`: the guard is the contents, and the `LockResult` is never an `Err`.
 pub(crate) fn is_lock_call(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
+    if super::sync::wait_call(cx, &ast::Expr::MethodCallExpr(m.clone())).is_some() {
+        return true;
+    }
     matches!(
         method_name(m).as_str(),
         "lock" | "read" | "write" | "into_inner" | "get_mut"
     ) && m.receiver().is_some_and(|r| {
-        cx.sema.type_of_expr(&r).is_some_and(|t| lock_like(cx, &t.original))
+        cx.sema
+            .type_of_expr(&r)
+            .is_some_and(|t| lock_like(cx, &t.original))
     })
 }
 
@@ -94,7 +108,9 @@ fn lock_like(cx: &Cx, ty: &ra_ap_hir::Type<'_>) -> bool {
     let mut t = ty.clone();
     loop {
         if t.is_reference() {
-            let Some((inner, _)) = t.as_reference() else { return false };
+            let Some((inner, _)) = t.as_reference() else {
+                return false;
+            };
             t = inner;
             continue;
         }
@@ -104,7 +120,9 @@ fn lock_like(cx: &Cx, ty: &ra_ap_hir::Type<'_>) -> bool {
             "Mutex" | "RwLock" => return true,
             _ => return false,
         }
-        let Some(next) = t.type_arguments().next() else { return false };
+        let Some(next) = t.type_arguments().next() else {
+            return false;
+        };
         t = next;
     }
 }
@@ -113,7 +131,17 @@ fn lock_like(cx: &Cx, ty: &ra_ap_hir::Type<'_>) -> bool {
 // locals, parameters, returns and `Rc`-shared values, but not bare `Cell` fields (plain Java fields).
 pub fn array_cell<'db>(cx: &Cx<'_, 'db>, ty: &ra_ap_hir::Type<'db>) -> Option<Ty> {
     let (inner, _) = wrapper(cx, ty)?;
-    is_cell_value_ty(&inner).then_some(inner)
+    is_array_cell_ty(&inner).then_some(inner)
+}
+
+// `t.0`: a cell in a tuple is an array even when nothing shares it (Java tuples can't change).
+fn tuple_field_of(cx: &Cx, e: &ast::Expr) -> bool {
+    match strip_parens(e) {
+        ast::Expr::FieldExpr(f) => f
+            .expr()
+            .is_some_and(|b| matches!(cx.ty(&b).strip_refs(), Ty::Tuple(_))),
+        _ => false,
+    }
 }
 
 // The array behind an expression, if its Java value is a cell array.
@@ -121,7 +149,7 @@ pub fn is_array(cx: &Cx, e: &ast::Expr) -> Option<Ty> {
     let t = cx.sema.type_of_expr(e)?.original.clone();
     if matches!(strip_parens(e), ast::Expr::FieldExpr(_)) {
         let (inner, shared) = wrapper(cx, &t)?;
-        return (shared && is_cell_value_ty(&inner)).then_some(inner);
+        return ((shared || tuple_field_of(cx, e)) && is_array_cell_ty(&inner)).then_some(inner);
     }
     array_cell(cx, &t)
 }
@@ -286,7 +314,7 @@ pub fn bare_cell_field(cx: &Cx, e: &ast::Expr) -> bool {
     let Some((inner, shared)) = wrapper(cx, &t.original.clone()) else {
         return false;
     };
-    !shared && is_cell_value_ty(&inner)
+    !shared && !tuple_field_of(cx, e) && is_array_cell_ty(&inner)
 }
 
 // Debug/Display of a `Cell`/`RefCell` value itself (`Cell { value: 5 }` in Rust).
@@ -339,15 +367,6 @@ fn plain_slot(node: &SyntaxNode) -> bool {
     }
 }
 
-// Java's standard functional interfaces support at most two arguments.
-pub fn note_fn(cx: &mut Cx, node: &SyntaxNode, ty: &Ty) {
-    if let Ty::Fn { params, .. } = ty.strip_refs()
-        && params.len() > 2
-    {
-        cx.unsupported(node, "functional values with more than two arguments");
-    }
-}
-
 // ---- the hook for free functions (`Cell::new`, `Rc::clone`, ...) -----------------------------
 
 pub(super) fn fn_call(
@@ -377,12 +396,10 @@ pub(super) fn fn_call(
             let a = args.first()?;
             let v = expr::lower_expr(cx, a, out);
             let inner = cx.ty(a);
-            if is_cell_value_ty(&inner) && !plain_slot(c.syntax()) {
-                return Some(Expr::raw(format!(
-                    "new {}[]{{{}}}",
-                    inner.java(),
-                    render(&v)
-                )));
+            if is_array_cell_ty(&inner) && !plain_slot(c.syntax()) {
+                let java = inner.java();
+                let raw = java.split('<').next().unwrap_or(&java);
+                return Some(Expr::raw(format!("new {raw}[]{{{}}}", render(&v))));
             }
             Some(v)
         }
@@ -401,6 +418,84 @@ pub(super) fn fn_call(
         _ if !args.is_empty() => lower_cell_op(cx, c.syntax(), key, &args[0], &args[1..], out),
         _ => None,
     }
+}
+
+// `x` in `*Rc::make_mut(&mut x) op= v`, when `x` holds a value Java replaces rather than changes.
+pub(crate) fn make_mut_place(cx: &Cx, lhs: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::PrefixExpr(p) = strip_parens(lhs) else {
+        return None;
+    };
+    let ast::Expr::CallExpr(c) = strip_parens(&p.expr()?) else {
+        return None;
+    };
+    if !matches!(local_key(cx, &c).as_str(), "Rc::make_mut" | "Arc::make_mut") {
+        return None;
+    }
+    let ast::Expr::RefExpr(r) = first_arg(&c)? else {
+        return None;
+    };
+    let place = r.expr()?;
+    crate::lower::is_mut_ref_cell_ty(cx.ty(&place).strip_refs()).then_some(place)
+}
+
+// `Rc::try_unwrap(x).unwrap_or_else(|x| (*x).clone())`: a clone is right either way.
+pub(super) fn unwrap_or_cloned(
+    cx: &mut Cx,
+    m: &ast::MethodCallExpr,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
+    if method_name(m) != "unwrap_or_else" {
+        return None;
+    }
+    let ast::Expr::CallExpr(c) = strip_parens(&m.receiver()?) else {
+        return None;
+    };
+    if !matches!(
+        local_key(cx, &c).as_str(),
+        "Rc::try_unwrap" | "Arc::try_unwrap"
+    ) {
+        return None;
+    }
+    let ast::Expr::ClosureExpr(f) = arg_asts(m).into_iter().next()? else {
+        return None;
+    };
+    let ast::Pat::IdentPat(param) = f.param_list()?.params().next()?.pat()? else {
+        return None;
+    };
+    let param = cx.sema.to_def(&param)?;
+    let ast::Expr::MethodCallExpr(clone) = strip_parens(&f.body()?) else {
+        return None;
+    };
+    let mut from = strip_parens(&clone.receiver()?);
+    while let ast::Expr::PrefixExpr(p) = &from {
+        from = strip_parens(&p.expr()?);
+    }
+    if method_name(&clone) != "clone" || cx.local_of_path(&from) != Some(param) {
+        return None;
+    }
+    let x = first_arg(&c)?;
+    let ty = cx.ty(&x);
+    let v = expr::lower_expr(cx, &x, out);
+    Some(clone_expr(v, &ty))
+}
+
+pub(super) fn is_try_unwrap(cx: &Cx, c: &ast::CallExpr) -> bool {
+    matches!(
+        local_key(cx, c).as_str(),
+        "Rc::try_unwrap" | "Arc::try_unwrap"
+    )
+}
+
+// The method called on `node`'s value.
+fn consumer(node: &SyntaxNode) -> Option<ast::MethodCallExpr> {
+    let mut parent = node.parent()?;
+    while ast::ParenExpr::can_cast(parent.kind()) {
+        parent = parent.parent()?;
+    }
+    ast::MethodCallExpr::cast(parent).filter(|m| {
+        m.receiver()
+            .is_some_and(|r| r.syntax().text_range().contains_range(node.text_range()))
+    })
 }
 
 fn lower_rc(
@@ -452,6 +547,66 @@ fn lower_rc(
             }
         }
         "downgrade" | "upgrade" => cx.unsupported(node, "`Weak` pointers"),
+        // Java can't tell the last handle from the others, so only code that insists it holds the
+        // last one (`.unwrap()`) can be kept: its value is the contents.
+        "try_unwrap" | "into_inner" | "get_mut" if !args.is_empty() => {
+            let v = expr::lower_expr(cx, &mem::ref_inner(&args[0]), out);
+            let next = consumer(node);
+            let insists =
+                |m: &ast::MethodCallExpr| matches!(method_name(m).as_str(), "unwrap" | "expect");
+            match next {
+                Some(m) if insists(&m) => match name {
+                    "try_unwrap" => v,
+                    _ => Expr::call(Expr::raw("Optional"), "of", vec![v]),
+                },
+                Some(m)
+                    if method_name(&m) == "ok"
+                        && consumer(m.syntax()).is_some_and(|m| insists(&m)) =>
+                {
+                    cx.needs_result = true;
+                    Expr::New {
+                        ty: "Ok<>".into(),
+                        args: vec![v],
+                    }
+                }
+                _ => cx.unsupported(
+                    node,
+                    &format!("`{key}` whose failure is handled: Java has no reference counts"),
+                ),
+            }
+        }
+        // Moved out if it was the last handle, cloned otherwise: a clone is right either way.
+        "unwrap_or_clone" if args.len() == 1 => {
+            let ty = cx.ty(&args[0]);
+            let v = expr::lower_expr(cx, &args[0], out);
+            clone_expr(v, &ty)
+        }
+        // Rust copies the contents unless this is the only handle; without counts, always copy.
+        "make_mut" if args.len() == 1 => {
+            let place = match strip_parens(&args[0]) {
+                ast::Expr::RefExpr(r) if r.mut_token().is_some() => r.expr(),
+                _ => None,
+            };
+            let Some(place) = place.filter(|p| {
+                matches!(
+                    strip_parens(p),
+                    ast::Expr::PathExpr(_) | ast::Expr::FieldExpr(_)
+                )
+            }) else {
+                return cx.unsupported(node, "`Rc::make_mut` of anything but a variable or field");
+            };
+            if is_array(cx, &place).is_some() {
+                return cx.unsupported(node, "`Rc::make_mut` of a cell");
+            }
+            let ty = cx.ty(&place);
+            let v = expr::lower_expr(cx, &place, out);
+            if !crate::lower::is_mut_ref_cell_ty(ty.strip_refs()) {
+                let copy = clone_expr(v.clone(), &ty);
+                let assign = expr::place_assign(cx, &place, "=", copy, out);
+                out.push(Stmt::new(line, StmtKind::Expr(assign)));
+            }
+            v
+        }
         "get_mut" | "make_mut" | "try_unwrap" | "into_raw" | "from_raw" | "as_ptr" | "alloc" => {
             cx.unsupported(node, &format!("`{key}`"))
         }
@@ -613,9 +768,7 @@ fn lower_local_key_with(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt
         Some(ast::Expr::ClosureExpr(c)) => c,
         _ => return cx.unsupported(m.syntax(), "`LocalKey::with` without a closure literal"),
     };
-    if cx.lambda_depth > 0 {
-        return cx.unsupported(m.syntax(), "`LocalKey::with` inside a closure");
-    }
+    cx.hoist_in_lambda = true;
     let (Some(recv), Some(pat), Some(body)) = (
         m.receiver(),
         closure
@@ -680,7 +833,7 @@ fn stable_place(e: &ast::Expr) -> bool {
 pub fn shared_object(cx: &Cx, e: &ast::Expr) -> bool {
     cx.sema.type_of_expr(e).is_some_and(|t| {
         wrapper(cx, &t.original.clone())
-            .is_some_and(|(inner, shared)| shared && !is_cell_value_ty(&inner))
+            .is_some_and(|(inner, shared)| shared && !is_array_cell_ty(&inner))
     })
 }
 
@@ -698,6 +851,7 @@ fn lower_cell_op(
     if matches!(name, "set" | "replace" | "replace_with" | "take" | "swap")
         && shared_object(cx, recv)
     {
+        crate::lower::slots::note_shared_write(cx, recv);
         return Some(cx.unsupported(node, "replacing a shared object-backed cell"));
     }
     if matches!(

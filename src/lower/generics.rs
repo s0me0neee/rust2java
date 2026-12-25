@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 
 use ra_ap_hir::{AsAssocItem, Function, ModuleDef, PathResolution};
-use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasArgList, ast::HasGenericParams, ast::HasName};
+use ra_ap_syntax::{
+    AstNode, SyntaxNode, ast, ast::HasArgList, ast::HasGenericParams, ast::HasName,
+};
 
 use super::Cx;
 use crate::jir::Expr;
@@ -19,18 +21,29 @@ pub enum Need {
     Default,
     Parse,
     Witness,
+    // `U::scale()`: the impl's associated function, passed as a method reference.
+    Static(Function),
+    // `N` of `<const N: usize>`.
+    Const,
+    // `x.clone()` for a `T` that is an object the crate changes in place.
+    Clone,
 }
 
-pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
-    let fns: Vec<(Function, ast::Fn)> = root
-        .descendants()
+pub fn analyze(cx: &mut Cx, roots: &[SyntaxNode]) {
+    let fns: Vec<(Function, ast::Fn)> = roots
+        .iter()
+        .flat_map(|r| r.descendants())
         .filter_map(ast::Fn::cast)
         .filter_map(|f| Some((cx.sema.to_def(&f)?, f)))
         .collect();
+    cx.carried = super::lengths::carried(cx, &fns);
     // `T::default()` / `parse::<T>()` where `T` is the function's own type parameter.
     let mut need: HashMap<Function, Vec<(String, Need)>> = HashMap::new();
     for (def, f) in &fns {
         let params = type_params(f);
+        if fixed_signature(f) {
+            continue;
+        }
         let found = default_params(cx, &params, f)
             .into_iter()
             .map(|n| (n, Need::Default))
@@ -43,6 +56,13 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                 witness_params(cx, &params, f)
                     .into_iter()
                     .map(|n| (n, Need::Witness)),
+            )
+            .chain(static_params(cx, &params, f))
+            .chain(
+                super::lengths::read_params(cx, &params, f)
+                    .into_iter()
+                    .filter(|n| super::lengths::source(cx, f, n).is_none())
+                    .map(|n| (n, Need::Const)),
             );
         for n in found {
             let slot = need.entry(*def).or_default();
@@ -55,6 +75,9 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     loop {
         let mut changed = false;
         for (def, f) in &fns {
+            if fixed_signature(f) {
+                continue;
+            }
             let mine = type_params(f);
             let Some(body) = f.body() else { continue };
             for (callee, arg_tys, ret, node) in calls(cx, body.syntax()) {
@@ -64,7 +87,9 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                 let subst = substitute(cx, callee, &arg_tys, &ret);
                 for (name, kind) in theirs {
                     // A witness's type is often named only by a turbofish (`tag::<C>()`).
-                    let to = if kind == Need::Witness {
+                    let to = if kind == Need::Const {
+                        super::lengths::passed_param(cx, &node, callee, &name)
+                    } else if matches!(kind, Need::Witness | Need::Static(_)) {
                         call_subst(cx, &node, &name)
                             .and_then(|t| t.as_type_param(cx.db))
                             .map(|tp| tp.name(cx.db).as_str().to_string())
@@ -79,6 +104,7 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                     };
                     if !mine.contains(&to)
                         || (kind == Need::Witness && witness_source(cx, f, &to).is_some())
+                        || (kind == Need::Const && super::lengths::source(cx, f, &to).is_some())
                     {
                         continue;
                     }
@@ -97,8 +123,17 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     cx.supplier_fns = need;
 }
 
+// A method of a trait or trait impl can't take extra parameters: Java overrides it by signature.
+pub(super) fn fixed_signature(f: &ast::Fn) -> bool {
+    f.param_list().is_some_and(|l| l.self_param().is_some())
+        && f.syntax().ancestors().any(|a| {
+            ast::Trait::can_cast(a.kind())
+                || ast::Impl::cast(a).is_some_and(|i| i.trait_().is_some())
+        })
+}
+
 // The type parameters of a function, from its own list and its `impl`/`trait` block.
-fn type_params(f: &ast::Fn) -> Vec<String> {
+pub(super) fn type_params(f: &ast::Fn) -> Vec<String> {
     let mut out: Vec<String> = f
         .generic_param_list()
         .into_iter()
@@ -194,6 +229,102 @@ fn witness_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<String> {
     out
 }
 
+// `U::scale` for a `U` in `params`: the trait's associated functions the body names.
+fn static_params(cx: &Cx, params: &[String], f: &ast::Fn) -> Vec<(String, Need)> {
+    let Some(body) = f.body() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for path in cx
+        .expanded_descendants(body.syntax())
+        .into_iter()
+        .filter_map(ast::Path::cast)
+    {
+        let Some((tp, func)) = trait_static_param(cx, &path) else {
+            continue;
+        };
+        let need = (tp, Need::Static(func));
+        if params.contains(&need.0)
+            && static_fn_ty(cx, func, &need.0).is_some()
+            && !out.contains(&need)
+        {
+            out.push(need);
+        }
+    }
+    out
+}
+
+// `U::scale` where `scale` is a crate trait's function without `self`: `U` and the function.
+fn trait_static_param(cx: &Cx, path: &ast::Path) -> Option<(String, Function)> {
+    let PathResolution::Def(ModuleDef::Function(func)) = cx.sema.resolve_path(path)? else {
+        return None;
+    };
+    let ra_ap_hir::AssocItemContainer::Trait(tr) = func.as_assoc_item(cx.db)?.container(cx.db)
+    else {
+        return None;
+    };
+    if func.self_param(cx.db).is_some() || !tr.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
+        return None;
+    }
+    match cx.sema.resolve_path(&path.qualifier()?)? {
+        PathResolution::TypeParam(tp) if tp.name(cx.db).as_str() != "Self" => {
+            Some((tp.name(cx.db).as_str().to_string(), func))
+        }
+        _ => None,
+    }
+}
+
+// The functional type of `U::func`, with the trait's `Self` as `U`.
+pub(super) fn static_fn_ty(cx: &Cx, func: Function, u: &str) -> Option<Ty> {
+    let params: Vec<Ty> = func
+        .assoc_fn_params(cx.db)
+        .iter()
+        .map(|p| self_as(&cx.convert(p.ty()), u))
+        .collect();
+    let ret = self_as(&cx.convert(&func.ret_type(cx.db)), u);
+    let ty = Ty::Fn {
+        params,
+        ret: Box::new(ret),
+    };
+    ty.is_nameable().then_some(ty)
+}
+
+fn self_as(ty: &Ty, u: &str) -> Ty {
+    ty.map_params(&|p| (p == "Self").then(|| Ty::Param(u.to_string())))
+}
+
+// The parameter holding `U::scale` at `path`, with its functional type.
+pub(crate) fn static_supplier(cx: &Cx, path: &ast::Path) -> Option<(Expr, Ty)> {
+    let (u, func) = trait_static_param(cx, path)?;
+    let java = cx.suppliers.get(&(u.clone(), Need::Static(func)))?;
+    Some((Expr::raw(java.clone()), static_fn_ty(cx, func, &u)?))
+}
+
+// `Feet::scale` for the type a call instantiates `name` to.
+fn static_arg(cx: &Cx, node: &SyntaxNode, name: &str, func: Function) -> Option<Expr> {
+    let ty = call_subst(cx, node, name)?;
+    if let Some(tp) = ty.as_type_param(cx.db) {
+        let key = (tp.name(cx.db).as_str().to_string(), Need::Static(func));
+        return cx.suppliers.get(&key).map(|j| Expr::raw(j.clone()));
+    }
+    let ra_ap_hir::AssocItemContainer::Trait(tr) = func.as_assoc_item(cx.db)?.container(cx.db)
+    else {
+        return None;
+    };
+    let method = super::escape_keyword(func.name(cx.db).as_str());
+    let adt = ty
+        .as_adt()
+        .filter(|a| a.module(cx.db).krate(cx.db).origin(cx.db).is_local());
+    let owner = match adt {
+        Some(adt) => super::items::adt_java_name(cx, adt),
+        None => {
+            let (owner, method) = super::items::foreign_impl_class_for(cx, tr, &ty, func)?;
+            return Some(Expr::raw(format!("{owner}::{method}")));
+        }
+    };
+    Some(Expr::raw(format!("{owner}::{method}")))
+}
+
 // `U::NAME` where `NAME` is a trait's associated const: the type parameter `U`.
 pub(super) fn trait_const_param(cx: &Cx, path: &ast::Path) -> Option<ra_ap_hir::TypeParam> {
     let PathResolution::Def(ModuleDef::Const(c)) = cx.sema.resolve_path(path)? else {
@@ -213,13 +344,18 @@ pub(super) fn phantom_param(cx: &Cx, pe: &ast::PathExpr) -> Option<ra_ap_hir::Ty
     phantom_arg(cx, pe)?.as_type_param(cx.db)
 }
 
-pub(super) fn phantom_arg<'db>(cx: &Cx<'_, 'db>, pe: &ast::PathExpr) -> Option<ra_ap_hir::Type<'db>> {
+pub(super) fn phantom_arg<'db>(
+    cx: &Cx<'_, 'db>,
+    pe: &ast::PathExpr,
+) -> Option<ra_ap_hir::Type<'db>> {
     let ty = cx
         .sema
         .type_of_expr(&ast::Expr::PathExpr(pe.clone()))?
         .original;
     let adt = ty.as_adt()?;
-    if adt.name(cx.db).as_str() != "PhantomData" || adt.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
+    if adt.name(cx.db).as_str() != "PhantomData"
+        || adt.module(cx.db).krate(cx.db).origin(cx.db).is_local()
+    {
         return None;
     }
     ty.type_arguments().next()
@@ -286,7 +422,11 @@ fn phantom_field(cx: &Cx, ty: &ra_ap_hir::Type<'_>, p: &str) -> Option<String> {
     let own: Vec<String> = s
         .ty(db)
         .type_arguments()
-        .map(|t| t.as_type_param(db).map(|tp| tp.name(db).as_str().to_string()).unwrap_or_default())
+        .map(|t| {
+            t.as_type_param(db)
+                .map(|tp| tp.name(db).as_str().to_string())
+                .unwrap_or_default()
+        })
         .collect();
     let args: Vec<_> = ty.type_arguments().collect();
     for field in s.fields(db) {
@@ -295,7 +435,11 @@ fn phantom_field(cx: &Cx, ty: &ra_ap_hir::Type<'_>, p: &str) -> Option<String> {
         if adt.name(db).as_str() != "PhantomData" {
             continue;
         }
-        let Some(inner) = fty.type_arguments().next().and_then(|t| t.as_type_param(db)) else {
+        let Some(inner) = fty
+            .type_arguments()
+            .next()
+            .and_then(|t| t.as_type_param(db))
+        else {
             continue;
         };
         let Some(i) = own.iter().position(|o| o == inner.name(db).as_str()) else {
@@ -336,7 +480,11 @@ fn call_witness(cx: &Cx, node: &SyntaxNode, name: &str) -> Option<Expr> {
 }
 
 // What the call at `node` instantiates the callee's type parameter `name` to.
-fn call_subst<'db>(cx: &Cx<'_, 'db>, node: &SyntaxNode, name: &str) -> Option<ra_ap_hir::Type<'db>> {
+fn call_subst<'db>(
+    cx: &Cx<'_, 'db>,
+    node: &SyntaxNode,
+    name: &str,
+) -> Option<ra_ap_hir::Type<'db>> {
     let subst = if let Some(m) = ast::MethodCallExpr::cast(node.clone()) {
         cx.sema.resolve_method_call_fallback(&m)?.1?
     } else {
@@ -351,6 +499,35 @@ fn call_subst<'db>(cx: &Cx<'_, 'db>, node: &SyntaxNode, name: &str) -> Option<ra
         .into_iter()
         .find(|(n, _)| n.as_str() == name)
         .map(|(_, ty)| ty)
+}
+
+// The type arguments of a call to one of `fns`.
+pub(super) fn call_types<'db>(
+    cx: &Cx<'_, 'db>,
+    node: &SyntaxNode,
+    fns: &std::collections::HashSet<Function>,
+) -> Vec<ra_ap_hir::Type<'db>> {
+    let resolved = if let Some(m) = ast::MethodCallExpr::cast(node.clone()) {
+        cx.sema
+            .resolve_method_call_fallback(&m)
+            .and_then(|(f, subst)| Some((f.left()?, subst?)))
+    } else {
+        ast::CallExpr::cast(node.clone())
+            .and_then(|c| match c.expr()? {
+                ast::Expr::PathExpr(p) => cx.sema.resolve_path_with_subst(&p.path()?),
+                _ => None,
+            })
+            .and_then(|(res, subst)| match res {
+                PathResolution::Def(ra_ap_hir::ModuleDef::Function(f)) => Some((f, subst?)),
+                _ => None,
+            })
+    };
+    match resolved {
+        Some((f, subst)) if fns.contains(&f) => {
+            subst.types(cx.db).into_iter().map(|(_, t)| t).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 // A concrete type's witness: a unit struct's singleton.
@@ -419,7 +596,12 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty, SyntaxNode)>
                 .arg_list()
                 .map(|a| a.args().map(|x| cx.ty(&x)).collect())
                 .unwrap_or_default();
-            out.push((f, tys, cx.ty(&ast::Expr::CallExpr(c.clone())), c.syntax().clone()));
+            out.push((
+                f,
+                tys,
+                cx.ty(&ast::Expr::CallExpr(c.clone())),
+                c.syntax().clone(),
+            ));
         } else if let Some(m) = ast::MethodCallExpr::cast(n) {
             let Some(f) = cx.sema.resolve_method_call(&m) else {
                 continue;
@@ -430,7 +612,12 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty, SyntaxNode)>
                     .map(|a| a.args().map(|x| cx.ty(&x)).collect::<Vec<_>>())
                     .unwrap_or_default(),
             );
-            out.push((f, tys, cx.ty(&ast::Expr::MethodCallExpr(m.clone())), m.syntax().clone()));
+            out.push((
+                f,
+                tys,
+                cx.ty(&ast::Expr::MethodCallExpr(m.clone())),
+                m.syntax().clone(),
+            ));
         }
     }
     out
@@ -477,8 +664,17 @@ fn unify(pattern: &Ty, actual: &Ty, out: &mut HashMap<String, Ty>) {
 }
 
 // A supplier literal for a concrete type, as the extra argument at a call site.
-pub(super) fn default_supplier(ty: &Ty) -> Option<String> {
+pub(super) fn default_supplier(cx: &mut Cx, ty: &Ty) -> Option<String> {
     Some(match ty.strip_refs() {
+        Ty::Adt { java, args, .. } if args.is_empty() => format!("{java}::default_"),
+        Ty::Option(_) => "Optional::empty".to_string(),
+        Ty::Vec(_) | Ty::Map { .. } | Ty::Set { .. } | Ty::Deque(_) | Ty::Tuple(_) => {
+            let v = super::items::default_value(cx, ty);
+            match v.strip_prefix("new ").and_then(|v| v.strip_suffix("<>()")) {
+                Some(class) => format!("{class}::new"),
+                None => format!("() -> {v}"),
+            }
+        }
         // The literal must box to the parameter's own class: `Long`, not `Integer`.
         Ty::Int(i) => match i.java() {
             "long" => "() -> 0L".to_string(),
@@ -509,6 +705,27 @@ pub(super) fn supplier_args(
     let subst = substitute(cx, f, arg_tys, ret);
     let mut out = Vec::new();
     for (name, need) in names {
+        if need == Need::Const {
+            match super::lengths::argument_expr(cx, node, f, &name) {
+                Some(e) => out.push(e),
+                None => {
+                    cx.unsupported(
+                        node,
+                        &format!("the value of const generic `{name}` at this call"),
+                    );
+                }
+            }
+            continue;
+        }
+        if need == Need::Clone {
+            match call_subst(cx, node, &name) {
+                Some(t) => out.push(super::copies::copier_for(cx, &t)),
+                None => {
+                    cx.unsupported(node, &format!("`{name}` to copy at this call"));
+                }
+            }
+            continue;
+        }
         if need == Need::Witness {
             match call_witness(cx, node, &name) {
                 Some(e) => out.push(e),
@@ -521,9 +738,22 @@ pub(super) fn supplier_args(
             }
             continue;
         }
+        if let Need::Static(func) = need {
+            match static_arg(cx, node, &name, func) {
+                Some(e) => out.push(e),
+                None => {
+                    let shown = func.name(cx.db).as_str().to_string();
+                    cx.unsupported(
+                        node,
+                        &format!("`{name}::{shown}` for the type this call uses"),
+                    );
+                }
+            }
+            continue;
+        }
         let java = match subst.get(&name).map(|t| t.strip_refs().clone()) {
             Some(Ty::Param(p)) => cx.suppliers.get(&(p, need)).map(|j| Expr::raw(j.clone())),
-            Some(t) if need == Need::Default => default_supplier(&t).map(Expr::raw),
+            Some(t) if need == Need::Default => default_supplier(cx, &t).map(Expr::raw),
             Some(t) => super::std_map::text::parser_arg(cx, &t, node),
             None => None,
         };

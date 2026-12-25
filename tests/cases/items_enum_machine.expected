@@ -1,0 +1,18 @@
+["opening", "retry", "retry", "open", "sent", "sent", "failed", "failed", "failed"]
+Closed
+Closed Closed
+Closed Closed
+false false false true Open(Session { id: 3, sent: [] })
+false
+[Failed("f"), Open(Session { id: 4, sent: [] })] Open(Session { id: 4, sent: [1] })
+Some(Opening { tries: 2 })
+Some(Opening { tries: 13 })
+(Opening { tries: 1 }, 7) Failed("b")
+(Failed("x"), 7) Open(Session { id: 5, sent: [1] }) Failed("x")
+Opening { tries: 2 }
+Open(Session { id: 3, sent: [] })
+Failed("q") Closed
+Opening { tries: 1 }
+Opening { tries: 1 } Opening { tries: 1 }
+Failed("f") Closed
+[Closed, Closed]

@@ -1,0 +1,22 @@
+P { x: 1 } [P { x: 1 }]
+B(2) [B(2)]
+A [A]
+X [X]
+"s" ["s"]
+'c' ['c']
+1.0 [1.0]
+["a"] [["a"]]
+(1, "b") [(1, "b")]
+Some("z") [Some("z")]
+P { x: 2 }
+"q"
+[P { x: 3 }]
+P { x: 1 };Y;2.5;"k";
+W { v: P { x: 4 }, list: [P { x: 5 }], o: Some(P { x: 6 }) }
+W { v: "t", list: ["u"], o: None }
+Some(P { x: 7 }) Some("w")
+W { v: 1.0, list: [2.0], o: Some(3.0) } W {
+    v: X,
+    list: [],
+    o: None,
+}

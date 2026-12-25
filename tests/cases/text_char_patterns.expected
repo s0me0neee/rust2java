@@ -1,0 +1,20 @@
+Some(("k=v", "x=y end")) Some(("k=v;x=y", "end"))
+Some(1) Some(7)
+k$v$x$y end .=.;.=. ...
+false true
+Some("=v;x=y end") None
+["k", "v", "x", "y end"]
+hi ..a
+c "x/\n"
+["c", "b", "a"]
+["n", "", "tw"]
+["3", "1,2"]
+["", "b", "a"]
+1
+["l", "", "l2"]
+(2, Some(1), ["a", "b", ""])
+true Some(("a", "c")) abc
+[(1, ","), (3, ";")]
+[",", ";"]
+Some(("b", "a"))
+Some(("d", "c"))

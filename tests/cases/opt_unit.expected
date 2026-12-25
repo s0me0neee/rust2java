@@ -1,0 +1,11 @@
+Some(()) None
+true
+true
+ok
+unit
+both
+none
+Err("bad")
+Some(7)
+got 4
+true

@@ -1,0 +1,11 @@
+Green
+Red
+Run { n: 0 }
+Run { n: 1 }
+Run { n: 2 }
+Done("ok")
+[Run { n: 0 }, Run { n: 2 }]
+[Idle, Idle]
+Done("set")
+[Idle, Done("set")]
+Done("set")

@@ -397,7 +397,10 @@ fn printf_conv(
     // Java reads a width of 0 as the `0` flag, so a runtime 0 leaves the width out.
     segs.extend(width.map(|w| match &w {
         _ if crate::emit::render_expr(&w).parse::<u32>().is_ok() => w,
-        _ => Expr::raw(format!("({0} == 0 ? \"\" : {0})", crate::emit::render_expr(&w))),
+        _ => Expr::raw(format!(
+            "({0} == 0 ? \"\" : {0})",
+            crate::emit::render_expr(&w)
+        )),
     }));
     if let Some(p) = precision {
         segs.push(Expr::str_lit("."));
@@ -861,6 +864,7 @@ fn count_expr(
 fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
     let mut found = None;
     let mut item = None;
+    let mut length = None;
     if let Some(scope) = cx.sema.scope(node) {
         scope.process_all_names(&mut |n, def| {
             if n.as_str() != name {
@@ -876,9 +880,20 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
                 ScopeDef::ModuleDef(d @ ModuleDef::Static(s)) if item.is_none() => {
                     item = Some((d, s.ty(cx.db)));
                 }
+                ScopeDef::GenericParam(ra_ap_hir::GenericParam::ConstParam(c)) => {
+                    length = Some(c.ty(cx.db));
+                }
                 _ => {}
             }
         });
+    }
+    if found.is_none()
+        && let Some(t) = length
+    {
+        return match super::lengths::value(cx, name) {
+            Some(e) => (e, cx.convert(&t)),
+            None => (super::lengths::unknown(cx, node, name), cx.convert(&t)),
+        };
     }
     if found.is_none()
         && let Some((def, t)) = item
@@ -1532,7 +1547,9 @@ pub fn debug_supported(ty: &Ty) -> bool {
         | Ty::Param(_)
         | Ty::Adt { .. } => true,
         Ty::Other(_) => std_error_name(ty).is_some() || super::expr::is_duration(ty),
-        Ty::Vec(t) | Ty::Set { t, .. } | Ty::Deque(t) | Ty::Option(t) => debug_supported(t),
+        Ty::Vec(t) | Ty::Set { t, .. } | Ty::Deque(t) | Ty::Option(t) | Ty::MutRef(t) => {
+            debug_supported(t)
+        }
         Ty::Map { k, v, .. } => debug_supported(k) && debug_supported(v),
         // A std error payload (e.g. `ParseIntError`) has no Rust-shaped Debug; print its text.
         Ty::Result(k, v) => debug_supported(k) && (debug_supported(v) || is_unmapped(v)),
@@ -1709,7 +1726,7 @@ fn lambda(cx: &mut Cx, name: String, body: Expr) -> Expr {
 // The `map` step for a sequence element: a method reference reads best when the element's Debug
 // text is just Java's `toString` or the user type's generated `debug()`.
 fn debug_mapper(cx: &mut Cx, ty: &Ty) -> Expr {
-    if debug_is_to_string(ty) {
+    if debug_is_to_string(ty) || super::items::debug_via_to_string(cx, ty) {
         return Expr::raw("String::valueOf");
     }
     if let Ty::Adt { java, args, .. } = ty.strip_refs()
@@ -1864,6 +1881,7 @@ pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
             super::std_map::io::duration_helpers(cx);
             Expr::static_call("dur_debug", vec![v])
         }
+        Ty::MutRef(t) => debug(cx, Expr::call(v, "get", vec![]), t),
         Ty::Unit => Expr::str_lit("()"),
         Ty::Str => debug_quote(cx, v, '"'),
         Ty::Char => debug_quote(cx, v, '\''),

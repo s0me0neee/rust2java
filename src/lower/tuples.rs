@@ -53,6 +53,35 @@ const RESERVED_FIELDS: &[&str] = &[
     "wait",
 ];
 
+// The tuples a call passes to a generic `&[(K, V)]`, which takes `Map.Entry`s.
+fn generic_pairs(cx: &Cx, call: &ast::Expr) -> Vec<Vec<Ty>> {
+    use ra_ap_syntax::ast::HasArgList;
+    let args = match call {
+        ast::Expr::CallExpr(c) => c.arg_list(),
+        ast::Expr::MethodCallExpr(m) => m.arg_list(),
+        _ => None,
+    };
+    let (Some(args), Some(f)) = (args, called_fn(cx, call)) else {
+        return Vec::new();
+    };
+    if !super::calls::is_local_fn(cx, f) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let params = f.assoc_fn_params(cx.db);
+    let skip = usize::from(f.self_param(cx.db).is_some());
+    for (p, a) in params.iter().skip(skip).zip(args.args()) {
+        let mut generic = false;
+        walk(&cx.convert(p.ty()), &mut |ts| {
+            generic |= ts.iter().any(has_param)
+        });
+        if generic {
+            walk(&cx.ty(&a), &mut |ts| out.push(ts.to_vec()));
+        }
+    }
+    out
+}
+
 pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     let nodes = cx.expanded_descendants(root);
     let mut order: Vec<Vec<Ty>> = Vec::new();
@@ -82,6 +111,9 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                 && has_param(&cx.convert(&f.ret_type(cx.db)))
             {
                 excluded.extend(produced(&t));
+            }
+            for ts in generic_pairs(cx, &e) {
+                excluded.insert(key(&ts));
             }
             if let ast::Expr::MethodCallExpr(m) = &e {
                 let name = super::iter::method_name(m);
@@ -144,7 +176,9 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
         let name = ast::Struct::cast(item.clone())
             .and_then(|s| s.name())
             .or_else(|| ast::Enum::cast(item.clone()).and_then(|e| e.name()))
-            .or_else(|| ast::Trait::cast(item.clone()).and_then(|t| t.name()));
+            .or_else(|| ast::Trait::cast(item.clone()).and_then(|t| t.name()))
+            // Inside its enum, a variant's name hides the record's.
+            .or_else(|| ast::Variant::cast(item.clone()).and_then(|v| v.name()));
         if let Some(n) = name {
             taken.insert(n.text().to_string());
         }

@@ -1427,9 +1427,10 @@ fn is_field(n: Node) -> bool {
 }
 
 // Generated methods a person wouldn't write unless something calls them.
-const GENERATED: [&str; 8] = [
+const GENERATED: [&str; 9] = [
     "debug",
     "clone",
+    "default_",
     "partial_cmp",
     "debug_str",
     "debug_float",
@@ -1440,8 +1441,13 @@ const GENERATED: [&str; 8] = [
 
 // Drops generated methods (and the embedded `Result` type's methods) that nothing calls. Removed
 // text is blanked to spaces so line numbers, which `relayout` maps to Rust lines, stay put.
-pub fn drop_unused(src: &str) -> String {
-    let mut text = drop_unused_records(src);
+// Names in `elsewhere` (the crate's other files) count as called.
+pub fn drop_unused(src: &str, elsewhere: &[String]) -> String {
+    let mut text = if elsewhere.is_empty() {
+        drop_unused_records(src)
+    } else {
+        src.to_string()
+    };
     loop {
         let Some(masked) = mask_qualified_calls(&text) else {
             return text;
@@ -1455,6 +1461,7 @@ pub fn drop_unused(src: &str) -> String {
         let mut calls = Vec::new();
         let mut decls = Vec::new();
         collect_calls(tree.root_node(), &masked, None, &mut calls, &mut decls);
+        calls.extend(elsewhere.iter().map(|n| (n.clone(), None)));
         let called = live_names(&calls);
         let dead: Vec<(usize, usize)> = decls
             .into_iter()
@@ -1618,7 +1625,8 @@ impl<'t> Ancestors<'t> for Node<'t> {
 }
 
 // Replaces wildcard imports with the used classes, and drops unused single imports.
-pub fn explicit_imports(src: &str) -> String {
+// `own`: the package's other classes, which hide a same-named class of `java.io.*`.
+pub fn explicit_imports(src: &str, own: &[String]) -> String {
     // Masking happens after the imports, so their byte offsets are the same in `src`.
     let Some(masked) = mask_qualified_calls(src) else {
         return src.to_string();
@@ -1655,7 +1663,10 @@ pub fn explicit_imports(src: &str) -> String {
             Some(pkg) => match package_classes(pkg) {
                 Some(classes) => {
                     for class in classes {
-                        if used.contains(*class) && !declared.contains(*class) {
+                        if used.contains(*class)
+                            && !declared.contains(*class)
+                            && !own.iter().any(|o| o == class)
+                        {
                             imports.insert(format!("{pkg}.{class}"));
                         }
                     }
@@ -1922,7 +1933,7 @@ mod tests {
     fn imports_become_explicit() {
         let src = "import java.io.*;\nimport java.util.*;\nimport java.util.regex.Pattern;\n\nclass Main { List<Map.Entry<String, Integer>> x = new ArrayList<>(); BufferedReader r; }\n";
         assert_eq!(
-            explicit_imports(src),
+            explicit_imports(src, &[]),
             "import java.io.BufferedReader;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\n\nclass Main { List<Map.Entry<String, Integer>> x = new ArrayList<>(); BufferedReader r; }\n"
         );
     }

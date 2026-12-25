@@ -1,0 +1,9 @@
+Some(42)
+true
+Some(42)
+Some(6)
+List { v: ["abc"] }
+Some(3)
+Some(()) List { v: [""] }
+102
+[1, 9]

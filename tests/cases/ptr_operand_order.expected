@@ -1,0 +1,8 @@
+Some(5)
+Some((1, 6))
+Some([2, 7, 3])
+Some(-5)
+Some(true)
+5 10 6
+Some(611)
+None

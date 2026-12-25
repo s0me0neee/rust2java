@@ -12,6 +12,28 @@ pub(super) fn fn_call(
     ret: &Ty,
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
+    if key == "array::from_fn" {
+        let e = ast::Expr::CallExpr(c.clone());
+        let known = cx.sema.type_of_expr(&e)?.original.as_array(cx.db);
+        let n = match known {
+            Some((_, n)) => Expr::raw(n.to_string()),
+            None => crate::lower::lengths::array_len(cx, &e)?,
+        };
+        let f = expr::call_args(cx, c, out).into_iter().next()?;
+        let Ty::Vec(elem) = ret.strip_refs() else {
+            return None;
+        };
+        let to_obj = match crate::lower::iter::map_witness(elem, &f) {
+            Some(t) => format!("<{t}>mapToObj"),
+            None => "mapToObj".to_string(),
+        };
+        let range = Expr::call(Expr::raw("IntStream"), "range", vec![Expr::raw("0"), n]);
+        return Some(Expr::call(
+            Expr::call(range, &to_obj, vec![f]),
+            "collect",
+            vec![Expr::raw("Collectors.toCollection(ArrayList::new)")],
+        ));
+    }
     if matches!(key, "HashMap::from" | "BTreeMap::from") {
         let src = expr::call_args(cx, c, out).into_iter().next()?;
         return Some(ordered_from(cx, src, ret));
@@ -60,9 +82,7 @@ pub(super) fn fn_call(
         if key == "BinaryHeap::new" {
             return Some(heap);
         }
-        if cx.lambda_depth > 0 {
-            return Some(cx.unsupported(c.syntax(), "tuple heap construction inside a closure"));
-        }
+        cx.hoist_in_lambda = true;
         let src = expr::call_args(cx, c, out).into_iter().next()?;
         let name = push_local(cx, cx.line(c.syntax()), ret.java(), Some(heap), out, "heap");
         out.push(Stmt::new(
@@ -263,7 +283,9 @@ pub(crate) fn type_comparator(cx: &mut Cx, t: &ast::Type, ty: &Ty) -> Option<Str
 // `T` of a written `Name<T>` type.
 pub(crate) fn generic_arg(t: &ast::Type, name: &str) -> Option<ast::Type> {
     use ra_ap_syntax::ast::HasGenericArgs;
-    let ast::Type::PathType(p) = t else { return None };
+    let ast::Type::PathType(p) = t else {
+        return None;
+    };
     let seg = p.path()?.segment()?;
     if seg.name_ref()?.text() != name {
         return None;
@@ -282,7 +304,9 @@ pub(crate) fn reversed_comparator(cmp: Option<String>) -> String {
             c.trim_end_matches(".reversed()").to_string()
         }
         Some(c) if unwrap_call(&c, "Collections.reverseOrder(").is_some() => {
-            unwrap_call(&c, "Collections.reverseOrder(").unwrap_or_default().to_string()
+            unwrap_call(&c, "Collections.reverseOrder(")
+                .unwrap_or_default()
+                .to_string()
         }
         Some(c) if c.starts_with("Comparator.") => format!("{c}.reversed()"),
         Some(c) => format!("Collections.reverseOrder({c})"),
@@ -329,38 +353,20 @@ pub(crate) fn clone_list(cx: &mut Cx, value: Expr, elem: &Ty) -> Expr {
     }
 }
 
-// `v.clone()` / `v.to_vec()`: struct elements are mutable Java objects, so each is cloned too.
-fn clone_elems(cx: &mut Cx, m: &ast::MethodCallExpr, recv: Expr, elem: &Ty) -> Expr {
-    let struct_elems = m
-        .receiver()
-        .and_then(|r| cx.sema.type_of_expr(&r))
-        .map(|t| t.original.strip_references())
-        .and_then(|t| match t.as_array(cx.db) {
-            Some((e, _)) => Some(e),
-            None => t.as_slice().or_else(|| t.type_arguments().next()),
-        })
-        .and_then(|e| match e.as_adt() {
-            Some(ra_ap_hir::Adt::Struct(st)) => Some(st),
-            _ => None,
-        })
-        .is_some_and(|st| st.module(cx.db).krate(cx.db).origin(cx.db).is_local());
-    if !struct_elems {
-        return clone_list(cx, recv, elem);
-    }
-    lambda_params!(cx; item);
-    let copied = Expr::call(
-        Expr::call(recv, "stream", vec![]),
-        "map",
-        vec![Expr::Lambda {
-            params: vec![item.clone()],
-            body: LambdaBody::Expr(Box::new(Expr::call(Expr::name(item), "clone", vec![]))),
-        }],
-    );
-    Expr::call(
-        copied,
-        "collect",
-        vec![Expr::raw("Collectors.toCollection(ArrayList::new)")],
-    )
+// Whether `*dq.back_mut().unwrap() = v` replaces the element itself.
+fn is_replaced(m: &ast::MethodCallExpr) -> bool {
+    m.syntax()
+        .ancestors()
+        .skip(1)
+        .take_while(|n| !ast::Stmt::can_cast(n.kind()))
+        .any(|n| ast::PrefixExpr::cast(n).is_some_and(|p| p.op_kind() == Some(ast::UnaryOp::Deref)))
+}
+
+// The hir type of the elements `m`'s receiver holds.
+fn elem_type<'db>(cx: &Cx<'_, 'db>, m: &ast::MethodCallExpr) -> Option<ra_ap_hir::Type<'db>> {
+    let t = cx.sema.type_of_expr(&m.receiver()?)?;
+    let t = t.adjusted().strip_references();
+    crate::lower::copies::element(cx, &t)
 }
 
 // Hook for std methods, before the receiver is lowered (`key` like `RefCell::borrow`).
@@ -409,9 +415,7 @@ pub(super) fn method(
         if !matches!(name.as_str(), "sort" | "sort_unstable" | "reverse") {
             return Some(cx.unsupported(m.syntax(), "operation on a contiguous deque slice"));
         }
-        if cx.lambda_depth > 0 {
-            return Some(cx.unsupported(m.syntax(), "contiguous deque slice inside a closure"));
-        }
+        cx.hoist_in_lambda = true;
         let line = cx.line(m.syntax());
         let deque_ty = cx.ty(&deque_ast);
         let deque = expr::lower_expr(cx, &deque_ast, out);
@@ -464,9 +468,7 @@ pub(super) fn method(
         return None;
     };
     if key.rsplit("::").next()? == "extend" {
-        if cx.lambda_depth > 0 {
-            return Some(cx.unsupported(m.syntax(), "map extend inside a closure"));
-        }
+        cx.hoist_in_lambda = true;
         let source_ast = m.arg_list()?.args().next()?;
         let source_ty = cx.ty(&source_ast);
         let recv = expr::lower_expr(cx, &m.receiver()?, out);
@@ -563,9 +565,7 @@ fn mutable_vec_predicate(
     key: &str,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if cx.lambda_depth > 0 {
-        return cx.unsupported(m.syntax(), "mutable vector predicate inside a closure");
-    }
+    cx.hoist_in_lambda = true;
     let Some(ast::Expr::ClosureExpr(closure)) = m.arg_list().and_then(|a| a.args().next()) else {
         return cx.unsupported(m.syntax(), "mutable vector predicate without a closure");
     };
@@ -1505,9 +1505,7 @@ pub(super) fn lower_vec_method(
             )))
         }
         "binary_search_by" | "binary_search_by_key" | "partition_point" => {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), &format!("{name} inside a closure")));
-            }
+            cx.hoist_in_lambda = true;
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let (f, key) = match name {
                 "binary_search_by_key" => {
@@ -1529,9 +1527,7 @@ pub(super) fn lower_vec_method(
             ))
         }
         "binary_search" => {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), "binary_search inside a closure"));
-            }
+            cx.hoist_in_lambda = true;
             cx.needs_result = true;
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let key = simple(cx, b0, elem, line, out);
@@ -1574,7 +1570,17 @@ pub(super) fn lower_vec_method(
                 },
             ))
         }
-        "extend_from_slice" => Some(Expr::call(recv, "addAll", vec![b0])),
+        "extend_from_slice" => {
+            let added = match elem_type(cx, m) {
+                Some(t) if crate::lower::copies::fresh(cx, &t) => {
+                    let items = Expr::call(b0, "stream", vec![]);
+                    let copies = crate::lower::copies::map_each(cx, items, &t, true);
+                    Expr::call(copies, "toList", vec![])
+                }
+                _ => b0,
+            };
+            Some(Expr::call(recv, "addAll", vec![added]))
+        }
         // `dst[a..b].copy_from_slice(src)`: the receiver is already a write-through subList view.
         "copy_from_slice" | "clone_from_slice" => {
             Some(Expr::call(Expr::raw("Collections"), "copy", vec![recv, b0]))
@@ -1648,6 +1654,35 @@ pub(super) fn lower_vec_method(
                 format!(
                     "if ({n} < {v}.size()) {v}.subList({n}, {v}.size()).clear(); else {v}.addAll(Collections.nCopies({n} - {v}.size(), {}));",
                     render(&b1)
+                ),
+            );
+            Some(Expr::raw("null"))
+        }
+        // Every added element is its own copy of the value.
+        "resize"
+            if m.syntax()
+                .parent()
+                .is_some_and(|p| ast::ExprStmt::can_cast(p.kind())) =>
+        {
+            cx.hoist_in_lambda = true;
+            let t = elem_type(cx, m)?;
+            let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
+            let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let value = push_local(
+                cx,
+                line,
+                crate::lower::stmt::decl_type(elem),
+                Some(b1),
+                out,
+                "fill",
+            );
+            let copy = crate::lower::copies::copy_part(cx, Expr::name(value), &t);
+            let (v, n, copy) = (render(&recv), render(&n), render(&copy));
+            push_raw(
+                out,
+                line,
+                format!(
+                    "while ({v}.size() > {n}) {v}.removeLast(); while ({v}.size() < {n}) {v}.add({copy});"
                 ),
             );
             Some(Expr::raw("null"))
@@ -2062,13 +2097,21 @@ pub(super) fn lower_vec_method(
                 ret,
             ))
         }
-        "to_vec" | "to_owned" => Some(clone_elems(cx, m, recv, elem)),
-        "concat" if matches!(elem.strip_refs(), Ty::Vec(t) if super::super::is_cell_value_ty(t)) => {
+        "to_vec" | "to_owned" => Some(clone_list(cx, recv, elem)),
+        "concat" if matches!(elem.strip_refs(), Ty::Vec(_)) => {
             let flat = Expr::call(
                 Expr::call(recv, "stream", vec![]),
                 "flatMap",
                 vec![Expr::raw("Collection::stream")],
             );
+            let inner = elem_type(cx, m)
+                .and_then(|t| crate::lower::copies::element(cx, &t.strip_references()));
+            let flat = match inner {
+                Some(t) if crate::lower::copies::fresh(cx, &t) => {
+                    crate::lower::copies::map_each(cx, flat, &t, false)
+                }
+                _ => flat,
+            };
             Some(Expr::call(
                 flat,
                 "collect",
@@ -2076,9 +2119,7 @@ pub(super) fn lower_vec_method(
             ))
         }
         "rotate_left" | "rotate_right" => {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), "slice rotation inside a closure"));
-            }
+            cx.hoist_in_lambda = true;
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
             let (v, n) = (render(&recv), render(&n));
@@ -2099,31 +2140,29 @@ pub(super) fn lower_vec_method(
         "fill" if super::super::is_cell_value_ty(elem) => {
             Some(Expr::call(Expr::raw("Collections"), "fill", vec![recv, b0]))
         }
-        "fill" if matches!(elem.strip_refs(), Ty::Vec(inner) if super::super::is_cell_value_ty(inner)) =>
-        {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), "slice fill inside a closure"));
+        "fill" => {
+            let t = elem_type(cx, m)?;
+            if !crate::lower::copies::fresh(cx, &t) {
+                return Some(Expr::call(Expr::raw("Collections"), "fill", vec![recv, b0]));
             }
-            let list = push_local(
+            cx.hoist_in_lambda = true;
+            let value = push_local(
                 cx,
                 line,
-                Ty::Vec(Box::new(elem.clone())).java(),
-                Some(recv),
+                crate::lower::stmt::decl_type(elem),
+                Some(b0),
                 out,
-                "list",
+                "fill",
             );
-            let value = push_local(cx, line, elem.java(), Some(b0), out, "fill");
-            let index = cx.fresh("index");
-            push_raw(
-                out,
-                line,
-                format!(
-                    "for (int {index} = 0; {index} < {list}.size(); {index}++) {list}.set({index}, new ArrayList<>({value}));"
-                ),
-            );
-            Some(Expr::raw("null"))
+            lambda_params!(cx; old);
+            let copy = crate::lower::copies::copy(cx, Expr::name(value), &t);
+            let f = Expr::Lambda {
+                params: vec![old],
+                body: LambdaBody::Expr(Box::new(copy)),
+            };
+            Some(Expr::call(recv, "replaceAll", vec![f]))
         }
-        "clone" => Some(clone_elems(cx, m, recv, elem)),
+        "clone" => Some(clone_list(cx, recv, elem)),
         "as_slice" | "as_mut" | "as_mut_slice" | "into_boxed_slice" | "each_ref" | "each_mut" => {
             Some(recv)
         }
@@ -2237,7 +2276,11 @@ pub(super) fn lower_map_method(
         }
         // `a.append(&mut b)` moves every entry and leaves `b` empty.
         "append" => {
-            let ty = Ty::Map { ordered, k: Box::new(_k.clone()), v: Box::new(_v.clone()) };
+            let ty = Ty::Map {
+                ordered,
+                k: Box::new(_k.clone()),
+                v: Box::new(_v.clone()),
+            };
             let a = render(&simple(cx, recv, &ty, line, out));
             let b = render(&simple(cx, b0, &ty, line, out));
             push_raw(out, line, format!("{a}.putAll({b}); {b}.clear();"));
@@ -2278,7 +2321,6 @@ pub(super) fn lower_map_method(
 
 pub(super) fn lower_set_method(
     cx: &mut Cx,
-    m: &ast::MethodCallExpr,
     _recv_ast: &ast::Expr,
     recv: Expr,
     ordered: bool,
@@ -2300,12 +2342,7 @@ pub(super) fn lower_set_method(
             | "is_subset"
             | "is_superset"
     ) {
-        if cx.lambda_depth > 0 && (!matches!(recv, Expr::Name(_)) || !matches!(b0, Expr::Name(_))) {
-            return Some(cx.unsupported(
-                m.syntax(),
-                "set algebra with temporary operands inside a closure",
-            ));
-        }
+        cx.hoist_in_lambda |= !matches!((&recv, &b0), (Expr::Name(_), Expr::Name(_)));
         let ty = Ty::Set {
             ordered,
             t: Box::new(elem.clone()),
@@ -2321,7 +2358,10 @@ pub(super) fn lower_set_method(
         "is_empty" => Some(Expr::call(recv, "isEmpty", vec![])),
         "clear" => Some(Expr::call(recv, "clear", vec![])),
         "append" => {
-            let ty = Ty::Set { ordered, t: Box::new(elem.clone()) };
+            let ty = Ty::Set {
+                ordered,
+                t: Box::new(elem.clone()),
+            };
             let a = render(&simple(cx, recv, &ty, line, out));
             let b = render(&simple(cx, b0, &ty, line, out));
             push_raw(out, line, format!("{a}.addAll({b}); {b}.clear();"));
@@ -2452,7 +2492,7 @@ pub(super) fn lower_deque_method(
     m: &ast::MethodCallExpr,
     _recv_ast: &ast::Expr,
     recv: Expr,
-    _elem: &Ty,
+    elem: &Ty,
     args: Vec<Expr>,
     name: &str,
     ret: &Ty,
@@ -2475,6 +2515,18 @@ pub(super) fn lower_deque_method(
         "pop_back" => Some(opt_nullable("pollLast")),
         "front" => Some(opt_nullable("peekFirst")),
         "back" => Some(opt_nullable("peekLast")),
+        // Writing through `&mut` reaches an object; a number would have to be put back.
+        "front_mut" | "back_mut"
+            if !is_replaced(m)
+                && (matches!(elem.strip_refs(), Ty::Adt { .. })
+                    || crate::lower::values::kind(elem.strip_refs()).is_some()) =>
+        {
+            Some(opt_nullable(if name == "front_mut" {
+                "peekFirst"
+            } else {
+                "peekLast"
+            }))
+        }
         "len" => Some(Expr::call(recv, "size", vec![])),
         "is_empty" => Some(Expr::call(recv, "isEmpty", vec![])),
         "clear" => Some(Expr::call(recv, "clear", vec![])),
@@ -2499,13 +2551,11 @@ pub(super) fn lower_deque_method(
         "retain" => Some(Expr::call(recv, "removeIf", vec![negate_lambda(b0)])),
         // ArrayDeque has no rotate: move n elements from one end to the other.
         "rotate_left" | "rotate_right" => {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), "deque rotation inside a closure"));
-            }
+            cx.hoist_in_lambda = true;
             let d = render(&simple(
                 cx,
                 recv,
-                &Ty::Deque(Box::new(_elem.clone())),
+                &Ty::Deque(Box::new(elem.clone())),
                 line,
                 out,
             ));
@@ -2527,16 +2577,18 @@ pub(super) fn lower_deque_method(
         }
         // ArrayDeque has no index: edit a list copy, then refill (O(n), like Rust's worst case).
         "insert" | "remove" | "swap" => {
-            if cx.lambda_depth > 0 {
-                return Some(cx.unsupported(m.syntax(), "indexed deque edit inside a closure"));
-            }
-            let dty = Ty::Deque(Box::new(_elem.clone()));
+            cx.hoist_in_lambda = true;
+            let dty = Ty::Deque(Box::new(elem.clone()));
             let d = render(&simple(cx, recv, &dty, line, out));
             let i = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
             let b1 = args.get(1).cloned().unwrap_or_else(|| Expr::raw("0"));
-            let elem = _elem.boxed();
+            let elem = elem.boxed();
             let l = cx.fresh("items");
-            push_raw(out, line, format!("List<{elem}> {l} = new ArrayList<>({d});"));
+            push_raw(
+                out,
+                line,
+                format!("List<{elem}> {l} = new ArrayList<>({d});"),
+            );
             let result = match name {
                 "insert" => {
                     push_raw(out, line, format!("{l}.add({i}, {});", render(&b1)));
@@ -2562,14 +2614,18 @@ pub(super) fn lower_deque_method(
             Some(result)
         }
         "truncate" => {
-            let dty = Ty::Deque(Box::new(_elem.clone()));
+            let dty = Ty::Deque(Box::new(elem.clone()));
             let d = render(&simple(cx, recv, &dty, line, out));
             let n = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
-            push_raw(out, line, format!("while ({d}.size() > {n}) {d}.pollLast();"));
+            push_raw(
+                out,
+                line,
+                format!("while ({d}.size() > {n}) {d}.pollLast();"),
+            );
             Some(Expr::raw("null"))
         }
         "append" => {
-            let dty = Ty::Deque(Box::new(_elem.clone()));
+            let dty = Ty::Deque(Box::new(elem.clone()));
             let d = render(&simple(cx, recv, &dty, line, out));
             let q = render(&simple(cx, b0, &dty, line, out));
             push_raw(out, line, format!("{d}.addAll({q}); {q}.clear();"));
@@ -2640,25 +2696,33 @@ pub(super) fn lower_heap_method(
 // ---- arrays / slicing ------------------------------------------------------------------------
 
 // `[a, b, c]` -> mutable list; `[x; n]` -> n independent copies when `x` is a mutable object.
+// A tuple gives the list inside it no target type.
+fn in_tuple(cx: &Cx, list: &ra_ap_syntax::SyntaxNode) -> bool {
+    cx.sema
+        .ancestors_with_macros(list.clone())
+        .skip(1)
+        .take_while(|n| !ast::LetStmt::can_cast(n.kind()) && !ast::Fn::can_cast(n.kind()))
+        .any(|n| ast::TupleExpr::can_cast(n.kind()))
+}
+
 pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) -> Expr {
     let read_only = std::mem::take(&mut cx.read_only_literal);
     let exprs: Vec<ast::Expr> = a.exprs().collect();
     if a.semicolon_token().is_some() && exprs.len() == 2 {
         return lower_repeat(cx, a.syntax(), &exprs[0], &exprs[1], out);
     }
-    let mut items: Vec<Expr> = exprs.iter().map(|e| expr::lower_expr(cx, e, out)).collect();
+    let mut items = expr::in_order(cx, &exprs, out, |cx, e, out| expr::lower_expr(cx, &e, out));
     // `List.of((short) 1, 2)` mixes Short and Integer.
-    if let Some(Ty::Int(i)) = exprs.first().map(|e| cx.ty(e).strip_refs().clone())
-        && matches!(i.java(), "short" | "byte")
-    {
-        items = items
-            .into_iter()
-            .map(|e| match e {
-                Expr::Cast(..) => e,
-                e => Expr::Cast(i.java().into(), Box::new(e)),
-            })
-            .collect();
-    }
+    items = items
+        .into_iter()
+        .zip(&exprs)
+        .map(|(v, e)| match cx.ty(e).strip_refs() {
+            Ty::Int(i) if matches!(i.java(), "short" | "byte") && !matches!(v, Expr::Cast(..)) => {
+                Expr::Cast(i.java().into(), Box::new(v))
+            }
+            _ => v,
+        })
+        .collect();
     if items.is_empty() {
         // `f::<f64>(&[])`: an argument position gives the diamond nothing to infer from.
         let ty = match cx.ty(&ast::Expr::ArrayExpr(a.clone())).strip_refs() {
@@ -2690,10 +2754,18 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         Ty::Vec(t) if matches!(**t, Ty::CellArray(_)) => Some(t.boxed()),
         _ => None,
     };
+    // `Map.entry("x", new ArrayList<>(List.of(new Task.Todo(0))))` infers `ArrayList<Todo>`.
+    let variant = format!("{}.", elem_ty.boxed().split('<').next().unwrap_or_default());
+    let one_variant = matches!(elem_ty.strip_refs(), Ty::Adt { .. })
+        && items
+            .iter()
+            .all(|e| matches!(e, Expr::New { ty, .. } if ty.starts_with(&variant)))
+        && in_tuple(cx, a.syntax());
     let factory = if let Some(t) = cell_elem {
         (factory.0, format!("<{t}>{}", factory.1))
-    } else if elem_ty.boxed().contains('<')
-        && (items.iter().any(untyped_empty) || mixed_diamonds(&items))
+    } else if one_variant
+        || elem_ty.boxed().contains('<')
+            && (items.iter().any(untyped_empty) || mixed_diamonds(&items))
     {
         (factory.0, format!("<{}>{}", elem_ty.boxed(), factory.1))
     } else {
@@ -2715,7 +2787,9 @@ fn mixed_diamonds(items: &[Expr]) -> bool {
         Expr::New { ty, .. } => Some(ty.clone()),
         _ => None,
     };
-    items.iter().any(|e| ty(e).is_some_and(|t| t.ends_with("<>")))
+    items
+        .iter()
+        .any(|e| ty(e).is_some_and(|t| t.ends_with("<>")))
         && items.iter().any(|e| ty(e) != ty(&items[0]))
 }
 
@@ -2760,6 +2834,17 @@ pub fn lower_repeat(
     let mut inner = Vec::new();
     cx.lambda_depth += 1;
     let x = expr::lower_expr(cx, elem, &mut inner);
+    // `vec![x; n]` clones the value of `x`, which naming it again would share.
+    let place = matches!(
+        strip_parens(elem),
+        ast::Expr::PathExpr(_) | ast::Expr::FieldExpr(_)
+    );
+    let x = match cx.sema.type_of_expr(elem) {
+        Some(t) if place && !t.original.is_copy(cx.db) => {
+            crate::lower::copies::copy_part(cx, x, &t.original)
+        }
+        _ => x,
+    };
     cx.lambda_depth -= 1;
     if !inner.is_empty() {
         return cx.unsupported(node, "repeat-array element needing statements");
@@ -2817,9 +2902,19 @@ pub fn lower_repeat(
     }
     let i = cx.fresh("i");
     let range = Expr::call(Expr::raw("IntStream"), "range", vec![Expr::raw("0"), n]);
+    // `Map.entry(new ArrayList<>(), 0)` alone is a `Map.Entry<ArrayList<..>, Integer>`.
+    let wrapper = matches!(
+        elem_ty.strip_refs(),
+        Ty::Tuple(_) | Ty::Option(_) | Ty::Result(..)
+    );
+    let to_obj = if wrapper && elem_ty.is_nameable() {
+        format!("<{}>mapToObj", elem_ty.strip_refs().boxed())
+    } else {
+        "mapToObj".to_string()
+    };
     let mapped = Expr::call(
         range,
-        "mapToObj",
+        &to_obj,
         vec![Expr::Lambda {
             params: vec![i],
             body: LambdaBody::Expr(Box::new(x)),

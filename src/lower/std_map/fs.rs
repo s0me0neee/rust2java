@@ -107,7 +107,9 @@ fn void_op(cx: &mut Cx, e: &ast::Expr, line: u32, ret: &Ty, op: &str, out: &mut 
         push_raw(
             out,
             line,
-            format!("try {{ {op}; }} catch (IOException {ex}) {{ throw new UncheckedIOException({ex}); }}"),
+            format!(
+                "try {{ {op}; }} catch (IOException {ex}) {{ throw new UncheckedIOException({ex}); }}"
+            ),
         );
         return Expr::raw("null");
     }
@@ -117,7 +119,9 @@ fn void_op(cx: &mut Cx, e: &ast::Expr, line: u32, ret: &Ty, op: &str, out: &mut 
     push_raw(
         out,
         line,
-        format!("{ty} {n}; try {{ {op}; {n} = new Ok<>(null); }} catch (IOException {ex}) {{ {n} = new Err<>({ex}); }}"),
+        format!(
+            "{ty} {n}; try {{ {op}; {n} = new Ok<>(null); }} catch (IOException {ex}) {{ {n} = new Err<>({ex}); }}"
+        ),
     );
     Expr::name(n)
 }
@@ -139,7 +143,9 @@ fn value_op(
     push_raw(
         out,
         line,
-        format!("{java} {n}; try {{ {n} = {value}; }} catch (IOException {ex}) {{ throw new UncheckedIOException({ex}); }}"),
+        format!(
+            "{java} {n}; try {{ {n} = {value}; }} catch (IOException {ex}) {{ throw new UncheckedIOException({ex}); }}"
+        ),
     );
     Expr::name(n)
 }
@@ -234,7 +240,9 @@ fn open_options(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Ex
                 cur = inner.receiver();
             }
             Some(ast::Expr::CallExpr(c))
-                if c.expr().is_some_and(|f| f.syntax().text().to_string().ends_with("OpenOptions::new")) =>
+                if c.expr().is_some_and(|f| {
+                    f.syntax().text().to_string().ends_with("OpenOptions::new")
+                }) =>
             {
                 break;
             }
@@ -268,7 +276,17 @@ fn open_options(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Ex
             opts.join(", ")
         )
     } else {
-        format!("new BufferedInputStream(Files.newInputStream({}))", path_of(&path))
+        format!(
+            "new BufferedInputStream(Files.newInputStream({}))",
+            path_of(&path)
+        )
     };
-    io::open_handle(cx, &ast::Expr::MethodCallExpr(m.clone()), line, writes, call, out)
+    io::open_handle(
+        cx,
+        &ast::Expr::MethodCallExpr(m.clone()),
+        line,
+        writes,
+        call,
+        out,
+    )
 }
