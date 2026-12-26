@@ -82,6 +82,42 @@ fn generic_pairs(cx: &Cx, call: &ast::Expr) -> Vec<Vec<Ty>> {
     out
 }
 
+// `fn next(&self) -> Vec<(char, u32)>` for a trait's `Vec<(Self::Node, u32)>`, which is an entry.
+fn generic_overrides(cx: &Cx, f: &ast::Fn) -> Vec<Vec<Ty>> {
+    use ra_ap_hir::{AsAssocItem, AssocItem, AssocItemContainer};
+    let Some(f) = cx.sema.to_fn_def(f) else {
+        return Vec::new();
+    };
+    let of_trait = match f.as_assoc_item(cx.db).map(|a| a.container(cx.db)) {
+        Some(AssocItemContainer::Impl(i)) => i.trait_(cx.db),
+        _ => None,
+    };
+    let declared = of_trait.and_then(|t| {
+        t.items(cx.db).into_iter().find_map(|i| match i {
+            AssocItem::Function(g) if g.name(cx.db) == f.name(cx.db) => Some(g),
+            _ => None,
+        })
+    });
+    let Some(g) = declared else {
+        return Vec::new();
+    };
+    let types = |f: ra_ap_hir::Function| {
+        let params = f.assoc_fn_params(cx.db);
+        let mut out: Vec<Ty> = params.iter().map(|p| cx.convert(p.ty())).collect();
+        out.push(cx.convert(&f.ret_type(cx.db)));
+        out
+    };
+    let mut out = Vec::new();
+    for (own, general) in types(f).iter().zip(types(g)) {
+        let mut generic = false;
+        walk(&general, &mut |ts| generic |= ts.iter().any(has_param));
+        if generic {
+            walk(own, &mut |ts| out.push(ts.to_vec()));
+        }
+    }
+    out
+}
+
 pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     let nodes = cx.expanded_descendants(root);
     let mut order: Vec<Vec<Ty>> = Vec::new();
@@ -103,14 +139,18 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
                 excluded.insert(key(ts));
             });
         }
+        if let Some(f) = ast::Fn::cast(n.clone()) {
+            for ts in generic_overrides(cx, &f) {
+                excluded.insert(key(&ts));
+            }
+        }
         let ty = if let Some(e) = ast::Expr::cast(n.clone()) {
             let t = cx.ty(&e);
             // A generic fn's `(T, T)` result is its own `Map.Entry`, whatever `T` is here.
             if let Some(f) = called_fn(cx, &e)
                 && super::calls::is_local_fn(cx, f)
-                && has_param(&cx.convert(&f.ret_type(cx.db)))
             {
-                excluded.extend(produced(&t));
+                generic_parts(&cx.convert(&f.ret_type(cx.db)), &t, &mut excluded);
             }
             for ts in generic_pairs(cx, &e) {
                 excluded.insert(key(&ts));
@@ -229,6 +269,33 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
             .collect();
         cx.file_trailer
             .insert(0, format!("record {name}({}) {{}}", comps.join(", ")));
+    }
+}
+
+// The tuples a generic signature spells out, as their types here; what a bare `T` holds is the program's own.
+fn generic_parts(declared: &Ty, here: &Ty, out: &mut HashSet<String>) {
+    match (declared.strip_refs(), here.strip_refs()) {
+        (Ty::Tuple(ds), Ty::Tuple(ts)) => {
+            if ds.iter().any(has_param) {
+                let ts: Vec<Ty> = ts.iter().map(|t| t.strip_refs().clone()).collect();
+                out.insert(key(&ts));
+            }
+            ds.iter()
+                .zip(ts)
+                .for_each(|(d, t)| generic_parts(d, t, out));
+        }
+        (
+            Ty::Iter(d) | Ty::Option(d) | Ty::Vec(d) | Ty::Fn { ret: d, .. },
+            Ty::Iter(t) | Ty::Option(t) | Ty::Vec(t) | Ty::Fn { ret: t, .. },
+        ) => generic_parts(d, t, out),
+        (
+            Ty::Map { k: a, v: b, .. } | Ty::Result(a, b),
+            Ty::Map { k, v, .. } | Ty::Result(k, v),
+        ) => {
+            generic_parts(a, k, out);
+            generic_parts(b, v, out);
+        }
+        _ => {}
     }
 }
 

@@ -151,10 +151,16 @@ pub fn self_typed(db: &RootDatabase, tr: Trait) -> bool {
         return k;
     }
     let open = is_open(db, tr);
+    // `Self::Node` isn't `Self`: it is the interface's `Node`.
     let is_self = |t: &ra_ap_hir::Type<'_>| {
-        t.generic_params(db)
-            .iter()
-            .any(|p| matches!(p, ra_ap_hir::GenericParam::TypeParam(p) if self_param_of(db, *p) == Some(tr)))
+        let (mut found, mut projected) = (false, false);
+        t.walk(db, |t| {
+            projected |= t.as_associated_type_parent_trait(db).is_some();
+            found |= !projected
+                && t.as_type_param(db)
+                    .is_some_and(|p| self_param_of(db, p) == Some(tr));
+        });
+        found
     };
     let own = tr.items(db).into_iter().any(|i| match i {
         AssocItem::Function(f) if f.self_param(db).is_some() => {

@@ -536,7 +536,7 @@ fn nullable_some(
             }
             // `Some(_)` still takes the item from an iterator.
             None if crate::emit::render_expr(&val).contains("next(") => {
-                stmt::push_discard(binds, line, val)
+                stmt::push_discard(cx, binds, line, val)
             }
             None => {}
         }

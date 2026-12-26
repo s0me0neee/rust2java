@@ -1,7 +1,7 @@
 // Value-position expressions. Control flow in value position is hoisted into `out`.
 
 use ra_ap_hir::PathResolution;
-use ra_ap_syntax::{AstNode, AstToken, ast, ast::HasArgList, ast::HasName};
+use ra_ap_syntax::{AstNode, AstToken, SyntaxNode, ast, ast::HasArgList, ast::HasName};
 
 use super::stmt::{self, Dest};
 use super::{Cx, calls, items, iter, macros, pat, slots, std_map};
@@ -138,7 +138,11 @@ pub(super) fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) 
                     _ => v,
                 }
             });
-            tuple_expr(cx, &ty, args)
+            let tuple = tuple_expr(cx, &ty, args);
+            match super::strip_parens(e).syntax() {
+                node if returned_untyped(node) => typed_variants(&ty, tuple),
+                _ => tuple,
+            }
         }
         ast::Expr::ArrayExpr(a) => std_map::lower_array_expr(cx, a, out),
         ast::Expr::RecordExpr(r) => items::lower_record_expr(cx, r, out),
@@ -780,6 +784,11 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             if let Some(e) = std_map::unsigned_arith(&lt, a, l.clone(), r.clone()) {
                 return e;
             }
+            let l = match (a, lt.strip_refs()) {
+                // `x >>> 2` would bring in the sign bits of the `short`.
+                (ast::ArithOp::Shr, Ty::Int(Int::U16)) => Expr::bin(l, "&", Expr::raw("0xFFFF")),
+                _ => l,
+            };
             let sym = arith_symbol(a, &lt);
             // A product landing in a 64-bit `usize` total must not overflow as int first.
             let l = if cx.wide.ops.contains(b.syntax()) {
@@ -1274,6 +1283,11 @@ fn lower_plain_assign(
         let v = std_map::big::arith(cx, a, i, cur, r, &cx.ty(rhs));
         return place_assign(cx, lhs, "=", v, out);
     }
+    if op == Some(ast::ArithOp::Shr) && matches!(lt.strip_refs(), Ty::Int(Int::U16)) {
+        let cur = Expr::bin(lower_expr(cx, lhs, out), "&", Expr::raw("0xFFFF"));
+        let v = Expr::Cast("short".into(), Box::new(Expr::bin(cur, ">>>", r)));
+        return place_assign(cx, lhs, "=", v, out);
+    }
     // `Wrapping<u8>` is a Java int, so `+=` would carry it past 255.
     if let Some(a) = op
         && wrapping_u8(cx, lhs)
@@ -1337,7 +1351,7 @@ fn destructuring_assign(
             if is_hole(p) {
                 let e = lower_expr(cx, v, out);
                 if calls(v) {
-                    stmt::push_discard(out, line, e);
+                    stmt::push_discard(cx, out, line, e);
                 }
                 lowered.push(None);
                 continue;
@@ -1896,6 +1910,9 @@ fn lower_field(cx: &mut Cx, f: &ast::FieldExpr, out: &mut Vec<Stmt>) -> Expr {
         .name_ref()
         .map(|n| n.text().to_string())
         .unwrap_or_default();
+    if matches!(bt.strip_refs(), Ty::Iter(_)) && matches!(name.as_str(), "start" | "end") {
+        return cx.unsupported(f.syntax(), "a bound of a range kept as a value");
+    }
     let name = if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
         // rust-analyzer reports `t.1` as a name_ref; tuples are Map.Entry/TupleN, not records.
         if let Ty::Tuple(ts) = bt.strip_refs() {
@@ -1940,6 +1957,66 @@ fn lower_field(cx: &mut Cx, f: &ast::FieldExpr, out: &mut Vec<Stmt>) -> Expr {
 
 pub fn tuple_field(b: Expr, i: usize, ts: &[Ty]) -> Expr {
     Expr::call(b, crate::tuples::accessor(ts, i), vec![])
+}
+
+// The result of a closure passed to a method, `Some(..)` around it or not.
+fn returned_untyped(node: &SyntaxNode) -> bool {
+    for n in node.ancestors().skip(1) {
+        if let Some(c) = ast::ClosureExpr::cast(n.clone()) {
+            let call = c.syntax().parent().and_then(|a| a.parent());
+            return call.is_some_and(|m| ast::MethodCallExpr::can_cast(m.kind()));
+        }
+        let wraps = match ast::Expr::cast(n.clone()) {
+            Some(ast::Expr::CallExpr(c)) => c.expr().is_some_and(|f| {
+                matches!(f.syntax().text().to_string().as_str(), "Some" | "Reverse")
+            }),
+            Some(e) => matches!(
+                e,
+                ast::Expr::ParenExpr(_)
+                    | ast::Expr::BlockExpr(_)
+                    | ast::Expr::IfExpr(_)
+                    | ast::Expr::MatchExpr(_)
+                    | ast::Expr::ReturnExpr(_)
+            ),
+            None => !ast::Stmt::can_cast(n.kind()) || ast::ExprStmt::can_cast(n.kind()),
+        };
+        if !wraps {
+            return false;
+        }
+    }
+    false
+}
+
+// `.map(x -> new Tuple3<>(1, 2, new Node.Leaf(x)))` would infer a tuple of `Leaf`, not of `Node`.
+fn typed_variants(ty: &Ty, tuple: Expr) -> Expr {
+    let Ty::Tuple(ts) = ty.strip_refs() else {
+        return tuple;
+    };
+    let args = match &tuple {
+        Expr::New { args, .. } | Expr::Call { args, .. } => args,
+        _ => return tuple,
+    };
+    let variant = args.iter().zip(ts).any(|(a, t)| {
+        matches!((a, t.strip_refs()), (Expr::New { ty, .. }, Ty::Adt { java, .. })
+            if ty.strip_prefix(java.as_str()).is_some_and(|r| r.starts_with('.')))
+    });
+    if !variant || !ty.is_nameable() {
+        return tuple;
+    }
+    let types: Vec<String> = ts.iter().map(Ty::boxed).collect();
+    let types = types.join(", ");
+    match tuple {
+        Expr::New { ty, args } if ty.ends_with("<>") => Expr::New {
+            ty: format!("{}<{types}>", ty.trim_end_matches("<>")),
+            args,
+        },
+        Expr::Call { recv, name, args } if name == "entry" => Expr::Call {
+            recv,
+            name: format!("<{types}>entry"),
+            args,
+        },
+        t => t,
+    }
 }
 
 pub fn tuple_expr(cx: &mut Cx, ty: &Ty, args: Vec<Expr>) -> Expr {

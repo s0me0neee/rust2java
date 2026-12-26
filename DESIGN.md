@@ -251,11 +251,12 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 - **Tuple structs** get fields `_0`, `_1`, …. **Unit structs** get a single static instance.
 - **Fieldless enums** become Java `enum`. Explicit discriminants become a constructor field, and `as i32` reads that field.
 - **Data enums** become a `sealed interface E` with one nested `record` per variant. `match` then becomes `switch` with record patterns.
+- **Variant fields named like a method** (`Circle { radius }` next to `fn radius(&self)`, `source` in an `impl Error`): a record's accessor would override the method, so the component is `radius_`. In simple mode a struct with such a method is a record only when the method just returns the field.
 - **Changed enums.** An enum value never changes in Java. An enum the program writes through a `&mut` (`*self = St::Done`, `St::Run(n) => *n += 1`, `mem::take(self)`) is therefore handled like a number: a `&mut St` is a one-element array or a `MutRef` (§8), and a payload write rebuilds the variant in its place.
   - Its inherent `&mut self` methods are static: `static boolean step(St[] self) { switch (self[0]) { case St.Run(var n) -> { n += 1; self[0] = new St.Run(n); … } } }`, called as `St.step(s)` on a local or `St[] st = {m.st}; St.step(st); m.st = st[0];` on a field.
   - Which enums these are is only known once every file is lowered, so `main` lowers again until no round learns anything new (`Learned`).
   - `*self` can't be written in a trait's `&mut self` method, since an interface method has only `this`. That is a diagnostic.
-- **Copy aggregates.** A `Copy` struct or array that is mutated in place somewhere in the crate is copied wherever Rust would implicitly copy it: `new ArrayList<>(a)` for arrays and a generated copy constructor for structs. Copy types that are never mutated need no copies.
+- **Copy aggregates.** A `Copy` struct or array that is mutated in place somewhere in the crate is copied wherever Rust would implicitly copy it: `new ArrayList<>(a)` for arrays and a generated copy constructor for structs. Copy types that are never mutated need no copies. A method that takes a `Copy` value as `mut self` works on its own `P self = this.clone();`.
 
 ### 7.2 Derives
 
@@ -273,7 +274,9 @@ Derived methods are emitted on the type's closing-brace line:
 ### 7.3 Traits and impls
 
 - A **trait** becomes an `interface`, with default methods as `default` methods and associated consts as `static final` fields. `impl Trait for UserType` adds `implements Trait` to the class header.
-- **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = u32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter.
+- **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = u32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter, with its bounds (`type Node: Ord` → `Node extends Comparable<Node>`); an impl that sets such a type to a tuple or list, which Java can't compare, is reported. `G::Node` in `fn walk<G: Graph>` is a type parameter of the method: `<G extends Graph<GNode>, GNode extends Comparable<GNode>>`.
+- **Bounds only on the impl** (`impl<K, P: Policy<K>> Cache<K, P>`) go on the class (`Cache<K, P extends Policy<K>>`) when the impl calls the trait's methods.
+- **Parameters only the operand has** (`impl<T, U> Add<Tag<U>> for Tag<T>`, `impl<T> From<Vec<T>> for Data`) are declared by the method: `<U> Tag<T> add(Tag<U> o)`. For other traits the class would have to declare them, which is reported.
 - **Associated consts through a type parameter** (`U::PER_METER` with no `U` value): the consts are instance methods, so the function gets a hidden `Object w_u` parameter (a witness), and callers pass a unit struct's `INSTANCE` or their own witness. A `PhantomData<U>` field holds the witness instead of `null`, so `impl<U: Unit> Length<U>` methods read `((Unit) this.unit).PER_METER()`. A witness for a non-unit type is a diagnostic.
 - **Trait default functions with no `self`** (`fn note() -> String { … Self::TAG … }`) are copied as a static method into every impl that doesn't override them, since Java interfaces don't inherit statics.
 - **Inherent impls** become instance methods for `&self`, `&mut self` and `self` receivers, and `static` methods for associated functions. `Self` becomes the class name.
@@ -411,7 +414,7 @@ Exhaustiveness was already checked by rustc. Switches over sealed types need no 
   ```
   When a function in the file calls itself, `main` runs on a thread with a 512 MB stack instead (Rust's main thread has 8 MB; Java's default overflows around 10k frames), and a `StackOverflowError` exits with 134 like Rust's abort.
   Std exceptions (`NoSuchElementException` from `orElseThrow`, `IndexOutOfBoundsException`, `ArithmeticException`) keep their Java messages. Only the exit code, 101, is guaranteed (§1).
-- **`main` returning `Result`.** The call inside the entry point becomes `if (main() instanceof Err<?, ?>(var e)) { System.err.println("Error: " + <debug of e>); System.exit(1); }`. `std::process::exit(n)` → `System.exit(n)`.
+- **`main` returning `Result`.** The call inside the entry point becomes `if (main() instanceof Err<?, ?>(var e)) { System.err.println("Error: " + <debug of e>); System.exit(1); }`. `std::process::exit(n)` → `System.exit(n)`. An `ExitCode` is an `int`, and the entry point is `System.exit(main());`.
 - **`?` operator.** Java can't return early from inside an expression, so each `?` operand is hoisted into a statement before its use, on the same line. A switch *statement* is allowed to `return`:
   ```java
   Config cfg; switch (read_config(path)) { case Ok(var v) -> cfg = v; case Err(var e) -> { return new Err<>(e); } }
@@ -447,7 +450,7 @@ The format string is compiled at transpile time into plain Java:
 
 - Inline arguments `{name}` read the variable directly. Positional `{0}` and named `{x}` arguments are resolved at transpile time.
 - `{:e}`/`{:E}` (and `{:.Ne}`) use a per-file `sci_float` helper built on `BigDecimal`: shortest round-trip digits, or N digits rounded half-to-even like Rust.
-- A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both is reported.
+- A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both is reported. When some `match self` arms pad text and others a number, `{v:8}` picks the side by variant: `v instanceof Value.Int ? <right> : <left>`.
 - `{:.N}` of a float is `fixed_float(x, n)` in exact mode, a per-file helper on `BigDecimal`: Rust rounds the exact binary value, ties to even, while Java's `%.Nf` rounds the shortest decimal form half-up (`1.005` → `1.01`, Rust `1.00`). Of 50,000 three-decimal values printed with two decimals, 2,500 differ. Simple mode keeps `String.format("%.2f", x)`. A width around it is `%8s`.
 
 ### 10.1 `{:?}` without helpers
@@ -639,7 +642,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 - **std macros** are translated from their arguments, not their expansion: `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `write!`, `writeln!`, `panic!`, `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`, `vec!`, `matches!`, `unreachable!`, `todo!`, `unimplemented!`, `dbg!`. `dbg!(x * 2)` prints `x * 2 = 10` to stderr in both modes: the argument as written, without Rust's `[file:line:col]` prefix, and the value's Java `toString`. A bare `dbg!()` prints nothing.
   - `assert_eq!(a, b)` → `if (!Objects.equals(a, b)) throw new RuntimeException("assertion `left == right` failed\n  left: " + … );`
   - `matches!(e, P)` → `e instanceof P` or a switch expression returning a boolean.
-- **User `macro_rules!`** are expanded by the frontend, and every emitted node is tagged with the **call-site line**. Calls in item position are replaced by the items they expand to. `stringify!` of a fragment prints the call-site source, not rust-analyzer's re-spaced tokens.
+- **User `macro_rules!`** are expanded by the frontend, and every emitted node is tagged with the **call-site line**. Calls in item position are replaced by the items they expand to. `include_str!` is the file's text as a string literal. `stringify!` of a fragment prints the call-site source, not rust-analyzer's re-spaced tokens.
 
 ---
 
@@ -662,7 +665,7 @@ error: src/main.rs:42:17: unsupported: bit operation on a generic type parameter
 Tests run with `cargo nextest run`.
 
 1. **Differential cases** (`tests/cases.rs`): `tests/cases/NAME.rs`, plus an optional `NAME.stdin`. rustc's stdout and non-zero exit code are recorded once in `NAME.expected` / `NAME.exit` (`UPDATE_EXPECTED=1`). The harness transpiles every case in one run, then runs `javac` + `java` on each and compares stdout and the exit code exactly. `CASE=a,b` picks cases by name; `*_needs_<area>_*` cases run only with `NEEDS=1`. `SIMPLE=1` runs them through `-s`, with `tests/cases/simple-skip` and `simple-diffs` listing the expected gaps.
-2. **Multi-module projects** (`tests/programs.rs`): each `tests/programs/NAME/` is a cargo project, compared the same way against `cargo run` (`PROG=` filter).
+2. **Multi-module projects** (`tests/programs.rs`): each `tests/programs/NAME/` is a cargo project, compared the same way against `cargo run` (`PROG=` filter). `SIMPLE=1` runs them through `-s`, checking that they compile and exit zero or not like Rust.
 3. **Golden files** (`tests/simple.rs`): `tests/simple/NAME.rs` must transpile with `-s` to exactly `tests/simple/NAME.java` (`UPDATE_GOLDEN=1` rewrites them). Readability regressions show up as diffs in review.
 4. **Core API coverage** (`tests/core_coverage.rs`, §19) and **diagnostics** tests (`tests/*_diagnostics.rs`) that check specific `unsupported` messages.
 5. **Corpus** (`tests/corpus/run.sh`, outside `cargo test`): programs written without regard to what the transpiler supports, through rustc and both modes, one at a time (§19).
@@ -709,18 +712,28 @@ Dependencies:
 | M3 | traits, generics, streams (§11), collections (§11.1), full fmt, `str`/`char`, modules, `&mut` cells | Phase B; ≥ 70% of a 100-program Exercism/AoC sample pass |
 | M4 | idioms, `--line-report`, diagnostics polish, drift reduction, `macro_rules!`, fs | ≥ 90% sample pass, ≥ 95% exact lines |
 
-The sample is `tests/corpus/`: 161 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 155/161 in exact mode; 154/161 in simple mode (65 of them print `{:?}` text, Java's parse error text or unsigned values differently).
+The sample is `tests/corpus/`: 191 AoC / Exercism / Codeforces-style / generated / application / std-library / thread programs written without regard to what the transpiler supports, run one at a time by `tests/corpus/run.sh` (outside `cargo test`). Today: 180/191 in exact mode; 179/191 in simple mode (85 of them print `{:?}` text, Java's parse error text or unsigned values differently).
 
-The pass rate of a sample that has been worked on says little about the next program. The last batch (`txt_*`, `sm_*`, `tr_*`, `ds_*`: 30 programs that lean on traits, generics and text) was measured before any fix: **7 of 30 passed in exact mode**; 12 were reported as unsupported, 7 failed in javac and 4 printed something wrong. None of the 3 multi-module projects written with it passed. After the fixes: 24 of 30 and 3 of 3. The rest:
+The pass rate of a sample that has been worked on says little about the next program, so each new batch is measured before any fix. Both batches are 30 programs plus 3 multi-module projects:
+
+| Batch | First run, exact mode | Reported | javac | Wrong output | Projects | After the fixes |
+|---|---|---|---|---|---|---|
+| 1: `txt_*`, `sm_*`, `tr_*`, `ds_*` (traits, generics, text) | **7 of 30** | 12 | 7 | 4 | 0 of 3 | 24 of 30, 3 of 3 |
+| 2: `tx_*`, `st_*`, `ge_*`, `al_*` (text, simulations, generic code, algorithms) | **16 of 30** | 6 | 7 | 1 | 0 of 3 | 25 of 30, 3 of 3 |
+
+What still fails:
 
 | Program | Why |
 |---|---|
 | `txt_codec` | bytes of non-ASCII text (§21) |
-| `ds_sim` | reported: `start()`/`end()` of a `RangeInclusive` parameter |
+| `ds_sim`, `al_intervals` | reported: the bounds of a range passed as a parameter |
 | `sm_vm` | reported: a width on a type whose `Display` pads only some of its text |
-| `tr_poly` | reported: `T::ZERO` with a numeric `T` |
+| `tr_poly`, `ge_matrix` | reported: `T::ZERO`, `T::default()` with a numeric `T` |
 | `tr_repository` | reported: copying a `T` in a trait method |
-| `txt_template` | reported: `impl<T: Into<Data>> From<Vec<T>> for Data` |
+| `txt_template` | reported: `x.into()` for a generic `T: Into<Data>` |
+| `ge_graph` | reported: an `Ord` associated type that is a tuple |
+| `ge_units` | reported: `PartialEq<Length<V>>` for `Length<U>`, `Length::new` as a function value |
+| `ge_validate` | reported: `impl<T, A: Rule<T>, B: Rule<T>> Rule<T> for And<A, B>` |
 
 In simple mode, `tr_iterext` also fails in javac and `tr_money` exits with 1.
 
@@ -960,7 +973,7 @@ A second round of cleanup on the generated Java text, after printing. Part of th
 Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` and the printers have no `Cx`):
 - **Layout** (`javafmt.rs`). The exact-mode text is re-laid out with tree-sitter: one statement or member per line, 4-space indents, `} else {`, blank lines where the Rust file has them, static fields first. Imports are explicit and used-only. tree-sitter-java 0.23 can't parse qualified record patterns (`case Token.Num(var n)`), so `Upper.Upper(` is masked while parsing. A file that still fails to parse keeps the exact layout, with a warning.
 - **Entry point.** The Rust `main` is `public static void main(String[] args)` (`argv` when the program has its own `args`). No wrapper, no exit-code mapping, no big-stack thread. `env::args()` still reads an `ARGS` field set on entry.
-- **`Result` as exceptions** (`lower/throws.rs`). A pre-pass decides per file. When every `Result` is returned, `?`-ed, unwrapped, matched (`Ok(x)`/`Err(e)`/`_` arms) or tested with `if let`, the file is in throws mode:
+- **`Result` as exceptions** (`lower/throws.rs`). A pre-pass decides per file, and the files of one crate decide together, since they call each other. When every `Result` is returned, `?`-ed, unwrapped, matched (`Ok(x)`/`Err(e)`/`_` arms) or tested with `if let`, the file is in throws mode:
   - Functions return `T`; `Ok(x)` is `x`; `Err(e)` in return position and `Err(e)?` are `throw`.
   - `?`, `unwrap` and `expect` disappear; `unwrap_or*`, `ok`, `is_ok`/`is_err`, `match` and `if let` become `try`/`catch`.
   - A `match` may have several `Ok(..)` arms with any inner pattern or guard (`Ok(Some(msg))`, `Ok((name, v))`, `Ok(n) if n > 10`): the try block binds the value and tests it with the usual if-chain. The one `Err(e)` arm (or a `_` after an unguarded `Ok(x)`) is the catch block. A block arm ending either block is spliced into it.
@@ -971,7 +984,7 @@ Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` 
   - `let bal = m.get_mut(&k).ok_or(err)?;` (a map-slot alias) is `if (!m.containsKey(k)) throw ..;`.
   - `s.parse()?` in a function returning a user error with `impl From<ParseIntError>` (or an I/O error) is `try { n = Integer.parseInt(s); } catch (NumberFormatException e) { throw new AppErrorException(AppError.from(e)); }`. Parse errors are typed `NumberFormatException` throughout simple mode.
   - Parsing calls the Java parser directly (`Integer.parseInt`). `ok_or`/`ok_or_else` are `orElseThrow`. Stdin reads wrap `IOException` in `UncheckedIOException`, and `lines()` items are plain Strings.
-  - Exceptions: `RuntimeException(msg)` for string errors, `NumberFormatException` for parse errors, `UncheckedIOException` for I/O. A user error type `AppError` gets a generated `AppErrorException` carrying the value (message = its Display), so a `catch` reads it back as `ex.error`. `?` that converts between error types with `From` keeps the file on Result values. Other error values are thrown as `RuntimeException(String.valueOf(e))`.
+  - Exceptions: `RuntimeException(msg)` for string errors, `NumberFormatException` for parse errors, `UncheckedIOException` for I/O. A user error type `AppError` gets a generated `AppErrorException` carrying the value (message = its Display), so a `catch` reads it back as `ex.error`. It is declared once, in the error type's file. `?` that converts between error types with `From` keeps the file on Result values. Other error values are thrown as `RuntimeException(String.valueOf(e))`.
   - Otherwise the file keeps exact-mode `Result` values and a warning names the first use that blocked it (a stored Result, `binary_search`, `Debug` of a Result, ...).
 - **Numbers.** No unsigned display, comparison, division or min/max helpers: `u32`/`u64` are plain `int`/`long`.
 - **`{:?}`** is `toString` for primitives, strings and std collections of them. A type with `#[derive(Debug)]` and no Display (or manual Debug) generates its Debug text as `toString()`, so `{:?}` of it, or of a list of it, prints directly. Types with a Display keep `debug()`; tuples and `Ordering` keep the exact text.

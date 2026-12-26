@@ -994,6 +994,7 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
                 "(Character.forDigit({ds}, {rs}) == '\\0' ? Optional.<Character>empty() : Optional.of(Character.forDigit({ds}, {rs})))"
             ))
         }
+        "ExitCode::from" if let Some(code) = args.first() => code.clone(),
         "process::exit" => Expr::call(Expr::raw("System"), "exit", args),
         "thread::sleep" => {
             let ms = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
@@ -1265,6 +1266,9 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
         "Nan" | "Infinite" | "Zero" | "Subnormal" | "Normal" if text.contains("FpCategory") => {
             return Expr::str_lit(last);
         }
+        // An `ExitCode` is its number.
+        "SUCCESS" if text.contains("ExitCode") => return Expr::raw("0"),
+        "FAILURE" if text.contains("ExitCode") => return Expr::raw("1"),
         // A zero-sized marker: nothing to hold at runtime.
         "PhantomData" => {
             // It carries a `U` for the trait consts read through it (see `generics`).
@@ -1896,7 +1900,7 @@ pub fn lower_std_method(
         return clone_expr(recv, &ret);
     }
     // `Ord` provided methods on user types: Rust's max keeps `other` on ties, min keeps `self`.
-    if matches!(recv_ty.strip_refs(), Ty::Adt { .. })
+    if matches!(recv_ty.strip_refs(), Ty::Adt { .. } | Ty::Param(_))
         && matches!(name.as_str(), "max" | "min" | "clamp")
     {
         let a = simple(cx, recv, recv_ty, line, out);
@@ -1904,7 +1908,7 @@ pub fn lower_std_method(
         let (Some(b), c) = (args.next(), args.next()) else {
             return cx.unsupported(m.syntax(), &format!("std method `{key}`"));
         };
-        let cmp = |x: &Expr, y: &Expr| Expr::call(x.clone(), "compareTo", vec![y.clone()]);
+        let mut cmp = |x: &Expr, y: &Expr| coll::ord_compare(cx, recv_ty, x.clone(), y.clone());
         return match (name.as_str(), c) {
             ("max", _) => conditional(Expr::bin(cmp(&a, &b), ">", Expr::raw("0")), a, b),
             ("min", _) => conditional(Expr::bin(cmp(&a, &b), "<=", Expr::raw("0")), a, b),

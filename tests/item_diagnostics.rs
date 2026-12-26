@@ -120,16 +120,21 @@ impl fmt::Display for Mixed {
     }
 }
 fn greet<W: Write>(w: &mut W) { writeln!(w, "hi").unwrap(); }
-struct Data(Vec<i32>);
-impl<T: Into<i32>> From<Vec<T>> for Data {
-    fn from(v: Vec<T>) -> Self { Data(v.into_iter().map(|x| x.into()).collect()) }
+trait Rule<T> { fn check(&self, t: &T) -> bool; }
+struct Both<A, B>(A, B);
+impl<T, A: Rule<T>, B: Rule<T>> Rule<T> for Both<A, B> {
+    fn check(&self, t: &T) -> bool { self.0.check(t) && self.1.check(t) }
 }
+trait Graph { type Node: Ord; fn first(&self) -> Self::Node; }
+struct Grid;
+impl Graph for Grid { type Node = (i32, i32); fn first(&self) -> (i32, i32) { (0, 0) } }
+fn width(r: std::ops::Range<i32>) -> i32 { r.end - r.start }
 fn main() {
     println!("{:>8}", Mixed(1));
     let mut bytes: Vec<u8> = Vec::new();
     greet(&mut bytes);
     println!("{}", bytes.len());
-    println!("{}", Data::from(vec![1i16, 2]).0.len());
+    println!("{:?} {}", Grid.first(), width(2..5));
 }"#,
     )
     .unwrap();
@@ -145,6 +150,8 @@ fn main() {
         "a width on a type whose Display pads only some of its text",
         "this as a `Write` (only the program's output is)",
         "impl type parameter `T` that the type itself does not have",
+        "associated type `Node: Ord` that Java can't compare",
+        "a bound of a range kept as a value",
     ] {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }

@@ -1,0 +1,2 @@
+Data { n: 2, text: "Some(1)" } Data { n: 1, text: "Some(\"a\")" }
+Data { n: 1, text: "Some('x')" }

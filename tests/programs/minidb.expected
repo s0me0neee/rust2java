@@ -1,0 +1,64 @@
+> CREATE people (name text, age int, admin bool)
+ok
+> INSERT people ('Ann', 31, true), ('Bob', 25, false), ('Cid', null, false), ('Dee', 40, true)
+4 rows
+> SELECT * FROM people
+name | age  | admin
+-----+------+------
+Ann  |   31 | yes
+Bob  |   25 | no
+Cid  | NULL | no
+Dee  |   40 | yes
+> SELECT name, age FROM people WHERE age > 24 AND admin = true ORDER age DESC
+name | age
+-----+----
+Dee  |  40
+Ann  |  31
+> SELECT name FROM people WHERE (age < 30 OR admin = true) AND name ! 'Ann'
+name
+----
+Bob
+Dee
+> SELECT name, age FROM people ORDER age LIMIT 2
+name | age 
+-----+-----
+Cid  | NULL
+Bob  |   25
+> UPDATE people SET admin = true, age = 26 WHERE name = 'Bob'
+1 row
+> DELETE people WHERE age = null
+1 row
+> SELECT * FROM people ORDER name desc
+name | age | admin
+-----+-----+------
+Dee  |  40 | yes
+Bob  |  26 | yes
+Ann  |  31 | yes
+> INSERT people ('Eve', 'x', true)
+error: column `age` is int, not text
+> INSERT people ('Eve', 1)
+error: expected 3 values, got 2
+> SELECT height FROM people
+error: table `people` has no column `height`
+> SELECT * FROM pets
+error: no table `pets`
+> CREATE people (a int)
+error: table `people` already exists
+> SELECT name people
+error: syntax error at token 3: expected from
+> SELECT # FROM people
+error: syntax error at token 2: stray '#'
+> CREATE t (a int, b blob)
+error: syntax error at token 9: unknown type blob
+> EXPLODE
+error: syntax error at token 1: unknown statement explode
+> CREATE pets (name text)
+ok
+> INSERT pets ('Rex')
+1 row
+> DROP pets
+1 row
+> DROP pets
+error: no table `pets`
+people: 3 rows
+10 errors

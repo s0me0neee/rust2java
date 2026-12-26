@@ -1027,7 +1027,35 @@ fn user_display(
         Pads::Number { .. } => {
             cx.unsupported(node, "these flags on a user type that prints a number")
         }
-        Pads::Mixed => cx.unsupported(
+        Pads::Any(_)
+            if spec.align.is_some() && !spec.zero && !spec.plus && spec.precision.is_none() =>
+        {
+            format_one(cx, node, text(v), &Ty::Str, spec, counts, out)
+        }
+        // Unaligned, a number goes right and text left.
+        Pads::Any(Some(numbers)) if !spec.zero && !spec.plus && spec.precision.is_none() => {
+            let line = cx.line(node);
+            let v = super::std_map::simple(cx, v, ty, line, out);
+            let mut aligned = |align: char| {
+                let spec = Spec {
+                    align: Some(align),
+                    ..spec.clone()
+                };
+                format_one(cx, node, text(v.clone()), &Ty::Str, &spec, counts, out)
+            };
+            let (right, left) = (aligned('>'), aligned('<'));
+            let shown = crate::emit::render_expr(&v);
+            let is: Vec<String> = numbers
+                .iter()
+                .map(|n| format!("{shown} instanceof {n}"))
+                .collect();
+            Expr::Ternary(
+                Box::new(Expr::raw(is.join(" || "))),
+                Box::new(right),
+                Box::new(left),
+            )
+        }
+        Pads::Mixed | Pads::Any(_) => cx.unsupported(
             node,
             "a width on a type whose Display pads only some of its text",
         ),
@@ -2100,6 +2128,10 @@ pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
             Expr::call(Expr::raw("String"), "valueOf", vec![v])
         }
         Ty::Adt { .. } => Expr::call(v, "debug", vec![]),
+        // Only crate types implement the trait, and they print through `toString`.
+        Ty::Param(p) if crate::mode::simple() && cx.crate_params.contains(p) => {
+            Expr::call(Expr::raw("String"), "valueOf", vec![v])
+        }
         Ty::Param(_) => debug_any(cx, v),
         // `Ordering` is an int: comparing its sign is shorter than the switch, when repeatable.
         Ty::Ordering if is_pure(&v) => Expr::Ternary(

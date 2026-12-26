@@ -183,9 +183,9 @@ pub(super) fn mem_swap(cx: &mut Cx, c: &ast::CallExpr, out: &mut Vec<Stmt>) -> E
         _ => b_val,
     };
     let to_b = replace_place(cx, &a_place, b_val, line, out);
-    crate::lower::stmt::push_discard(out, line, to_b);
+    crate::lower::stmt::push_discard(cx, out, line, to_b);
     let to_a = replace_place(cx, &b_place, Expr::name(tmp), line, out);
-    crate::lower::stmt::push_discard(out, line, to_a);
+    crate::lower::stmt::push_discard(cx, out, line, to_a);
     Expr::raw("null")
 }
 

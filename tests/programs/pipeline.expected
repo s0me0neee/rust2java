@@ -1,0 +1,26 @@
+== clean
+filter     6 -> 5
+scale      5 -> 5
+merge      5 -> 4
+sort       4 -> 4
+  gamma     24.50
+  alpha     16.00 #x #y #w
+  delta     14.00 #z #x
+  eps        1.00 #x
+4 records, mean 13.875, tags x:3 w:1 y:1 z:1
+== tags
+explode    6 -> 7
+sort       7 -> 7
+limit      7 -> 4
+  w/alpha    4.50 #w
+  x/alpha    3.50 #x
+  x/delta    7.00 #x
+  x/eps      0.50 #x
+4 records, mean 3.875, tags x:3 w:1
+== broken
+failed: filter does not accept "size > 1"
+== strict
+scale      6 -> 6
+failed: record gamma has no tags
+== odd
+failed: unknown stage shuffle

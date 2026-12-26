@@ -145,6 +145,10 @@ pub struct Cx<'a, 'db> {
     pub known: Learned,
     // The Java classes of the program's modules.
     pub module_names: HashSet<String>,
+    // The source file, which `include_str!` paths start from.
+    pub path: std::path::PathBuf,
+    // Type parameters bounded by a crate trait: only crate types stand for them.
+    pub crate_params: HashSet<String>,
     // Matched expressions, and patterns inside `Some(..)`, whose place has a Java name.
     pub scrut_aliases: HashMap<SyntaxNode, (String, String, ElemAliasKind)>,
     // The Java variables a variant pattern binds, by field.
@@ -158,6 +162,10 @@ pub struct Cx<'a, 'db> {
     pub slot_locals: std::cell::RefCell<HashMap<ra_ap_hir::Local<'db>, bool>>,
     // Expressions already evaluated into a Java local.
     pub held: HashMap<SyntaxNode, jir::Expr>,
+    // What the last declared name stood for before, in the same scope.
+    shadowed: Option<String>,
+    // The methods of an enum that take only `self`.
+    pub getters: std::cell::RefCell<HashMap<ra_ap_hir::Enum, HashSet<String>>>,
     // Operands whose Java text `eval_order` looks for in the call they are lowered into.
     pub watched: HashMap<SyntaxNode, Option<String>>,
     // Whether a function of the crate prints or changes anything.
@@ -351,6 +359,8 @@ pub struct Learned {
     pub enums: Vec<ra_ap_hir::Enum>,
     // Functions whose `T: Ord` can't be a Java bound (see `bounds`).
     pub loose_fns: Vec<ra_ap_hir::Function>,
+    // Simple mode: error types another file throws, as their own file's class and their name in it.
+    pub exceptions: Vec<(String, String)>,
     // Functions whose `Fn(&mut T)` parameters are handed a `MutRef<T>` (see `visitors`).
     pub visit_fns: Vec<ra_ap_hir::Function>,
 }
@@ -365,6 +375,11 @@ impl Learned {
         for f in &other.slot_fns {
             if !self.slot_fns.contains(f) {
                 self.slot_fns.push(*f);
+            }
+        }
+        for e in &other.exceptions {
+            if !self.exceptions.contains(e) {
+                self.exceptions.push(e.clone());
             }
         }
         for f in &other.loose_fns {
@@ -454,6 +469,8 @@ pub fn lower_unit(
         hoist_in_lambda: false,
         pulled_iters: HashMap::new(),
         elem_aliases: HashMap::new(),
+        path: unit.path.clone(),
+        crate_params: HashSet::new(),
         module_names: crate::frontend::package_modules(sema.db)
             .into_iter()
             .filter(|m| m.name(sema.db).is_some())
@@ -467,6 +484,8 @@ pub fn lower_unit(
         forwarders: Vec::new(),
         slot_locals: Default::default(),
         watched: HashMap::new(),
+        shadowed: None,
+        getters: Default::default(),
         fn_effects: Default::default(),
         held: HashMap::new(),
         entry_aliases: HashMap::new(),
@@ -543,7 +562,9 @@ pub fn lower_unit(
     if crate::mode::simple() {
         crate::mode::set_throws(true);
         let verdict = throws::eligible(&cx, file.syntax());
-        crate::mode::set_throws(verdict.is_ok());
+        // The files of a crate call each other, so one file's Result values keep all of them.
+        let agreed = single || throws::all_eligible(&cx, &unit.package, &crate_files);
+        crate::mode::set_throws(verdict.is_ok() && agreed);
         if let Err((node, why)) = verdict {
             let text = node.text().to_string();
             let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -574,6 +595,11 @@ pub fn lower_unit(
     calls::dump_std_calls(&cx, file.syntax());
     senders::report_stored(&mut cx, file.syntax());
     if crate::mode::simple() {
+        for (home, name) in &known.exceptions {
+            if *home == cx.class_name {
+                throws::user_exception(&mut cx, name);
+            }
+        }
         cx.debug_to_string = items::debug_to_string_types(&crate_files);
         cx.mut_returns = mutret::analyze(&cx, file.syntax());
         let b = builders::analyze(&cx, file.syntax());
@@ -1346,9 +1372,32 @@ impl<'a, 'db> Cx<'a, 'db> {
         }
         self.method_names.insert(name.clone());
         if let Some(s) = self.scopes.last_mut() {
-            s.insert(rust.to_string(), name.clone());
+            self.shadowed = s.insert(rust.to_string(), name.clone());
         }
         name
+    }
+
+    // `let x = match x { .. }`: Java declares the new `x2` first, but inside `x` is still the old one.
+    pub fn declared_after<R>(
+        &mut self,
+        rust: &str,
+        java: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let old = self
+            .scopes
+            .iter()
+            .rev()
+            .skip(1)
+            .find_map(|s| s.get(rust))
+            .cloned();
+        let old = self.shadowed.take().or(old);
+        if let (Some(s), Some(old)) = (self.scopes.last_mut(), old) {
+            s.insert(rust.to_string(), old);
+        }
+        let r = f(self);
+        self.declare_as(rust, java);
+        r
     }
 
     // Makes `rust` stand for existing Java text (e.g. `STDIN`) in the current scope.

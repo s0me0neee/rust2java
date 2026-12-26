@@ -75,7 +75,7 @@ pub(super) fn fn_call(
         };
         if key == "BinaryHeap::with_capacity" {
             if let Some(capacity) = expr::call_args(cx, c, out).into_iter().next() {
-                super::super::stmt::push_discard(out, cx.line(c.syntax()), capacity);
+                super::super::stmt::push_discard(cx, out, cx.line(c.syntax()), capacity);
             }
             return Some(heap);
         }
@@ -456,7 +456,7 @@ pub(super) fn method(
             line,
             out,
         )?;
-        super::super::stmt::push_discard(out, line, result);
+        super::super::stmt::push_discard(cx, out, line, result);
         out.push(Stmt::new(
             line,
             StmtKind::Expr(Expr::call(Expr::name(deque.clone()), "clear", vec![])),
@@ -481,6 +481,23 @@ pub(super) fn method(
     {
         return Some(mutable_vec_predicate(cx, m, recv_ty, elem, key, out));
     }
+    // `v.extend(Some(x))` adds one item or none.
+    if key.ends_with("::extend")
+        && matches!(
+            recv_ty.strip_refs(),
+            Ty::Vec(_) | Ty::Set { .. } | Ty::Deque(_) | Ty::Heap(_)
+        )
+        && let Some(item) = m.arg_list().and_then(|a| a.args().next())
+        && matches!(cx.ty(&item).strip_refs(), Ty::Option(_))
+    {
+        let recv = expr::lower_expr(cx, &m.receiver()?, out);
+        let item = expr::lower_expr(cx, &item, out);
+        if matches!(&item, Expr::Raw(s) if s == "Optional.empty()") {
+            return Some(Expr::raw("null"));
+        }
+        let add = Expr::raw(format!("{}::add", render(&recv)));
+        return Some(Expr::call(item, "ifPresent", vec![add]));
+    }
     let Ty::Map { k, v, .. } = recv_ty.strip_refs() else {
         return None;
     };
@@ -502,12 +519,17 @@ pub(super) fn method(
             Ty::Iter(_) => source,
             Ty::Map { .. } => Expr::call(Expr::call(source, "entrySet", vec![]), "stream", vec![]),
             Ty::Vec(_) | Ty::Set { .. } | Ty::Deque(_) => Expr::call(source, "stream", vec![]),
+            Ty::Option(_) => source,
             _ => return Some(cx.unsupported(m.syntax(), "map extend source")),
+        };
+        let each = match source_ty.strip_refs() {
+            Ty::Option(_) => "ifPresent",
+            _ => "forEach",
         };
         let entry = cx.fresh("entry");
         return Some(Expr::call(
             stream,
-            "forEach",
+            each,
             vec![Expr::Lambda {
                 params: vec![entry.clone()],
                 body: LambdaBody::Expr(Box::new(Expr::call(
@@ -2871,7 +2893,7 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         && items
             .iter()
             .all(|e| matches!(e, Expr::New { ty, .. } if ty.starts_with(&variant)))
-        && in_tuple(cx, a.syntax());
+        && (in_tuple(cx, a.syntax()) || mixed(&items) && cloned_untyped(cx, a, &exprs[0]));
     let factory = if let Some(t) = cell_elem {
         (factory.0, format!("<{t}>{}", factory.1))
     } else if one_variant
@@ -2890,6 +2912,33 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         ty: "ArrayList<>".into(),
         args: vec![list],
     }
+}
+
+fn mixed(items: &[Expr]) -> bool {
+    let ty = |e: &Expr| match e {
+        Expr::New { ty, .. } => Some(ty.clone()),
+        _ => None,
+    };
+    items.iter().any(|e| ty(e) != ty(&items[0]))
+}
+
+// `[Event::Quit, Event::Key('a')].iter()`: javac infers `Record & Event`, whose two `clone()`s clash.
+fn cloned_untyped(cx: &Cx, a: &ast::ArrayExpr, first: &ast::Expr) -> bool {
+    let mut at = a.syntax().parent();
+    while let Some(p) = at.clone()
+        && (ast::RefExpr::can_cast(p.kind()) || ast::ParenExpr::can_cast(p.kind()))
+    {
+        at = p.parent();
+    }
+    let untyped = at.is_some_and(|p| {
+        ast::MethodCallExpr::can_cast(p.kind()) || ast::ForExpr::can_cast(p.kind())
+    });
+    untyped
+        && cx
+            .sema
+            .type_of_expr(first)
+            .and_then(|t| t.original.as_adt())
+            .is_some_and(|adt| crate::lower::items::derives_clone(cx, adt))
 }
 
 // `List.of(new Ok<>(1), new Err<>("e"))` infers an intersection type, not `Result`.
@@ -2951,9 +3000,14 @@ fn repeat(
             }
             _ => x,
         };
+        // `mapToObj(i -> new ArrayList<>(nCopies(8, Optional.empty())))` has no target type.
+        let item = match elem_ty.strip_refs() {
+            Ty::Option(_) if cx.lambda_depth > 0 && elem_ty.is_nameable() => elem_ty.boxed(),
+            _ => String::new(),
+        };
         let copies = Expr::call(Expr::raw("Collections"), "nCopies", vec![n, x]);
         return Expr::New {
-            ty: "ArrayList<>".into(),
+            ty: format!("ArrayList<{item}>"),
             args: vec![copies],
         };
     }

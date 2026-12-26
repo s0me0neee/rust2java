@@ -107,6 +107,10 @@ pub fn lower_macro_expr(cx: &mut Cx, m: &ast::MacroExpr, out: &mut Vec<Stmt>) ->
         "matches" => lower_matches(cx, &mc, out),
         "write" | "writeln" => lower_write(cx, &mc, out),
         "stringify" if let Some(text) = stringify_source(cx, &mc) => Expr::str_lit(&text),
+        "include_str" => match included_text(cx, &mc) {
+            Some(text) => Expr::str_lit(&text),
+            None => cx.unsupported(mc.syntax(), "this `include_str!`"),
+        },
         // Built-ins that expand to one literal.
         "stringify" | "concat" | "line" | "column" | "file" | "module_path" => {
             match cx
@@ -120,6 +124,15 @@ pub fn lower_macro_expr(cx: &mut Cx, m: &ast::MacroExpr, out: &mut Vec<Stmt>) ->
         }
         _ => lower_user_macro(cx, &mc, &name, out),
     }
+}
+
+fn included_text(cx: &Cx, mc: &ast::MacroCall) -> Option<String> {
+    let arg = mc.token_tree()?.syntax().text().to_string();
+    let path = arg.trim_matches(['(', ')', '[', ']', '{', '}']).trim();
+    let path = path.strip_prefix('"')?.strip_suffix('"')?;
+    let text = std::fs::read_to_string(cx.path.parent()?.join(path)).ok()?;
+    // The longest string constant a class file holds.
+    (text.len() < 65_536).then_some(text)
 }
 
 // rustc's `stringify!` text is the tokens' source; rust-analyzer re-spaces them (`v . len ()`).

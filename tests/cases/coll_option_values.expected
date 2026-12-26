@@ -1,0 +1,5 @@
+[1, 2, 3, 3]
+{3} [1] {1: 'a'}
+[[None, None, None], [None, None, Some('x')]]
+0 XXVII 2
+None Some(Date { y: 2023, d: 365 }) Date { y: 2024, d: 366 }

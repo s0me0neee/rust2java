@@ -3669,6 +3669,10 @@ fn lower_adaptor_core(
         // `next()` on a temporary iterator: its first element.
         "next" => call("findFirst", vec![]),
         "collect" => lower_collect(cx, m, src, &item, ret_ty, line, out),
+        // The user's own `From<Range<i32>>`.
+        "into" if matches!(ret_ty.strip_refs(), Ty::Adt { .. }) => {
+            super::std_map::into_value(cx, m.syntax(), src, &cx.ty(&m.receiver().unwrap()), ret_ty)
+        }
         _ => cx.unsupported(m.syntax(), &format!("iterator method `{name}`")),
     }
 }
@@ -4044,19 +4048,22 @@ fn lower_collect(
                 t.boxed()
             ))
         }
-        Ty::Result(ok, err) if matches!(ok.strip_refs(), Ty::Vec(_)) => {
+        Ty::Result(ok, err) if let Some(c) = Filled::of(cx, ok) => {
             cx.hoist_in_lambda = true;
             cx.needs_result = true;
-            let Ty::Vec(t) = ok.strip_refs() else {
-                unreachable!()
-            };
-            let (tb, eb) = (t.boxed(), err.boxed());
+            let (tb, eb) = (c.item.clone(), err.boxed());
             let (list, res, it) = (cx.fresh("items"), cx.fresh("collected"), cx.fresh("r"));
             let e = cx.fresh("e");
+            let (made, add) = (
+                c.declared(&list),
+                c.add(cx, &list, &format!("{it}.unwrap()")),
+            );
+            let whole = if c.new.is_empty() { "null" } else { &list };
             out.push(Stmt::new(line, StmtKind::Raw(format!(
-                "List<{tb}> {list} = new ArrayList<>(); Result<List<{tb}>, {eb}> {res} = new Ok<>({list}); \
+                "{made}Result<{}, {eb}> {res} = new Ok<>({whole}); \
                  for (Result<{tb}, {eb}> {it} : (Iterable<Result<{tb}, {eb}>>) {}::iterator) {{ \
-                 if ({it} instanceof Err<{tb}, {eb}>(var {e})) {{ {res} = new Err<>({e}); break; }} {list}.add({it}.unwrap()); }}",
+                 if ({it} instanceof Err<{tb}, {eb}>(var {e})) {{ {res} = new Err<>({e}); break; }}{add} }}",
+                c.ty,
                 render(&src)
             ))));
             Expr::name(res)
@@ -4083,19 +4090,24 @@ fn lower_collect(
             ))));
             Expr::name(res)
         }
-        Ty::Option(inner) if matches!(inner.strip_refs(), Ty::Vec(_)) => {
+        Ty::Option(inner)
+            if !inner.is_unit()
+                && let Some(c) = Filled::of(cx, inner) =>
+        {
             cx.hoist_in_lambda = true;
-            let Ty::Vec(t) = inner.strip_refs() else {
-                unreachable!()
-            };
-            let tb = t.boxed();
+            let tb = c.item.clone();
             let (list, res, it) = (cx.fresh("items"), cx.fresh("collected"), cx.fresh("o"));
-            out.push(Stmt::new(line, StmtKind::Raw(format!(
-                "List<{tb}> {list} = new ArrayList<>(); Optional<List<{tb}>> {res} = Optional.of({list}); \
+            let (made, add) = (c.declared(&list), c.add(cx, &list, &format!("{it}.get()")));
+            out.push(Stmt::new(
+                line,
+                StmtKind::Raw(format!(
+                    "{made}Optional<{}> {res} = Optional.of({list}); \
                  for (Optional<{tb}> {it} : (Iterable<Optional<{tb}>>) {}::iterator) {{ \
-                 if ({it}.isEmpty()) {{ {res} = Optional.empty(); break; }} {list}.add({it}.get()); }}",
-                render(&src)
-            ))));
+                 if ({it}.isEmpty()) {{ {res} = Optional.empty(); break; }}{add} }}",
+                    c.ty,
+                    render(&src)
+                )),
+            ));
             Expr::name(res)
         }
         // A crate type's own `FromIterator`: its static `from_iter(Stream)`.
@@ -4103,6 +4115,65 @@ fn lower_collect(
             Expr::static_call(format!("{java}.from_iter"), vec![src])
         }
         _ => cx.unsupported(m.syntax(), &format!("collect into `{}`", target.describe())),
+    }
+}
+
+// The collection inside a `Result<C, E>` or `Option<C>`, filled item by item until the first failure.
+struct Filled {
+    ty: String,
+    // How an empty one is made; `""` for `()`, which holds nothing.
+    new: String,
+    item: String,
+    map: bool,
+}
+
+impl Filled {
+    fn of(cx: &mut Cx, ty: &Ty) -> Option<Filled> {
+        use super::std_map::coll::ord_comparator;
+        let sorted = |cx: &mut Cx, class: &str, t: &Ty| match ord_comparator(cx, t) {
+            Some(cmp) => format!("new {class}<>({cmp})"),
+            None => format!("new {class}<>()"),
+        };
+        let ty = ty.strip_refs();
+        let (new, item, map) = match ty {
+            Ty::Vec(t) => ("new ArrayList<>()".into(), t.boxed(), false),
+            Ty::Deque(t) => ("new ArrayDeque<>()".into(), t.boxed(), false),
+            Ty::Set { ordered: false, t } => ("new HashSet<>()".into(), t.boxed(), false),
+            Ty::Set { t, .. } => (sorted(cx, "TreeSet", t), t.boxed(), false),
+            Ty::Map { ordered, k, v } => {
+                let new = match ordered {
+                    true => sorted(cx, "TreeMap", k),
+                    false => "new HashMap<>()".into(),
+                };
+                let item = format!("Map.Entry<{}, {}>", k.boxed(), v.boxed());
+                (new, item, true)
+            }
+            Ty::Unit => (String::new(), ty.boxed(), false),
+            _ => return None,
+        };
+        let ty = if ty.is_unit() { ty.boxed() } else { ty.java() };
+        Some(Filled { ty, new, item, map })
+    }
+
+    fn declared(&self, name: &str) -> String {
+        match self.new.as_str() {
+            "" => String::new(),
+            new => format!("{} {name} = {new}; ", self.ty),
+        }
+    }
+
+    fn add(&self, cx: &mut Cx, name: &str, item: &str) -> String {
+        if self.new.is_empty() {
+            return String::new();
+        }
+        if !self.map {
+            return format!(" {name}.add({item});");
+        }
+        let kv = cx.fresh("entry");
+        format!(
+            " {} {kv} = {item}; {name}.put({kv}.getKey(), {kv}.getValue());",
+            self.item
+        )
     }
 }
 

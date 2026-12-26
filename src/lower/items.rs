@@ -69,20 +69,21 @@ pub fn lower_source_file(cx: &mut Cx, file: &ast::SourceFile, is_root: bool) -> 
 }
 
 fn entry_point(cx: &mut Cx, file: &ast::SourceFile) -> String {
-    let result_err = file.items().find_map(|i| match i {
+    let ret = file.items().find_map(|i| match i {
         ast::Item::Fn(f) if f.name().is_some_and(|n| n.text() == "main") => f
             .ret_type()
             .and_then(|t| t.ty())
             .and_then(|t| cx.sema.resolve_type(&t))
-            .map(|t| cx.convert(&t))
-            .and_then(|t| match t.strip_refs() {
-                Ty::Result(_, e) => Some((**e).clone()),
-                _ => None,
-            }),
+            .map(|t| cx.convert(&t)),
         _ => None,
     });
-    let call = match result_err {
-        Some(err) => {
+    let call = match ret {
+        // An `ExitCode`.
+        Some(Ty::Int(_)) => "System.exit(main());".into(),
+        Some(Ty::Result(ok, _)) if crate::mode::throws() && matches!(*ok, Ty::Int(_)) => {
+            "System.exit(main());".into()
+        }
+        Some(Ty::Result(ok, err)) => {
             // The pattern variable is Object; user error types need their Java type for `debug()`.
             let value = if err.is_nameable() {
                 Expr::Cast(err.java(), Box::new(Expr::name("e")))
@@ -90,12 +91,18 @@ fn entry_point(cx: &mut Cx, file: &ast::SourceFile) -> String {
                 Expr::name("e")
             };
             let debug = crate::lower::fmt::debug(cx, value, &err);
-            format!(
-                "if (main() instanceof Err<?, ?>(var e)) {{ System.err.println(\"Error: \" + ({})); System.exit(1); }}",
+            let failed = format!(
+                "instanceof Err<?, ?>(var e)) {{ System.err.println(\"Error: \" + ({})); System.exit(1); }}",
                 crate::emit::render_expr(&debug)
-            )
+            );
+            match *ok {
+                Ty::Int(_) => {
+                    format!("var code = main(); if (code {failed} System.exit(code.unwrap());")
+                }
+                _ => format!("if (main() {failed}"),
+            }
         }
-        None => "main();".into(),
+        _ => "main();".into(),
     };
     let call = if cx.uses_threads {
         format!("GIL.lock(); {call}")
@@ -259,7 +266,20 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
         match item {
             ast::Item::Struct(s) => {
                 let impls = claim_impls(cx, items, adts[i], &mut claimed);
-                members.push(Member::Class(lower_struct(cx, s, adts[i], impls)));
+                // A field `world` hides the class of the module `world`.
+                let fields = match s.field_list() {
+                    Some(ast::FieldList::RecordFieldList(l)) => l.fields().collect(),
+                    _ => Vec::new(),
+                };
+                let names = fields
+                    .iter()
+                    .filter_map(|f| Some(escape_keyword(f.name()?.text().as_ref())))
+                    .filter(|n| cx.module_names.contains(n))
+                    .collect();
+                let package = cx.shared.package.clone();
+                let class =
+                    crate::frontend::hide(names, package, || lower_struct(cx, s, adts[i], impls));
+                members.push(Member::Class(class));
             }
             ast::Item::Enum(e) => {
                 let impls = claim_impls(cx, items, adts[i], &mut claimed);
@@ -589,7 +609,8 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
         .max()
         .unwrap_or(0)
         .max(cx.end_line(s.syntax()));
-    let generic_decls = generic_param_decls(cx, s.generic_param_list(), s.where_clause());
+    let mut generic_decls = generic_param_decls(cx, s.generic_param_list(), s.where_clause());
+    impl_bounds(cx, adt, &impls, &mut generic_decls);
     let generics = wrap_generics(&generic_decls);
     let derives = derives_of(s);
     // Simple mode: a struct nothing changes in place is a record.
@@ -623,6 +644,19 @@ fn lower_struct(cx: &mut Cx, s: &ast::Struct, adt: Option<Adt>, impls: Vec<&ast:
         let (impl_members, traits) = lower_guest_impls(cx, &guests, &target, close_line);
         members.extend(impl_members);
         implements.extend(traits);
+    }
+    if record {
+        // Java wants a record's accessor public.
+        for m in &mut members {
+            if let Member::Method(m) = m
+                && fields
+                    .iter()
+                    .any(|f| m.header.ends_with(&format!(" {}()", f.name)))
+                && !m.header.starts_with("public ")
+            {
+                m.header.insert_str(0, "public ");
+            }
+        }
     }
     if derives.iter().any(|d| d == "PartialOrd" || d == "Ord") {
         implements.push(format!("Comparable<{name}>"));
@@ -690,6 +724,42 @@ fn is_record(cx: &mut Cx, st: ra_ap_hir::Struct, s: &ast::Struct) -> bool {
             })
             .any(|t| interior_mut_text(&t.syntax().text().to_string()))
         && super::values::record_ok(cx, st)
+        && !shadows_accessor(cx, st)
+}
+
+// `fn x(&self)` that isn't just `self.x`: a record's own `x()` must return the field.
+fn shadows_accessor(cx: &Cx, st: ra_ap_hir::Struct) -> bool {
+    let fields = st.fields(cx.db);
+    crate::frontend::package_impls(cx.db)
+        .into_iter()
+        .filter(|i| i.self_ty(cx.db).as_adt() == Some(Adt::Struct(st)))
+        .flat_map(|i| i.items(cx.db))
+        .any(|item| {
+            let ra_ap_hir::AssocItem::Function(f) = item else {
+                return false;
+            };
+            let Some(field) = fields.iter().find(|x| x.name(cx.db) == f.name(cx.db)) else {
+                return false;
+            };
+            if f.self_param(cx.db).is_none() || f.assoc_fn_params(cx.db).len() != 1 {
+                return false;
+            }
+            let (own, read) = (cx.convert(&field.ty(cx.db)), cx.convert(&f.ret_type(cx.db)));
+            let body = cx.sema.source(f).and_then(|s| s.value.body());
+            let body: String = body.map_or(String::new(), |b| b.syntax().text().to_string());
+            let body = body
+                .trim_matches(['{', '}', ' ', '\n'])
+                .trim_start_matches('&');
+            let name = field.name(cx.db);
+            let rest = body
+                .strip_prefix("self.")
+                .and_then(|b| b.strip_prefix(name.as_str()));
+            let plain = matches!(
+                rest,
+                Some("" | ".clone()" | ".as_str()" | ".as_slice()" | ".as_ref()")
+            );
+            own.strip_refs().java() != read.strip_refs().java() || !plain
+        })
 }
 
 // A record's components are private fields: another file reads them through the accessors.
@@ -889,7 +959,8 @@ fn lower_enum(cx: &mut Cx, e: &ast::Enum, adt: Option<Adt>, impls: Vec<&ast::Imp
         .max()
         .unwrap_or(0)
         .max(cx.end_line(e.syntax()));
-    let generic_decls = generic_param_decls(cx, e.generic_param_list(), e.where_clause());
+    let mut generic_decls = generic_param_decls(cx, e.generic_param_list(), e.where_clause());
+    impl_bounds(cx, adt, &impls, &mut generic_decls);
     let generics = wrap_generics(&generic_decls);
     let derives = derives_of(e);
     let target = Target {
@@ -1100,10 +1171,14 @@ fn lower_variant_record(
         .map(|s| cx.end_line(s.value.syntax()))
         .unwrap_or(vline);
     let kind = v.kind(cx.db);
-    let fields: Vec<FieldInfo> = match v.source(cx.db) {
+    let mut fields: Vec<FieldInfo> = match v.source(cx.db) {
         Some(src) => field_list_info(cx, src.value.field_list()),
         None => Vec::new(),
     };
+    let names = java_field_names(cx, &v.fields(cx.db));
+    for (f, name) in fields.iter_mut().zip(names) {
+        f.name = name;
+    }
     let generics = enum_generics.to_string();
     let type_args = generic_arg_names(enum_generics);
     let components: Vec<String> = fields
@@ -1259,11 +1334,14 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
     };
     let mut decls = generic_param_decls(cx, t.generic_param_list(), t.where_clause());
     // Associated types are extra type parameters: `trait Shape { type Out; }` -> `Shape<Out>`.
-    decls.extend(
-        trait_assoc_type_names(t)
-            .into_iter()
-            .map(|n| escape_keyword(&n)),
-    );
+    if let Some(tr) = cx.sema.to_def(t) {
+        for item in tr.items(cx.db) {
+            if let ra_ap_hir::AssocItem::TypeAlias(a) = item {
+                let name = escape_keyword(a.name(cx.db).as_str());
+                decls.push(assoc_decl(cx, a, &name));
+            }
+        }
+    }
     let self_typed = cx
         .sema
         .to_def(t)
@@ -1452,28 +1530,55 @@ fn inherited_static_defaults(
 }
 
 // `impl<A, B, F: Fn(A) -> B> Iterator for Map<I, F>`: nowhere to declare `B` in Java.
+// `impl<U, V> Add<Length<V>> for Length<U>`: the method declares its operand's `V`.
+fn operand_params(cx: &mut Cx, imp: &ast::Impl) -> Vec<String> {
+    let binary = matches!(
+        std_trait_name(cx, imp).as_deref(),
+        Some("Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "From")
+    );
+    if !binary {
+        return Vec::new();
+    }
+    let undeclared: Vec<String> = undeclared_params(cx, imp)
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    let mut decls = generic_param_decls(cx, imp.generic_param_list(), imp.where_clause());
+    decls.retain(|d| undeclared.iter().any(|u| d.split(' ').next() == Some(u)));
+    decls
+}
+
+fn undeclared_params(cx: &Cx, imp: &ast::Impl) -> Vec<(String, SyntaxNode)> {
+    let list = imp.generic_param_list().into_iter();
+    list.flat_map(|l| l.type_or_const_params())
+        .filter_map(|p| match p {
+            ast::TypeOrConstParam::Type(tp) => Some(tp),
+            _ => None,
+        })
+        .filter(|tp| {
+            let def = cx.sema.to_def(tp);
+            def.is_some_and(|d| super::iter_params::is_undeclared(cx.db, d))
+        })
+        .map(|tp| {
+            let name = tp.name().map(|n| n.text().to_string());
+            (name.unwrap_or_default(), tp.syntax().clone())
+        })
+        .collect()
+}
+
 fn report_undeclared(cx: &mut Cx, imp: &ast::Impl) {
+    if !operand_params(cx, imp).is_empty() {
+        return;
+    }
     let items = imp.assoc_item_list().map(|l| l.syntax().text().to_string());
     let words: std::collections::HashSet<&str> = items
         .iter()
         .flat_map(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_'))
         .collect();
-    for p in imp
-        .generic_param_list()
-        .into_iter()
-        .flat_map(|l| l.type_or_const_params())
-    {
-        let ast::TypeOrConstParam::Type(tp) = p else {
-            continue;
-        };
-        let name = tp.name().map(|n| n.text().to_string()).unwrap_or_default();
-        let undeclared = cx
-            .sema
-            .to_def(&tp)
-            .is_some_and(|d| super::iter_params::is_undeclared(cx.db, d));
-        if undeclared && words.contains(name.as_str()) {
+    for (name, node) in undeclared_params(cx, imp) {
+        if words.contains(name.as_str()) {
             cx.unsupported(
-                tp.syntax(),
+                &node,
                 &format!("impl type parameter `{name}` that the type itself does not have"),
             );
         }
@@ -1570,7 +1675,10 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                         ""
                     };
                     let trait_impl = tr.is_some();
-                    let static_generics: &[String] = if is_static { &target.generics } else { &[] };
+                    let mut generics = operand_params(cx, imp);
+                    if is_static {
+                        generics.splice(0..0, target.generics.iter().cloned());
+                    }
                     let modifiers = if is_static {
                         if trait_impl {
                             "public static ".to_string()
@@ -1630,7 +1738,7 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                         cx,
                         &f,
                         &modifiers,
-                        static_generics,
+                        &generics,
                         self_param,
                         ret_override,
                         &boxing,
@@ -2642,25 +2750,25 @@ fn local_trait_args(cx: &mut Cx, imp: &ast::Impl, tr: Trait) -> Option<Vec<Strin
     for item in tr.items(cx.db) {
         if let ra_ap_hir::AssocItem::TypeAlias(ta) = item {
             let name = ta.name(cx.db).as_str().to_string();
-            args.push(super::traits::impl_assoc_type(cx, imp, &name)?.boxed());
+            let ty = super::traits::impl_assoc_type(cx, imp, &name)?;
+            let ordered = matches!(
+                ty.strip_refs(),
+                Ty::Tuple(_) | Ty::Vec(_) | Ty::Option(_) | Ty::Set { .. } | Ty::Map { .. }
+            ) && assoc_decl(cx, ta, &name).contains("Comparable<");
+            if ordered {
+                cx.unsupported(
+                    imp.syntax(),
+                    &format!("associated type `{name}: Ord` that Java can't compare"),
+                );
+            }
+            args.push(ty.boxed());
         }
     }
     (!args.is_empty()).then_some(args)
 }
 
-// A trait's associated type names, in declaration order.
-pub(crate) fn trait_assoc_type_names(t: &ast::Trait) -> Vec<String> {
-    t.assoc_item_list()
-        .into_iter()
-        .flat_map(|l| l.assoc_items())
-        .filter_map(|item| match item {
-            ast::AssocItem::TypeAlias(ta) => ta.name().map(|n| n.text().to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
 // `fn turned(mut self)` where the body gives `self` a new value: Java's `this` can't have one.
+// A `Copy` self is the callee's own: changing `this` would change the caller's.
 fn owned_self(cx: &mut Cx, f: &ast::Fn, line: u32, prelude: &mut Vec<Stmt>) {
     let this = f.param_list().and_then(|p| p.self_param());
     if this.is_none_or(|s| s.mut_token().is_none() || s.amp_token().is_some()) {
@@ -2681,9 +2789,18 @@ fn owned_self(cx: &mut Cx, f: &ast::Fn, line: u32, prelude: &mut Vec<Stmt>) {
                 && b.lhs().is_some_and(|l| cx.local_of_path(&l) == Some(local))
         })
     });
-    if !cell && !assigned {
+    let rust_ty = local.ty(cx.db);
+    let copied = !cell && rust_ty.is_copy(cx.db) && super::copies::fresh(cx, &rust_ty);
+    if !cell && !assigned && !copied {
         return;
     }
+    let own = match copied {
+        true => {
+            let this = Expr::name(cx.self_name.clone());
+            crate::emit::render_expr(&super::copies::copy(cx, this, &rust_ty))
+        }
+        false => cx.self_name.clone(),
+    };
     let java = cx.declare("self");
     let raw = ty.java();
     let raw = raw.split('<').next().unwrap_or(&raw);
@@ -2693,7 +2810,7 @@ fn owned_self(cx: &mut Cx, f: &ast::Fn, line: u32, prelude: &mut Vec<Stmt>) {
             format!("new {raw}[]{{{}}}", cx.self_name),
             format!("{java}[0]"),
         ),
-        false => (ty.java(), cx.self_name.clone(), java.clone()),
+        false => (ty.java(), own, java.clone()),
     };
     if cell {
         cx.cells.insert(local);
@@ -3121,7 +3238,7 @@ pub fn lower_ctor_call(
         && *cx.ty(&a).strip_refs() == Ty::Unit
     {
         let done = std::mem::replace(&mut args[0], Expr::str_lit("()"));
-        stmt::push_discard(out, cx.line(c.syntax()), done);
+        stmt::push_discard(cx, out, cx.line(c.syntax()), done);
     }
     if let Some(e) = std_map::lower_std_ctor(cx, c, path, &args) {
         return e;
@@ -3387,7 +3504,11 @@ fn lower_const(
     let cell = ast::Static::cast(node.clone())
         .and_then(|st| cx.sema.to_def(&st))
         .and_then(|st| super::std_map::ptr::array_cell(cx, &st.ty(cx.db)));
-    let ty = ty.map(|t| cx.type_ref(&t)).unwrap_or(Ty::Other("?".into()));
+    // rust-analyzer doesn't resolve every type written in a `static`.
+    let ty = match ast::Static::cast(node.clone()).and_then(|st| cx.sema.to_def(&st)) {
+        Some(st) => cx.convert(&st.ty(cx.db)),
+        None => ty.map(|t| cx.type_ref(&t)).unwrap_or(Ty::Other("?".into())),
+    };
     let body = body?;
     let saved = cx.save_method_state();
     cx.enter_method();
@@ -3604,11 +3725,16 @@ fn generic_param_decls(
             }
         }
         bounds.retain(|b| !(loose && b.starts_with("Comparable<")));
+        let own = tp.type_bound_list().into_iter().flat_map(|l| l.bounds());
+        let wheres = extra.iter().filter(|(n, _)| *n == name);
+        let all: Vec<_> = own.chain(wheres.flat_map(|(_, b)| b.clone())).collect();
+        let assocs = assoc_params(cx, &all, &name);
         if bounds.is_empty() {
             out.push(name);
         } else {
             out.push(format!("{name} extends {}", bounds.join(" & ")));
         }
+        out.extend(assocs);
     }
     out
 }
@@ -3646,6 +3772,249 @@ fn supertrait_java(cx: &Cx, b: &ast::TypeBound) -> Option<String> {
     }
 }
 
+// `P: Policy<K, Out = i32>`: its arguments and associated types; one not given is the method's own `POut`.
+fn bound_args(cx: &Cx, b: &ast::TypeBound, tr: Trait, param: &str) -> Option<Vec<String>> {
+    if super::open::self_typed(cx.db, tr) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for a in bound_generics(b) {
+        match a {
+            ast::GenericArg::TypeArg(t) => args.push(cx.type_ref(&t.ty()?).boxed()),
+            ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::LifetimeArg(_) => {}
+            ast::GenericArg::ConstArg(_) => return None,
+        }
+    }
+    for (name, given, _) in bound_assocs(cx, b, tr) {
+        args.push(match given {
+            Some(t) => cx.type_ref(&t).boxed(),
+            None if on_own_param(cx, b, tr, param) => format!("{param}{name}"),
+            None => return None,
+        });
+    }
+    (!args.is_empty()).then_some(args)
+}
+
+fn bound_generics(b: &ast::TypeBound) -> Vec<ast::GenericArg> {
+    use ast::HasGenericArgs;
+    let Some(ast::Type::PathType(pt)) = b.ty() else {
+        return Vec::new();
+    };
+    let list = pt
+        .path()
+        .and_then(|p| p.segment())
+        .and_then(|s| s.generic_arg_list());
+    list.into_iter().flat_map(|l| l.generic_args()).collect()
+}
+
+// Each associated type of `tr`: its name, what the bound says it is, and its declaration.
+fn bound_assocs(
+    cx: &Cx,
+    b: &ast::TypeBound,
+    tr: Trait,
+) -> Vec<(String, Option<ast::Type>, ra_ap_hir::TypeAlias)> {
+    let given = bound_generics(b);
+    let items = tr.items(cx.db).into_iter();
+    items
+        .filter_map(|i| match i {
+            ra_ap_hir::AssocItem::TypeAlias(a) => Some(a),
+            _ => None,
+        })
+        .map(|a| {
+            let name = a.name(cx.db).as_str().to_string();
+            let ty = given.iter().find_map(|g| match g {
+                ast::GenericArg::AssocTypeArg(g) if g.name_ref()?.text() == name.as_str() => g.ty(),
+                _ => None,
+            });
+            (name, ty, a)
+        })
+        .collect()
+}
+
+// Whether `b` bounds a type parameter that a function declares (see `frontend::has_fn_assocs`).
+fn on_own_param(cx: &Cx, b: &ast::TypeBound, tr: Trait, param: &str) -> bool {
+    let Some(f) = b
+        .syntax()
+        .ancestors()
+        .take_while(|n| !ast::BlockExpr::can_cast(n.kind()))
+        .find_map(ast::Fn::cast)
+    else {
+        return false;
+    };
+    f.generic_param_list()
+        .into_iter()
+        .flat_map(|l| l.generic_params())
+        .filter_map(|p| match p {
+            ast::GenericParam::TypeParam(tp) => cx.sema.to_def(&tp),
+            _ => None,
+        })
+        .any(|p| p.name(cx.db).as_str() == param && crate::frontend::has_fn_assocs(cx.db, p, tr))
+}
+
+// `GNode extends Comparable<GNode>` for `G: Graph` with `type Node: Ord`.
+fn assoc_params(cx: &mut Cx, bounds: &[ast::TypeBound], param: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in bounds {
+        let Some(tr) = bound_trait(cx, b).filter(|t| on_own_param(cx, b, *t, param)) else {
+            continue;
+        };
+        for (name, given, alias) in bound_assocs(cx, b, tr) {
+            if given.is_none() {
+                out.push(assoc_decl(cx, alias, &format!("{param}{name}")));
+            }
+        }
+    }
+    out
+}
+
+fn assoc_decl(cx: &mut Cx, alias: ra_ap_hir::TypeAlias, name: &str) -> String {
+    let list = cx
+        .sema
+        .source(alias)
+        .and_then(|s| s.value.type_bound_list());
+    let bounds: Vec<ast::TypeBound> = list.into_iter().flat_map(|l| l.bounds()).collect();
+    let bounds: Vec<String> = bounds
+        .iter()
+        .filter_map(|b| bound_java(cx, b, name))
+        .collect();
+    match bounds.is_empty() {
+        true => name.to_string(),
+        false => format!("{name} extends {}", bounds.join(" & ")),
+    }
+}
+
+// `impl<K, P: Policy<K>> Cache<K, P>`: Java states bounds on the class, so only those the impl calls.
+fn impl_bounds(cx: &mut Cx, adt: Option<Adt>, impls: &[&ast::Impl], decls: &mut [String]) {
+    let Some(adt) = adt else { return };
+    let own: Vec<String> = ra_ap_hir::GenericDef::from(adt)
+        .type_or_const_params(cx.db)
+        .into_iter()
+        .filter_map(|p| p.as_type_param(cx.db))
+        .map(|p| p.name(cx.db).as_str().to_string())
+        .collect();
+    for imp in impls {
+        let Some(self_ty) = imp.self_ty().and_then(|t| cx.sema.resolve_type(&t)) else {
+            continue;
+        };
+        // This impl's name for each parameter of the type.
+        let names: Vec<Option<String>> = self_ty
+            .type_arguments()
+            .map(|a| Some(a.as_type_param(cx.db)?.name(cx.db).as_str().to_string()))
+            .collect();
+        let mut params = param_bounds(imp);
+        params.retain(|(_, b)| {
+            b.iter()
+                .any(|b| bound_trait(cx, b).is_some_and(|t| is_crate(cx, t)))
+        });
+        if params.is_empty() {
+            continue;
+        }
+        let used = called_traits(cx, imp);
+        let diags = cx.diags.len();
+        for (p, bounds) in params {
+            let Some(at) = names.iter().position(|n| n.as_deref() == Some(&p)) else {
+                continue;
+            };
+            let Some(decl) = own.get(at).and_then(|n| decls.iter_mut().find(|d| *d == n)) else {
+                continue;
+            };
+            let mut java = Vec::new();
+            for b in bounds {
+                if bound_trait(cx, &b).is_some_and(|t| used.contains(&t)) {
+                    java.extend(bound_java(cx, &b, &p).map(|b| renamed(&b, &names, &own)));
+                    cx.crate_params.insert(own[at].clone());
+                }
+            }
+            if !java.is_empty() {
+                *decl = format!("{decl} extends {}", java.join(" & "));
+            }
+        }
+        cx.diags.truncate(diags);
+    }
+}
+
+fn is_crate(cx: &Cx, t: Trait) -> bool {
+    t.module(cx.db).krate(cx.db).origin(cx.db).is_local()
+}
+
+fn bound_trait(cx: &Cx, b: &ast::TypeBound) -> Option<Trait> {
+    let ast::Type::PathType(pt) = b.ty()? else {
+        return None;
+    };
+    match cx.sema.resolve_path(&pt.path()?)? {
+        ra_ap_hir::PathResolution::Def(ModuleDef::Trait(t)) => Some(t),
+        _ => None,
+    }
+}
+
+// Each type parameter of an impl with its bounds, `where` clauses included.
+fn param_bounds(imp: &ast::Impl) -> Vec<(String, Vec<ast::TypeBound>)> {
+    let list = |l: Option<ast::TypeBoundList>| l.into_iter().flat_map(|l| l.bounds()).collect();
+    let mut out: Vec<(String, Vec<ast::TypeBound>)> = Vec::new();
+    for p in imp
+        .generic_param_list()
+        .into_iter()
+        .flat_map(|l| l.generic_params())
+    {
+        if let ast::GenericParam::TypeParam(tp) = p
+            && let Some(n) = tp.name()
+        {
+            out.push((n.text().to_string(), list(tp.type_bound_list())));
+        }
+    }
+    for w in imp.where_clause().into_iter().flat_map(|w| w.predicates()) {
+        let name = w.ty().map(|t| t.syntax().text().to_string());
+        if let Some((_, b)) = out.iter_mut().find(|(n, _)| Some(n) == name.as_ref()) {
+            b.extend(list(w.type_bound_list()));
+        }
+    }
+    out
+}
+
+// The crate's traits whose methods an impl's body calls on a type parameter.
+fn called_traits(cx: &Cx, imp: &ast::Impl) -> Vec<Trait> {
+    use ra_ap_hir::AsAssocItem;
+    let mut out = Vec::new();
+    for n in cx.expanded_descendants(imp.syntax()) {
+        let f = if let Some(m) = ast::MethodCallExpr::cast(n.clone()) {
+            cx.sema.resolve_method_call(&m)
+        } else if let Some(p) = ast::PathExpr::cast(n) {
+            match p.path().and_then(|p| cx.sema.resolve_path(&p)) {
+                Some(ra_ap_hir::PathResolution::Def(ModuleDef::Function(f))) => Some(f),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(t) = f
+            .and_then(|f| f.as_assoc_item(cx.db))
+            .and_then(|i| i.container_trait(cx.db))
+            && is_crate(cx, t)
+        {
+            out.push(t);
+        }
+    }
+    out
+}
+
+// An impl's names for the type's parameters, as the type's own.
+fn renamed(text: &str, from: &[Option<String>], to: &[String]) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let end = match word(c) {
+            true => rest.find(|c| !word(c)).unwrap_or(rest.len()),
+            false => c.len_utf8(),
+        };
+        let part = &rest[..end];
+        let at = from.iter().position(|f| f.as_deref() == Some(part));
+        out.push_str(at.and_then(|i| to.get(i)).map_or(part, String::as_str));
+        rest = &rest[end..];
+    }
+    out
+}
+
 fn bound_java(cx: &mut Cx, b: &ast::TypeBound, param: &str) -> Option<String> {
     if b.question_mark_token().is_some() {
         return None;
@@ -3663,10 +4032,13 @@ fn bound_java(cx: &mut Cx, b: &ast::TypeBound, param: &str) -> Option<String> {
         if tr.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
             return match super::open::kind(cx.db, tr) {
                 super::open::Kind::Closed => {
+                    cx.crate_params.insert(param.to_string());
                     let name = trait_java_name(cx.db, cx.module, tr);
                     let typed = super::open::only_self_typed(cx.db, tr);
                     Some(if typed {
                         format!("{name}<{param}>")
+                    } else if let Some(args) = bound_args(cx, b, tr, param) {
+                        format!("{name}<{}>", args.join(", "))
                     } else {
                         name
                     })
@@ -3771,6 +4143,15 @@ pub fn debug_via_to_string(cx: &Cx, ty: &Ty) -> bool {
             .debug_to_string
             .contains(java.rsplit('.').next().unwrap_or(java)),
         _ => false,
+    }
+}
+
+pub(super) fn derives_clone(cx: &Cx, adt: Adt) -> bool {
+    let has = |list: Vec<String>| list.iter().any(|d| d == "Clone");
+    match adt {
+        Adt::Enum(e) => cx.sema.source(e).is_some_and(|s| has(derives_of(&s.value))),
+        Adt::Struct(s) => cx.sema.source(s).is_some_and(|s| has(derives_of(&s.value))),
+        Adt::Union(_) => false,
     }
 }
 
@@ -4073,7 +4454,7 @@ pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
         }
         // A user type prints through its `debug()`, which `String.valueOf` knows nothing of.
         Ty::Param(_) if !crate::mode::simple() => crate::lower::fmt::debug(cx, v, ty),
-        Ty::Param(_) => {
+        Ty::Param(p) if !cx.crate_params.contains(p) => {
             // Generic Debug: at least match Rust for the common String/char payloads.
             let s1 = format!("s{depth}");
             let c1 = format!("c{depth}");
@@ -4433,11 +4814,49 @@ pub fn java_field_names(cx: &Cx, fields: &[ra_ap_hir::Field]) -> Vec<String> {
             let s = n.as_str();
             if s.chars().all(|c| c.is_ascii_digit()) {
                 format!("_{s}")
+            } else if hides_method(cx, f, s) {
+                format!("{s}_")
             } else {
                 escape_keyword(s)
             }
         })
         .collect()
+}
+
+// `Circle { radius }` with `fn radius(&self)` on the enum: the record's accessor would override it.
+fn hides_method(cx: &Cx, f: &ra_ap_hir::Field, name: &str) -> bool {
+    let ra_ap_hir::Variant::EnumVariant(v) = f.parent_def(cx.db) else {
+        return false;
+    };
+    let e = v.parent_enum(cx.db);
+    if let Some(getters) = cx.getters.borrow().get(&e) {
+        return getters.contains(name);
+    }
+    let mut getters: std::collections::HashSet<String> =
+        ["debug", "clone", "toString", "hashCode", "variantIndex"]
+            .map(String::from)
+            .into();
+    for imp in crate::frontend::package_impls(cx.db) {
+        if imp.self_ty(cx.db).as_adt() != Some(Adt::Enum(e)) {
+            continue;
+        }
+        let inherited = imp.trait_(cx.db).map(|t| t.items(cx.db));
+        for item in imp
+            .items(cx.db)
+            .into_iter()
+            .chain(inherited.into_iter().flatten())
+        {
+            if let ra_ap_hir::AssocItem::Function(f) = item
+                && f.self_param(cx.db).is_some()
+                && f.assoc_fn_params(cx.db).len() == 1
+            {
+                getters.insert(f.name(cx.db).as_str().to_string());
+            }
+        }
+    }
+    let hides = getters.contains(name);
+    cx.getters.borrow_mut().insert(e, getters);
+    hides
 }
 
 // Records that `TupleN` is needed; emitted once per file on the last line.

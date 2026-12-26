@@ -1,0 +1,11 @@
+Ok({"a": 1, "b": 2}) Err("no = in b") Err("x: invalid digit found in string")
+Some({1, 2, 3}) None
+Ok([1, 2, 3]) Err(ParseIntError { kind: PosOverflow })
+Some(1) None
+Ok(()) Err("negative -2")
+(2, 4) ("x", "y")
+[(0, Num(1)), (1, Op('+'))]
+Num(1) Op('-') End 
+3
+[97, 98, 99]
+[[97, 98], [99]]

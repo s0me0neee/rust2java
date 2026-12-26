@@ -270,7 +270,7 @@ pub fn module_class_name(db: &RootDatabase, module: Module) -> String {
                 _ => None,
             };
             if inner.is_some_and(|n| n.as_str() == pascal) {
-                return rust;
+                return class_name(rust);
             }
         }
         for child in m.children(db) {
@@ -281,12 +281,20 @@ pub fn module_class_name(db: &RootDatabase, module: Module) -> String {
                     .unwrap_or_default(),
             ) == pascal
             {
-                return rust;
+                return class_name(rust);
             }
             stack.push(child);
         }
     }
     pascal
+}
+
+// `mod record;`: Java reserves some words for types only.
+fn class_name(rust: String) -> String {
+    match rust.as_str() {
+        "record" | "var" | "yield" | "sealed" | "permits" => format!("{rust}_"),
+        _ => crate::lower::escape_keyword(&rust),
+    }
 }
 
 // Fully qualified Java class path of a module, e.g. `Main`, `Geometry`, `Geometry.Inner`.
@@ -813,13 +821,17 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                     return inner;
                 }
                 "Ordering" => return Ty::Ordering,
+                "ExitCode" => return Ty::Int(crate::ty::Int::U8),
                 // Its Display text; `{:?}` prints that in quotes.
                 "TryFromSliceError" => return Ty::Str,
                 _ => {}
             }
         }
     }
-    if let Some(c) = ty.as_callable(db) {
+    // An unknown type claims to be a function that returns itself.
+    if !ty.is_unknown()
+        && let Some(c) = ty.as_callable(db)
+    {
         let params = c
             .params(db)
             .iter()
@@ -851,7 +863,31 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     if let Some(t) = projected(db, ty, &text) {
         return convert(sema, from, &t);
     }
-    Ty::Other(text)
+    match fn_assoc(db, ty, &text) {
+        Some(name) => Ty::Param(name),
+        None => Ty::Other(text),
+    }
+}
+
+// `G::Node` in `fn walk<G: Graph>`: the method declares a `GNode` of its own.
+fn fn_assoc(db: &RootDatabase, ty: &ra_ap_hir::Type<'_>, text: &str) -> Option<String> {
+    let tr = ty.as_associated_type_parent_trait(db)?;
+    let mut parts = Vec::new();
+    ty.walk(db, |t| parts.push(t));
+    let p = parts.get(1)?.as_type_param(db)?;
+    has_fn_assocs(db, p, tr)
+        .then(|| crate::lower::iter_params::java_name(db, p) + text.rsplit("::").next().unwrap())
+}
+
+// Whether `p`, bounded by `tr`, gets a Java type parameter for each of `tr`'s associated types.
+pub fn has_fn_assocs(db: &RootDatabase, p: ra_ap_hir::TypeParam, tr: ra_ap_hir::Trait) -> bool {
+    use crate::lower::open::{Kind, kind, self_typed};
+    matches!(p.parent(db), ra_ap_hir::GenericDef::Function(_))
+        && !p.is_implicit(db)
+        && tr.module(db).krate(db).origin(db).is_local()
+        && p.trait_bounds(db).contains(&tr)
+        && matches!(kind(db, tr), Kind::Closed)
+        && !self_typed(db, tr)
 }
 
 // `<Eval as Visitor>::Output`: what `impl Visitor for Eval` says it is.

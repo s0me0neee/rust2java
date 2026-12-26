@@ -1,0 +1,55 @@
+cell: a damp cell
+  you see: spoon, anvil
+  exits: east
+> look
+cell: a damp cell
+  you see: spoon, anvil
+  exits: east
+> take anvil
+anvil is too heavy
+> take spoon
+taken; you carry 1
+> west
+you can't go west
+> dance wildly
+I don't know how to "dance wildly"
+> go
+go what?
+> go up
+I don't know how to "go up"
+> e
+hall: a long hall
+  you see: key
+  exits: north west
+> get key
+taken; you carry 3
+> i
+hero carries 3/10
+  key       2
+  spoon     1
+> north
+yard: an open yard
+  you see: cart
+  exits: east south
+> drop key
+dropped
+> e
+the way east is locked; you need a key
+> take cart
+taken; you carry 10
+> drop spoon
+dropped
+> take cart
+there is no cart here
+> i
+hero carries 9/10
+  cart      9
+> drop cart
+dropped
+> take key
+taken; you carry 2
+> i
+hero carries 2/10
+  key       2
+> E
+you escaped in 18 turns with ["key"]

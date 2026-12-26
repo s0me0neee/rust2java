@@ -26,7 +26,7 @@ CASE=coll_,fmt_ cargo nextest run --test cases --no-capture      # cases whose n
 UPDATE_EXPECTED=1 CASE=<name> cargo nextest run --test cases      # record rustc's NAME.expected / NAME.exit
 SIMPLE=1 CASE=<name> cargo nextest run --test cases --no-capture  # same cases through -s
 NEEDS=1 ...                                    # also run *_needs_<area>_* cases (skipped by default)
-PROG=<name> cargo nextest run --test programs  # multi-file cargo projects in tests/programs/
+PROG=<name> cargo nextest run --test programs  # multi-file cargo projects in tests/programs/ (SIMPLE=1 too)
 UPDATE_GOLDEN=1 cargo nextest run --test simple   # rewrite tests/simple/*.java golden files
 cargo nextest run --test core_coverage         # every item in tests/core_api.txt must be called by some case
 tests/corpus/run.sh [name ...]                 # corpus programs, rustc vs exact vs simple; needs `cargo build --release`

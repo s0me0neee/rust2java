@@ -1,0 +1,4 @@
+ok 6
+failed: empty nothing
+failed: bad -4 other
+bad -1

@@ -384,7 +384,7 @@ pub fn try_converted(
             line,
             StmtKind::Expr(Expr::Assign(Box::new(Expr::name(v)), "=", Box::new(value))),
         )),
-        None => stmt::push_discard(&mut body, line, value),
+        None => stmt::push_discard(cx, &mut body, line, value),
     }
     cx.pop_scope();
     cx.method_names = taken;
@@ -636,15 +636,19 @@ pub fn exception_class(cx: &mut Cx, err: &Ty) -> String {
 // A user error type (non-generic, declared in this file) travels in its own exception class.
 fn user_error(ty: &Ty) -> Option<&str> {
     match ty.strip_refs() {
-        Ty::Adt { java, args, .. } if args.is_empty() && !java.contains('.') => Some(java),
+        Ty::Adt { java, args, .. } if args.is_empty() => Some(java),
         _ => None,
     }
 }
 
-// `AppErrorException`, declared once per file: it carries the error value, and its message is
-// the value's Display text.
-fn user_exception(cx: &mut Cx, name: &str) -> String {
-    let class = format!("{name}Exception");
+// `AppErrorException`, declared once in the error type's file; its message is the Display text.
+pub fn user_exception(cx: &mut Cx, name: &str) -> String {
+    let class = format!("{}Exception", name.rsplit('.').next().unwrap_or(name));
+    if let Some((home, inside)) = other_file(cx, name) {
+        let here = format!("{home}.{class}");
+        cx.learned.borrow_mut().exceptions.push((home, inside));
+        return here;
+    }
     let decl = format!(
         "static class {class} extends RuntimeException {{ final {name} error; {class}({name} error) {{ super(String.valueOf(error)); this.error = error; }} }}"
     );
@@ -652,6 +656,32 @@ fn user_exception(cx: &mut Cx, name: &str) -> String {
         cx.file_trailer.push(decl);
     }
     class
+}
+
+// `errors.AppError` seen from another file of the crate: that file's class and the rest.
+fn other_file(cx: &Cx, name: &str) -> Option<(String, String)> {
+    let package = cx.shared.package.as_ref()?;
+    let name = name.strip_prefix(&format!("{package}.")).unwrap_or(name);
+    let (home, inside) = name.split_once('.')?;
+    let file = crate::frontend::package_modules(cx.db)
+        .into_iter()
+        .any(|m| crate::frontend::module_java_path(cx.db, m) == home);
+    (file && home != cx.class_name).then(|| (home.to_string(), inside.to_string()))
+}
+
+thread_local! {
+    static AGREED: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::default();
+}
+
+// Whether every file of a package can turn its Results into exceptions.
+pub fn all_eligible(cx: &Cx, package: &str, files: &[SyntaxNode]) -> bool {
+    if let Some(known) = AGREED.with(|a| a.borrow().get(package).copied()) {
+        return known;
+    }
+    let all = files.iter().all(|f| eligible(cx, f).is_ok());
+    AGREED.with(|a| a.borrow_mut().insert(package.to_string(), all));
+    all
 }
 
 // `throw` for `Err(payload)`.
@@ -779,7 +809,7 @@ fn lower_try_catch(
         OkValue::Bind(Some(ip)) => {
             super::pat::bind_pattern(cx, &ast::Pat::IdentPat(ip), v, &mut body)
         }
-        OkValue::Bind(None) => stmt::push_discard(&mut body, line, v),
+        OkValue::Bind(None) => stmt::push_discard(cx, &mut body, line, v),
         OkValue::Arms(arms, dest) => {
             let ok_ty = match cx.ty(scrut).strip_refs() {
                 Ty::Result(ok, _) => (**ok).clone(),
@@ -1020,7 +1050,7 @@ pub fn result_method(
         ),
         "is_ok" | "is_err" => {
             let mut try_body = Vec::new();
-            stmt::push_discard(&mut try_body, line, recv);
+            stmt::push_discard(cx, &mut try_body, line, recv);
             let name_ok = name == "is_ok";
             let flag = cx
                 .take_let_target(m.syntax())

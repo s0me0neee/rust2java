@@ -1,0 +1,23 @@
+-- people
+CREATE people (name text, age int, admin bool)
+INSERT people ('Ann', 31, true), ('Bob', 25, false), ('Cid', null, false), ('Dee', 40, true)
+SELECT * FROM people
+SELECT name, age FROM people WHERE age > 24 AND admin = true ORDER age DESC
+SELECT name FROM people WHERE (age < 30 OR admin = true) AND name ! 'Ann'
+SELECT name, age FROM people ORDER age LIMIT 2
+UPDATE people SET admin = true, age = 26 WHERE name = 'Bob'
+DELETE people WHERE age = null
+SELECT * FROM people ORDER name desc
+INSERT people ('Eve', 'x', true)
+INSERT people ('Eve', 1)
+SELECT height FROM people
+SELECT * FROM pets
+CREATE people (a int)
+SELECT name people
+SELECT # FROM people
+CREATE t (a int, b blob)
+EXPLODE
+CREATE pets (name text)
+INSERT pets ('Rex')
+DROP pets
+DROP pets

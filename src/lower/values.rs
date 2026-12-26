@@ -291,13 +291,23 @@ pub fn copy_of(cx: &mut Cx, e: &ast::Expr, v: Expr) -> Expr {
     }
 }
 
+// `None`: a path that names no place.
+fn is_variant(cx: &Cx, e: &ast::Expr) -> bool {
+    use ra_ap_hir::{ModuleDef, PathResolution};
+    let ast::Expr::PathExpr(p) = e else {
+        return false;
+    };
+    let to = p.path().and_then(|p| cx.sema.resolve_path(&p));
+    matches!(to, Some(PathResolution::Def(ModuleDef::EnumVariant(_))))
+}
+
 fn needs_copy(cx: &mut Cx, e: &ast::Expr) -> bool {
     let is_place = match e {
         ast::Expr::PathExpr(_) | ast::Expr::FieldExpr(_) | ast::Expr::IndexExpr(_) => true,
         ast::Expr::PrefixExpr(p) => p.op_kind() == Some(ast::UnaryOp::Deref),
         _ => false,
     };
-    if !is_place || !is_value_use(e.syntax()) {
+    if !is_place || !is_value_use(e.syntax()) || is_variant(cx, e) {
         return false;
     }
     // `impl Clone { fn clone(&self) -> Self { *self } }` must not call itself.

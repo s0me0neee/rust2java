@@ -153,7 +153,7 @@ pub(super) fn with_write_backs(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) 
     let mut v = expr::lower_expr_inner(cx, e, out);
     let (ty, line) = (cx.ty(e), cx.line(e.syntax()));
     if ty.is_unit() && !cx.write_backs.is_empty() {
-        push_discard(out, line, v);
+        push_discard(cx, out, line, v);
         out.append(&mut cx.write_backs);
         v = Expr::raw("null");
     }
@@ -483,7 +483,9 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
                     init: None,
                 },
             ));
-            lower_to_dest(cx, &init, &Dest::Assign(name), out);
+            cx.declared_after(&rust_name, &name, |cx| {
+                lower_to_dest(cx, &init, &Dest::Assign(name.clone()), out)
+            });
         }
         Some(init) => {
             cx.read_only_literal = is_list_literal(&init) && cx.binding_read_only(ip);
@@ -590,7 +592,9 @@ fn lower_cell_let(
                 },
             ));
             if let Some(init) = init {
-                lower_to_dest(cx, &init, &Dest::Assign(format!("{name}[0]")), out);
+                cx.declared_after(rust_name, &name, |cx| {
+                    lower_to_dest(cx, &init, &Dest::Assign(format!("{name}[0]")), out)
+                });
             }
         }
     }
@@ -726,7 +730,7 @@ pub(super) fn slot_source(
     };
     if checked && missing.is_none() {
         let check = expr::lower_expr(cx, init, out);
-        push_discard(out, line, check);
+        push_discard(cx, out, line, check);
     }
     let map = super::pat::place(cx, &map_ast, out);
     let key = super::pat::place(cx, &key_ast, out);
@@ -1118,7 +1122,7 @@ pub fn lower_to_dest(cx: &mut Cx, e: &ast::Expr, dest: &Dest, out: &mut Vec<Stmt
         && cx.ty(e) == Ty::Never
     {
         let v = expr::lower_expr(cx, e, out);
-        push_discard(out, line, v);
+        push_discard(cx, out, line, v);
         out.push(Stmt::new(
             line,
             StmtKind::Throw(Expr::New {
@@ -1225,14 +1229,14 @@ fn lower_value_to_dest(
             match dest {
                 Dest::Discard => {
                     let v = expr::lower_expr(cx, e, out);
-                    push_discard(out, line, v);
+                    push_discard(cx, out, line, v);
                     out.append(&mut cx.write_backs);
                 }
                 Dest::Return => {
                     let unit_fn = cx.ret_ty.as_ref().is_none_or(Ty::is_unit);
                     if unit_fn {
                         let v = expr::lower_expr(cx, e, out);
-                        push_discard(out, line, v);
+                        push_discard(cx, out, line, v);
                         out.append(&mut cx.write_backs);
                         if !is_tail_of_fn(e) {
                             out.push(Stmt::new(line, StmtKind::Return(None)));
@@ -1263,7 +1267,7 @@ fn lower_value_to_dest(
                 Dest::Assign(var) => {
                     if ty.is_unit() {
                         let v = expr::lower_expr(cx, e, out);
-                        push_discard(out, line, v);
+                        push_discard(cx, out, line, v);
                     } else {
                         let v = expr::lower_expr(cx, e, out);
                         out.push(Stmt::new(
@@ -1305,8 +1309,49 @@ pub fn render(e: &Expr) -> String {
     crate::emit::render_expr(e)
 }
 
-pub fn push_discard(out: &mut Vec<Stmt>, line: u32, v: Expr) {
-    if v.is_statement_expr() {
+// `if (!v.isEmpty()) v.removeLast();` for a `v.pop();` whose Option nobody looks at.
+fn discarded_choice(cx: &mut Cx, line: u32, v: &Expr) -> Option<Stmt> {
+    let Expr::Ternary(cond, a, b) = v else {
+        return None;
+    };
+    let inner = |e: &Expr| match e {
+        Expr::Call {
+            recv: Some(o),
+            name,
+            args,
+        } if matches!(&**o, Expr::Raw(s) if s == "Optional") && name.starts_with("of") => {
+            args.first().cloned()
+        }
+        e => Some(e.clone()),
+    };
+    let mut block = |e: Expr| {
+        let mut stmts = Vec::new();
+        if !matches!(&e, Expr::Raw(s) if s.starts_with("Optional.") && s.ends_with("empty()")) {
+            push_discard(cx, &mut stmts, line, e);
+        }
+        crate::jir::Block {
+            stmts,
+            close_line: line,
+        }
+    };
+    let (a, b) = (block(inner(a)?), block(inner(b)?));
+    let (cond, then, els) = match (a.stmts.is_empty(), b.stmts.is_empty()) {
+        (true, true) => return None,
+        (true, false) => (Expr::Unary("!", cond.clone()), b, None),
+        (false, true) => ((**cond).clone(), a, None),
+        (false, false) => (
+            (**cond).clone(),
+            a,
+            Some(Box::new(Stmt::new(line, StmtKind::Block(b)))),
+        ),
+    };
+    Some(Stmt::new(line, StmtKind::If { cond, then, els }))
+}
+
+pub fn push_discard(cx: &mut Cx, out: &mut Vec<Stmt>, line: u32, v: Expr) {
+    if let Some(choice) = discarded_choice(cx, line, &v) {
+        out.push(choice);
+    } else if v.is_statement_expr() {
         out.push(Stmt::new(line, StmtKind::Expr(v)));
     } else if !matches!(&v, Expr::Name(_) | Expr::Raw(_))
         || matches!(&v, Expr::Raw(s) if s.contains('('))
@@ -1316,7 +1361,7 @@ pub fn push_discard(out: &mut Vec<Stmt>, line: u32, v: Expr) {
             line,
             StmtKind::Local {
                 ty: "var".into(),
-                name: "_unused".into(),
+                name: cx.fresh("_unused"),
                 init: Some(v),
             },
         ));

@@ -196,6 +196,20 @@ pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr
         "str::trim_start" => Expr::raw("String::stripLeading"),
         "str::trim_end" => Expr::raw("String::stripTrailing"),
         "str::len" | "String::len" => Expr::raw("String::length"),
+        "str::as_bytes" | "String::as_bytes" | "str::bytes" => {
+            lambda_params!(cx; s);
+            let body = match key.as_str() {
+                "str::bytes" => {
+                    let codes = Expr::call(Expr::name(&s), "chars", vec![]);
+                    Expr::call(codes, "boxed", vec![])
+                }
+                _ => bytes_of(Expr::name(&s)),
+            };
+            Expr::Lambda {
+                params: vec![s],
+                body: LambdaBody::Expr(Box::new(body)),
+            }
+        }
         "Vec::len" => Expr::raw("List::size"),
         "Vec::is_empty" => Expr::raw("List::isEmpty"),
         "str::is_empty" | "String::is_empty" => Expr::raw("String::isEmpty"),
@@ -758,6 +772,11 @@ pub(super) fn lower_small_method(
 }
 
 // ---- strings ---------------------------------------------------------------------------------
+
+fn bytes_of(s: Expr) -> Expr {
+    let codes = Expr::call(s, "chars", vec![]);
+    Expr::call(Expr::call(codes, "boxed", vec![]), "toList", vec![])
+}
 
 pub(super) fn lower_str_method(
     cx: &mut Cx,
@@ -1418,13 +1437,10 @@ pub(super) fn lower_str_method(
         "cmp" => return Some(Expr::call(recv, "compareTo", vec![b0])),
         // Rust yields UTF-8 bytes; Java's char codes are the same values for ASCII.
         "as_bytes" => {
-            let codes = Expr::call(recv, "chars", vec![]);
-            return Some(Expr::call(
-                Expr::call(codes, "boxed", vec![]),
-                "toList",
-                vec![],
-            ));
+            return Some(bytes_of(recv));
         }
+        // The user's own `From<&str>`.
+        "into" if matches!(ret.strip_refs(), Ty::Adt { .. }) => return None,
         "as_str" | "as_ref" | "to_owned" | "to_string" | "clone" | "into" => return Some(recv),
         "parse" => return Some(parse_expr(cx, _m, recv, ret, line, out)),
         "get" => {

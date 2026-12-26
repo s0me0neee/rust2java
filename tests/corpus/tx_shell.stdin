@@ -1,0 +1,12 @@
+echo hello world
+echo "a  b" 'c|d' # comment
+GREETING="good day"
+echo $GREETING $USER | upper
+echo the cat and the dog and the bird | split | sort | uniq
+seq 12 | grep 1 | sort -r | head 3
+seq x
+echo one two three | split | rev | wc
+nosuch thing
+echo "open
+X=1 echo $X$USER!
+| echo

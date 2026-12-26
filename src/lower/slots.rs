@@ -686,6 +686,8 @@ pub fn wants(cx: &Cx, e: &ast::Expr) -> bool {
         } else if let Some(l) = ast::LetStmt::cast(parent.clone()) {
             return match l.pat() {
                 Some(ast::Pat::IdentPat(ip)) => pat_is_slot(cx, &ip),
+                // `let (_, items) = v.last_mut()?`: Java shares the list by itself.
+                Some(p @ ast::Pat::TuplePat(_)) if !writes_part(cx, &p) => false,
                 _ => whole || !matches!(strip_parens(e), ast::Expr::RefExpr(_)),
             };
         } else if let Some(f) = ast::RecordExprField::cast(parent.clone()) {
@@ -1378,6 +1380,15 @@ fn matched_alias(
 }
 
 // `match self.slot() { Json::Num(n) => *n += 1, .. }`: names the place the call returns.
+// Whether a pattern binds a `&mut` that Java can only write through its place.
+fn writes_part(cx: &Cx, p: &ast::Pat) -> bool {
+    let idents = p.syntax().descendants().filter_map(ast::IdentPat::cast);
+    idents.into_iter().any(|ip| {
+        let ty = cx.raw_pat_ty(&ast::Pat::IdentPat(ip.clone()));
+        is_ref(cx, &ty) && needs_place(cx, &ip)
+    })
+}
+
 pub fn scrutinee(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Expr> {
     let e = strip_parens(e);
     if !expr::is_call_result(&e) || !is_ref(cx, &cx.raw_ty(&e)) {
@@ -1386,12 +1397,7 @@ pub fn scrutinee(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Expr
     let parent = e.syntax().parent()?;
     let written = stmt::matched_pats(&parent, e.syntax())
         .iter()
-        .flat_map(|p| p.syntax().descendants())
-        .filter_map(ast::IdentPat::cast)
-        .any(|ip| {
-            let ty = cx.raw_pat_ty(&ast::Pat::IdentPat(ip.clone()));
-            is_ref(cx, &ty) && needs_place(cx, &ip)
-        });
+        .any(|p| writes_part(cx, p));
     if !written {
         return None;
     }

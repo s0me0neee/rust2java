@@ -1317,7 +1317,7 @@ fn yielding_unit(cx: &mut Cx, f: Expr, line: u32) -> Expr {
         Expr::Lambda { params, body } => match body {
             LambdaBody::Expr(b) => {
                 let mut stmts = Vec::new();
-                crate::lower::stmt::push_discard(&mut stmts, line, *b);
+                crate::lower::stmt::push_discard(cx, &mut stmts, line, *b);
                 (params, stmts)
             }
             LambdaBody::Block(b) => (params, b.stmts),

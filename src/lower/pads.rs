@@ -13,6 +13,8 @@ pub enum Pads {
     No,
     Text,
     Number { signed: bool },
+    // `f.pad("NULL")` in some arms, `n.fmt(f)` in others: the variants shown as numbers, if known.
+    Any(Option<Vec<String>>),
     // The whole impl is `self.field.fmt(f)`.
     Field(String, Ty),
     Mixed,
@@ -72,6 +74,7 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
         return Pads::Field(name, ty);
     }
     let mut found: Option<Pads> = None;
+    let mut numbers = Vec::new();
     for n in cx.expanded_descendants(body.syntax()) {
         let Some(e) = ast::Expr::cast(n) else {
             continue;
@@ -98,6 +101,9 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
                 None => continue,
             },
         };
+        if matches!(here, Pads::Number { .. }) {
+            numbers.push(arm_variants(cx, e.syntax()));
+        }
         found = Some(match (found, here) {
             (None, p) => p,
             (Some(Pads::No), Pads::No) => Pads::No,
@@ -105,10 +111,48 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
             (Some(Pads::Number { signed: a }), Pads::Number { signed: b }) => {
                 Pads::Number { signed: a || b }
             }
+            (Some(Pads::Text | Pads::Any(_)), Pads::Number { .. } | Pads::Text)
+            | (Some(Pads::Number { .. }), Pads::Text) => Pads::Any(None),
             _ => Pads::Mixed,
         });
     }
-    found.unwrap_or(Pads::No)
+    match found {
+        Some(Pads::Any(_)) => {
+            let known: Option<Vec<Vec<String>>> = numbers.into_iter().collect();
+            Pads::Any(known.map(|v| v.concat()))
+        }
+        p => p.unwrap_or(Pads::No),
+    }
+}
+
+// The records of the `match self` arm that `node` is in.
+fn arm_variants(cx: &Cx, node: &SyntaxNode) -> Option<Vec<String>> {
+    let arm = node.ancestors().find_map(ast::MatchArm::cast)?;
+    let scrutinee = arm.syntax().ancestors().find_map(ast::MatchExpr::cast)?;
+    let text = scrutinee.expr()?.syntax().text().to_string();
+    if !matches!(text.as_str(), "self" | "*self") || arm.guard().is_some() {
+        return None;
+    }
+    let pats: Vec<ast::Pat> = match arm.pat()? {
+        ast::Pat::OrPat(o) => o.pats().collect(),
+        p => vec![p],
+    };
+    let variant = |p: ast::Pat| {
+        let path = match p {
+            ast::Pat::TupleStructPat(p) => p.path(),
+            ast::Pat::RecordPat(p) => p.path(),
+            _ => None,
+        }?;
+        match cx.sema.resolve_path(&path)? {
+            ra_ap_hir::PathResolution::Def(ra_ap_hir::ModuleDef::EnumVariant(v))
+                if !crate::frontend::is_written(v.parent_enum(cx.db)) =>
+            {
+                Some(items::variant_java_name(cx, v))
+            }
+            _ => None,
+        }
+    };
+    pats.into_iter().map(variant).collect()
 }
 
 // `self.0` / `&self.name`: the field's Java name and type, unless generic.

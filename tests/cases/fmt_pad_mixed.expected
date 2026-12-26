@@ -1,0 +1,6 @@
+[NULL|-42|ab |yes]
+[NULL  |   -42|ab    |yes   ]
+[  NULL] [NULL  ] [*NULL**] NULL
+[   -42] [-42   ] [**-42**] -42
+[    ab] [ab    ] [**ab***] ab
+[   yes] [yes   ] [**yes**] yes
