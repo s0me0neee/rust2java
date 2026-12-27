@@ -121,7 +121,9 @@ pub struct Cx<'a, 'db> {
     pub fn_def: Option<ra_ap_hir::Function>,
     // Functions found to copy a `T` without the `UnaryOperator<T>` that does it.
     pub learned: std::cell::RefCell<Learned>,
-    pub wide: wide::Wide<'db>,
+    pub wide: std::rc::Rc<wide::Wide<'db>>,
+    // Expressions being lowered before their value is cast for its place (see `wide`).
+    pub uncast: HashSet<SyntaxNode>,
     // `(trait, const)` pairs read through a type parameter or `Self` (computed on first use).
     pub generic_consts: Option<HashSet<(String, String)>>,
     // The statement-level call whose `&mut field` arguments may use a temporary cell, and the
@@ -401,11 +403,12 @@ impl Learned {
 }
 
 // `single`: the crate is this one file. `known`: what earlier rounds learned.
-pub fn lower_unit(
-    sema: &Semantics<'_, RootDatabase>,
+pub fn lower_unit<'db>(
+    sema: &Semantics<'db, RootDatabase>,
     unit: &Unit,
     single: bool,
     known: &Learned,
+    wide: &std::rc::Rc<wide::Wide<'db>>,
 ) -> Lowered {
     crate::frontend::enter_package(&unit.crates);
     let file = sema.parse(unit.file_id);
@@ -455,10 +458,8 @@ pub fn lower_unit(
         fn_def: None,
         learned: Default::default(),
         known: known.clone(),
-        wide: wide::Wide {
-            locals: HashSet::new(),
-            ops: HashSet::new(),
-        },
+        wide: wide.clone(),
+        uncast: HashSet::new(),
         generic_consts: None,
         write_back_call: None,
         write_backs: Vec::new(),
@@ -578,13 +579,7 @@ pub fn lower_unit(
             );
         }
     }
-    cx.wide = wide::analyze(&cx, file.syntax());
     let guests = items::guest_files(&cx, unit.file_id);
-    for g in &guests {
-        let w = wide::analyze(&cx, g);
-        cx.wide.locals.extend(w.locals);
-        cx.wide.ops.extend(w.ops);
-    }
     // Both modes: `T::default()` needs a `Supplier<T>` handed down from the call sites.
     generics::analyze(&mut cx, &crate_files);
     for (f, name) in &known.copiers {
@@ -770,7 +765,7 @@ impl<'a, 'db> Cx<'a, 'db> {
     // `ty` with every `&mut` as Rust has it, also where Java keeps a `MutRef`.
     pub fn raw_ty(&self, e: &ast::Expr) -> Ty {
         match self.sema.type_of_expr(e) {
-            Some(info) => self.convert(&info.original),
+            Some(info) => self.widened(e.syntax(), self.convert(&info.original)),
             None => Ty::Other("{unknown}".into()),
         }
     }
@@ -778,7 +773,7 @@ impl<'a, 'db> Cx<'a, 'db> {
     // Type after coercions (what the surrounding context receives).
     pub fn adjusted_ty(&self, e: &ast::Expr) -> Ty {
         match self.sema.type_of_expr(e) {
-            Some(info) => self.convert(&info.adjusted()),
+            Some(info) => self.widened(e.syntax(), self.convert(&info.adjusted())),
             None => Ty::Other("{unknown}".into()),
         }
     }
@@ -794,14 +789,14 @@ impl<'a, 'db> Cx<'a, 'db> {
 
     pub fn raw_pat_ty(&self, p: &ast::Pat) -> Ty {
         match self.sema.type_of_pat(p) {
-            Some(info) => self.convert(&info.original),
+            Some(info) => self.widened(p.syntax(), self.convert(&info.original)),
             None => Ty::Other("{unknown}".into()),
         }
     }
 
     pub fn type_ref(&self, t: &ast::Type) -> Ty {
         match self.sema.resolve_type(t) {
-            Some(t) => self.convert(&t),
+            Some(rust) => self.widened(t.syntax(), self.convert(&rust)),
             None => Ty::Other(t.syntax().text().to_string()),
         }
     }

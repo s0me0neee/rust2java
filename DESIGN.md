@@ -168,7 +168,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 | `i8` | `byte` |
 | `u8` | `int` |
 | `i16`/`u16` | `short` |
-| `i32`/`u32`, `isize`/`usize` | `int`; a `usize`/`isize` local that only accumulates is `long` (§6.1) |
+| `i32`/`u32`, `isize`/`usize` | `int`; a `usize`/`isize` that is multiplied or summed is `long` (§6.1) |
 | `i64`/`u64` | `long` |
 | `i128`/`u128` | `java.math.BigInteger` (`Ty::Big`); exact mode wraps results back into 128 bits like `rustc -O` |
 | `f32`/`f64` | `float`/`double` |
@@ -195,7 +195,12 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 
 ### 6.1 Integers
 
-- **64-bit `usize` totals.** Rust's `usize` is 64-bit, Java's index type is `int`. A `usize`/`isize` local that grows (`*`, `<<`, `sum`, `+=` of a non-literal) and is only accumulated, compared, printed or cast to a 64-bit type is declared `long`, and the products and sums feeding it are widened: `long pairs = (long) n * (n - 1) / 2;`, `ans += (long) v.get(i) * v.get(i);`, `mapToLong(..).sum()`. Indexes, parameters, returns and fields stay `int`, so values past 2^31 there still wrap.
+- **64-bit `usize` totals.** Rust's `usize` is 64-bit, Java's index type is `int`. A `usize`/`isize` value that is multiplied or summed (`*`, `<<`, `pow`, `sum()`, `product()`, `+=` of a non-literal), or that starts as a literal no `int` holds, is a `long`, and so is everything it flows into: locals, parameters, returns, fields, tuple parts, container elements, closure arguments and associated types, across files. Whatever is used as an index, a length, a count or a loop bound stays `int`.
+  - `long area(int w, int h) { return (long) w * h; }`, `ans += (long) v.get(i) * v.get(i);`, `List<Long> size`, `mapToLong(..).sum()`.
+  - A `long` that has to be an index is cast there: `v.get((int) (h % v.size()))`.
+  - `len * 2` and products of small literals stay `int`, unless they land in a `long`.
+  - `usize::MAX` is `Long.MAX_VALUE` where its place is a `long`, else `Integer.MAX_VALUE`.
+  - One analysis over the whole program decides this before any file is lowered (`lower/wide/`). A value it can't follow stays `int`; §21 lists those.
 - Arithmetic uses Java's natural wrapping. Division and remainder truncate the same way in both languages. Dividing by zero throws `ArithmeticException`, which becomes a panic with exit code 101.
 - `byte` and `short` arithmetic promotes to `int` in Java, so an assignment back to an `i8`/`i16`/`u16` place gets the cast Java requires: `(byte) (a + b)`. `u8` is a plain `int`, so it needs no casts, and byte literals `b'a'` become `'a'`.
 - `as` casts become Java casts. Both languages wrap when narrowing an integer, and both saturate (with NaN → 0) when casting a float to an integer.
@@ -764,7 +769,7 @@ Programs that hit these compile and run, but can print something different from 
 
 | Area | Difference |
 |---|---|
-| `usize`/`isize` past 2^31 | Only accumulating locals are widened to `long` (§6.1); parameters, returns, fields and indexes stay `int` and wrap. `usize::MAX`/`isize::MAX` are the `int` limits. |
+| `usize`/`isize` past 2^31 | Values that are multiplied or summed are `long` (§6.1). These stay `int` and wrap: a value also used as an index or length, numbers in a `Cell`, `Mutex`, `RwLock` or atomic, trait constants, the parameters and results of std trait impls other than `next`, `from` and `index` (`impl Mul` returning `usize`), and values passed through std methods the analysis doesn't know. A wide `usize` past 2^63 prints as negative. `usize::MAX`/`isize::MAX` are Java's limits. |
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
 | `{:.N}` in simple mode | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). Infinity prints as `Infinity`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
@@ -902,7 +907,7 @@ What it shows:
 | `io::Error`, `ParseIntError`, `Box<dyn Error>` | `Result` payloads | `UncheckedIOException` (wrapping at the call), `NumberFormatException`, `Exception`. `main` that returns `Result` becomes `main(...) throws Exception`. |
 | `panic!`, `unreachable!`, `assert!` | `throw new RuntimeException(..)` | `throw new IllegalStateException(msg)`, `throw new AssertionError()`, `if (!c) throw new AssertionError(msg)` |
 | `Option` | `Optional` everywhere | `Optional` in signatures and fields. Map lookups and locals use null: `Integer v = m.get(k); if (v != null)`. `opt.unwrap()` becomes `opt.get()`. |
-| Integers | Unsigned display/compare/divide helpers, masks, narrowing casts, widened `usize` locals | Plain `int`/`long` arithmetic. `u64` is `long`, printed as-is. `wrapping_*` are plain operators, `checked_*` use `Math.addExact`, `pow` is `(long) Math.pow`. |
+| Integers | Unsigned display/compare/divide helpers, masks, narrowing casts, widened `usize` values | Plain `int`/`long` arithmetic. `u64` is `long`, printed as-is. `wrapping_*` are plain operators, `checked_*` use `Math.addExact`, `pow` is `(long) Math.pow`. |
 | `{:?}` | `debug_str`/`debug_float` helpers, quoted strings, `Some(..)` | `toString()`. Lists, maps and records already print `[1, 2]`, `{a=1}`, `Point[x=1, y=2]`, and `#[derive(Debug)]` makes no generated `debug()`. Width and precision use `String.format`/`printf`. |
 | `println!` | String concatenation | `System.out.println(a + " " + b)`, or `System.out.printf("%5.2f%n", x)` when the line has format specs. |
 | Tuples | `Map.Entry`, generated `Tuple3` | A named `record` when a tuple type repeats (`record Edge(int to, long w)`). `Map.entry` stays for map iteration. |

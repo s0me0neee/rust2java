@@ -12,6 +12,8 @@ pub enum Int {
     U64,
     U128,
     Usize,
+    // A `usize` that Java keeps in a `long` (see `lower::wide`).
+    Usize64,
 }
 
 impl Int {
@@ -34,7 +36,10 @@ impl Int {
     }
 
     pub fn is_long(self) -> bool {
-        matches!(self, Int::I64 | Int::U64 | Int::I128 | Int::U128)
+        matches!(
+            self,
+            Int::I64 | Int::U64 | Int::I128 | Int::U128 | Int::Usize64
+        )
     }
 
     // 128-bit integers are `java.math.BigInteger` objects, not primitives.
@@ -50,7 +55,7 @@ impl Int {
     pub fn is_unsigned(self) -> bool {
         matches!(
             self,
-            Int::U8 | Int::U16 | Int::U32 | Int::U64 | Int::U128 | Int::Usize
+            Int::U8 | Int::U16 | Int::U32 | Int::U64 | Int::U128 | Int::Usize | Int::Usize64
         )
     }
 
@@ -58,7 +63,7 @@ impl Int {
         match self {
             Int::I8 => "byte",
             Int::I16 | Int::U16 => "short",
-            Int::I64 | Int::U64 | Int::I128 | Int::U128 => "long",
+            i if i.is_long() => "long",
             _ => "int",
         }
     }
@@ -213,6 +218,8 @@ pub enum Ty {
     Param(String),
     // Unsupported or unknown; carries Rust's rendering for diagnostics.
     Other(String),
+    // A `usize` whose Java width is still open: only inside `lower::wide`.
+    Slot(u32),
 }
 
 impl Ty {
@@ -329,16 +336,25 @@ impl Ty {
             Ty::Param(p) => p.clone(),
             // Simple mode: parse errors are what Java throws for them.
             Ty::Other(n) if simple_parse_error(n) => "NumberFormatException".into(),
-            Ty::Other(_) => "Object".into(),
+            Ty::Other(_) | Ty::Slot(_) => "Object".into(),
         }
     }
 
     // This type with each type parameter `f` knows replaced.
     pub fn map_params(&self, f: &dyn Fn(&str) -> Option<Ty>) -> Ty {
-        let go = |t: &Ty| Box::new(t.map_params(f));
-        let all = |ts: &[Ty]| ts.iter().map(|t| t.map_params(f)).collect::<Vec<_>>();
+        self.map(&mut |t| match t {
+            Ty::Param(p) | Ty::Other(p) => f(p),
+            _ => None,
+        })
+    }
+
+    // This type with every part `f` answers for replaced, visited left to right.
+    pub fn map(&self, f: &mut dyn FnMut(&Ty) -> Option<Ty>) -> Ty {
+        if let Some(t) = f(self) {
+            return t;
+        }
+        let mut go = |t: &Ty| Box::new(t.map(f));
         match self {
-            Ty::Param(p) | Ty::Other(p) => f(p).unwrap_or_else(|| self.clone()),
             Ty::Vec(t) => Ty::Vec(go(t)),
             Ty::Deque(t) => Ty::Deque(go(t)),
             Ty::Heap(t) => Ty::Heap(go(t)),
@@ -355,7 +371,7 @@ impl Ty {
                 v: go(v),
             },
             Ty::Result(a, b) => Ty::Result(go(a), go(b)),
-            Ty::Tuple(ts) => Ty::Tuple(all(ts)),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| t.map(f)).collect()),
             Ty::Ref { mutable, inner } => Ty::Ref {
                 mutable: *mutable,
                 inner: go(inner),
@@ -368,12 +384,12 @@ impl Ty {
             } => Ty::Adt {
                 name: name.clone(),
                 java: java.clone(),
-                args: all(args),
+                args: args.iter().map(|t| t.map(f)).collect(),
                 written: *written,
             },
             Ty::Fn { params, ret } => Ty::Fn {
-                params: all(params),
-                ret: go(ret),
+                params: params.iter().map(|t| t.map(f)).collect(),
+                ret: Box::new(ret.map(f)),
             },
             _ => self.clone(),
         }

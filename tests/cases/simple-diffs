@@ -38,6 +38,8 @@ iter_two_sources iter_zip_rev_loop num_order opt_order ptr_closure_generic
 ptr_get_mut_try text_order traits_into_param
 coll_into_keys coll_option_values items_field_getter iter_collect_fallible ptr_last_mut_tuple
 traits_assoc_params traits_impl_bounds
+num_wide_assoc num_wide_colls num_wide_index num_wide_iters num_wide_lexer num_wide_misc num_wide_mix
+num_wide_structs
 
 # `parse().unwrap_or(f())` is a `try`/`catch`, so `f` runs only when it is needed (also above):
 # text_order
@@ -46,6 +48,7 @@ traits_assoc_params traits_impl_bounds
 coll_ord_keys fmt_unsigned_debug iter_custom_impls iter_pulled_rest num_conversions
 num_edge_cases num_int_methods num_unsigned prog_bitops prog_numeric short_dbg_derive
 short_err_parse short_fmtw_width std_num num_method_values num_narrow_literals num_u16_shift
+num_wide_loops
 
 # Java's double formatting: 1.0E16, Infinity, `%.2f` rounding up at a 5.
 fmt_debug prog_fmtx fmt_float_rounding

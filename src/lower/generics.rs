@@ -279,9 +279,9 @@ pub(super) fn static_fn_ty(cx: &Cx, func: Function, u: &str) -> Option<Ty> {
     let params: Vec<Ty> = func
         .assoc_fn_params(cx.db)
         .iter()
-        .map(|p| self_as(&cx.convert(p.ty()), u))
+        .map(|p| self_as(&cx.param_ty(&p), u))
         .collect();
-    let ret = self_as(&cx.convert(&func.ret_type(cx.db)), u);
+    let ret = self_as(&cx.ret_ty_of(func), u);
     let ty = Ty::Fn {
         params,
         ret: Box::new(ret),
@@ -628,9 +628,9 @@ fn calls(cx: &Cx, body: &SyntaxNode) -> Vec<(Function, Vec<Ty>, Ty, SyntaxNode)>
 pub(super) fn substitute(cx: &Cx, f: Function, arg_tys: &[Ty], ret: &Ty) -> HashMap<String, Ty> {
     let mut subst = HashMap::new();
     for (param, arg) in f.assoc_fn_params(cx.db).iter().zip(arg_tys) {
-        unify(&cx.convert(&param.ty()), arg, &mut subst);
+        unify(&cx.param_ty(&param), arg, &mut subst);
     }
-    unify(&cx.convert(&f.ret_type(cx.db)), ret, &mut subst);
+    unify(&cx.ret_ty_of(f), ret, &mut subst);
     subst
 }
 

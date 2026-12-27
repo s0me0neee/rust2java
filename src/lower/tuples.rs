@@ -72,7 +72,7 @@ fn generic_pairs(cx: &Cx, call: &ast::Expr) -> Vec<Vec<Ty>> {
     let skip = usize::from(f.self_param(cx.db).is_some());
     for (p, a) in params.iter().skip(skip).zip(args.args()) {
         let mut generic = false;
-        walk(&cx.convert(p.ty()), &mut |ts| {
+        walk(&cx.param_ty(&p), &mut |ts| {
             generic |= ts.iter().any(has_param)
         });
         if generic {
@@ -103,8 +103,8 @@ fn generic_overrides(cx: &Cx, f: &ast::Fn) -> Vec<Vec<Ty>> {
     };
     let types = |f: ra_ap_hir::Function| {
         let params = f.assoc_fn_params(cx.db);
-        let mut out: Vec<Ty> = params.iter().map(|p| cx.convert(p.ty())).collect();
-        out.push(cx.convert(&f.ret_type(cx.db)));
+        let mut out: Vec<Ty> = params.iter().map(|p| cx.param_ty(&p)).collect();
+        out.push(cx.ret_ty_of(f));
         out
     };
     let mut out = Vec::new();
@@ -150,7 +150,7 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
             if let Some(f) = called_fn(cx, &e)
                 && super::calls::is_local_fn(cx, f)
             {
-                generic_parts(&cx.convert(&f.ret_type(cx.db)), &t, &mut excluded);
+                generic_parts(&cx.ret_ty_of(f), &t, &mut excluded);
             }
             for ts in generic_pairs(cx, &e) {
                 excluded.insert(key(&ts));

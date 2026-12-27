@@ -310,20 +310,12 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
     if super::std_map::sync::lower_wait_let(cx, l, out) {
         return;
     }
-    let mut ty = match l.ty() {
+    let ty = match l.ty() {
         Some(t) if !matches!(&p, ast::Pat::IdentPat(ip) if super::slots::pat_is_slot(cx, ip)) => {
             cx.type_ref(&t)
         }
         _ => cx.pat_ty(&p),
     };
-    if let ast::Pat::IdentPat(ip) = &p
-        && cx
-            .sema
-            .to_def(ip)
-            .is_some_and(|local| cx.wide.locals.contains(&local))
-    {
-        ty = Ty::Int(crate::ty::Int::I64);
-    }
     if let ast::Pat::TuplePat(tp) = &p
         && lower_tuple_literal_let(cx, l, tp, out)
     {

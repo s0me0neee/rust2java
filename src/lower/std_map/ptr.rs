@@ -166,15 +166,14 @@ pub fn array_cell_pat(cx: &Cx, p: &ast::IdentPat) -> Option<Ty> {
 
 // `let r = &mut x;`: the binding is itself the one-element array of `x`.
 pub fn ref_mut_pat(cx: &Cx, p: &ast::IdentPat) -> Option<Ty> {
-    let t = cx
-        .sema
-        .type_of_pat(&ast::Pat::IdentPat(p.clone()))?
-        .original
-        .clone();
-    if !t.is_mutable_reference() {
+    let Ty::Ref {
+        mutable: true,
+        inner,
+    } = cx.raw_pat_ty(&ast::Pat::IdentPat(p.clone()))
+    else {
         return None;
-    }
-    let inner = cx.convert(&t.as_reference()?.0);
+    };
+    let inner = *inner;
     crate::lower::is_mut_ref_cell_ty(&inner).then_some(inner)
 }
 

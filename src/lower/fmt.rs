@@ -1,6 +1,7 @@
 // Format strings (`format_args!` family) -> Java string concatenation / String.format.
 
-use ra_ap_hir::{ModuleDef, ScopeDef};
+use ra_ap_hir::{ModuleDef, ScopeDef, Semantics};
+use ra_ap_ide_db::RootDatabase;
 use ra_ap_syntax::{AstNode, AstToken, SyntaxNode, ast, ast::HasName};
 
 use super::std_map::{signum, unsigned_display, unsigned_string};
@@ -10,7 +11,18 @@ use crate::ty::Ty;
 
 // Finds the builtin `format_args!` node inside a std macro's (nested) expansion.
 pub fn format_args_of(cx: &mut Cx, mc: &ast::MacroCall) -> Option<ast::FormatArgsExpr> {
-    fn search(cx: &Cx, node: &SyntaxNode, depth: u32) -> Option<ast::FormatArgsExpr> {
+    find_format_args(cx.sema, mc)
+}
+
+pub fn find_format_args(
+    sema: &Semantics<'_, RootDatabase>,
+    mc: &ast::MacroCall,
+) -> Option<ast::FormatArgsExpr> {
+    fn search(
+        sema: &Semantics<'_, RootDatabase>,
+        node: &SyntaxNode,
+        depth: u32,
+    ) -> Option<ast::FormatArgsExpr> {
         if depth > 4 {
             return None;
         }
@@ -19,16 +31,16 @@ pub fn format_args_of(cx: &mut Cx, mc: &ast::MacroCall) -> Option<ast::FormatArg
                 return Some(fa);
             }
             if let Some(inner) = ast::MacroCall::cast(n)
-                && let Some(exp) = cx.sema.expand_macro_call(&inner)
-                && let Some(fa) = search(cx, &exp.value, depth + 1)
+                && let Some(exp) = sema.expand_macro_call(&inner)
+                && let Some(fa) = search(sema, &exp.value, depth + 1)
             {
                 return Some(fa);
             }
         }
         None
     }
-    let exp = cx.sema.expand_macro_call(mc)?;
-    search(cx, &exp.value, 0)
+    let exp = sema.expand_macro_call(mc)?;
+    search(sema, &exp.value, 0)
 }
 
 pub fn is_empty_string(e: &Expr) -> bool {
@@ -202,6 +214,42 @@ fn parse_template(t: &str) -> Option<Vec<Piece>> {
     Some(pieces)
 }
 
+fn template_of(fa: &ast::FormatArgsExpr) -> Option<String> {
+    match fa.template()? {
+        ast::Expr::Literal(l) => match l.kind() {
+            ast::LiteralKind::String(s) => s.value().map(|v| v.to_string()).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The arguments that give a width or precision (`{:>w$}`): positions, and captured names.
+pub fn counts_of(fa: &ast::FormatArgsExpr) -> (Vec<usize>, Vec<String>) {
+    let (mut at, mut names) = (Vec::new(), Vec::new());
+    let pieces = template_of(fa).and_then(|t| parse_template(&t));
+    for p in pieces.into_iter().flatten() {
+        let Piece::Arg { spec, .. } = p else { continue };
+        let Some(spec) = parse_spec(&spec) else {
+            continue;
+        };
+        for c in [spec.width, spec.precision].into_iter().flatten() {
+            match c {
+                Count::Argument(ArgRef::Index(i)) => at.push(i),
+                Count::Argument(ArgRef::Name(n)) => {
+                    let own = |a: ast::FormatArgsArg| a.name().is_some_and(|x| x.text() == n);
+                    match fa.args().position(own) {
+                        Some(i) => at.push(i),
+                        None => names.push(n),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (at, names)
+}
+
 // Lowers the format string + args to a Java String expression.
 pub fn lower_format(cx: &mut Cx, fa: &ast::FormatArgsExpr, out: &mut Vec<Stmt>) -> Expr {
     lower_format_impl(cx, fa, out, false)
@@ -219,14 +267,7 @@ fn lower_format_impl(
     out: &mut Vec<Stmt>,
     strip_nl: bool,
 ) -> Expr {
-    let template = match fa.template() {
-        Some(ast::Expr::Literal(l)) => match l.kind() {
-            ast::LiteralKind::String(s) => s.value().map(|v| v.to_string()).ok(),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(template) = template else {
+    let Some(template) = template_of(fa) else {
         return cx.unsupported(fa.syntax(), "non-literal format string");
     };
     let Some(mut pieces) = parse_template(&template) else {
@@ -919,8 +960,22 @@ fn count_expr(
 ) -> Expr {
     match count {
         Count::Fixed(n) => Expr::raw(n),
-        Count::Argument(a) => resolve_arg(cx, node, a, positional, named, next).0,
-        Count::Star => resolve_arg(cx, node, &ArgRef::Next, positional, named, next).0,
+        Count::Argument(a) => as_count(resolve_arg(cx, node, a, positional, named, next)),
+        Count::Star => as_count(resolve_arg(
+            cx,
+            node,
+            &ArgRef::Next,
+            positional,
+            named,
+            next,
+        )),
+    }
+}
+
+fn as_count((v, ty): (Expr, Ty)) -> Expr {
+    match ty.strip_refs() {
+        Ty::Int(i) if i.is_long() => Expr::Cast("int".into(), Box::new(v)),
+        _ => v,
     }
 }
 
@@ -936,7 +991,7 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
             }
             match def {
                 ScopeDef::Local(l) if found.is_none() => {
-                    found = Some((l.ty(cx.db), cx.cells.contains(&l)));
+                    found = Some((l, cx.cells.contains(&l)));
                 }
                 ScopeDef::ModuleDef(d @ ModuleDef::Const(c)) if item.is_none() => {
                     item = Some((d, c.ty(cx.db)));
@@ -964,7 +1019,8 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
     {
         let path = ast::make::path_from_text(name);
         let e = super::items::lower_def_path(cx, &path, def);
-        return (e, cx.convert(&t));
+        let ty = cx.item_ty(def, cx.convert(&t));
+        return (e, ty);
     }
     let java = match name {
         "self" => cx.self_name.clone(),
@@ -972,7 +1028,7 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
     };
     match found {
         Some((t, is_cell)) => {
-            if super::std_map::ptr::cell_value_type(cx, &t) {
+            if super::std_map::ptr::cell_value_type(cx, &t.ty(cx.db)) {
                 cx.unsupported(node, "Debug/Display of a `Cell`/`RefCell` value");
             }
             let e = if is_cell {
@@ -980,7 +1036,7 @@ fn captured(cx: &mut Cx, node: &SyntaxNode, name: &str) -> (Expr, Ty) {
             } else {
                 Expr::name(java)
             };
-            (e, cx.convert(&t))
+            (e, cx.local_ty(t))
         }
         None => (Expr::name(java), Ty::Other("?".into())),
     }

@@ -415,7 +415,7 @@ pub fn assign_through(
 ) -> Option<Expr> {
     let (base, held) = behind_ref(cx, place)?;
     let how = refill(cx, &held)?;
-    let ty = super::stmt::decl_type(&cx.convert(&held));
+    let ty = super::stmt::decl_type(&cx.widened(place.syntax(), cx.convert(&held)));
     let target = super::expr::lower_expr(cx, &base, out);
     let target = named(cx, target, "var".into(), "target", line, out);
     let fields = match how {
@@ -472,7 +472,7 @@ pub fn contents_copy(cx: &mut Cx, place: &ast::Expr, out: &mut Vec<Stmt>) -> Opt
     let how = refill(cx, &held)?;
     let target = super::expr::lower_expr(cx, &base, out);
     let target = named(cx, target, "var".into(), "target", line, out);
-    let ty = cx.convert(&held);
+    let ty = cx.widened(place.syntax(), cx.convert(&held));
     let (class, args) = match how {
         Refill::Fields(names) => {
             let text = crate::emit::render_expr(&target);

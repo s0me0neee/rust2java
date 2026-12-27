@@ -371,7 +371,7 @@ pub fn into_args(cx: &mut Cx, m: &ast::MethodCallExpr, method: &str, target: &Ty
         f.name(cx.db).as_str() == method
             && f.assoc_fn_params(cx.db)
                 .first()
-                .is_some_and(|p| cx.convert(p.ty()).strip_refs() == from.strip_refs())
+                .is_some_and(|p| cx.param_ty(&p).strip_refs() == from.strip_refs())
             && matches!(
                 f.as_assoc_item(cx.db).map(|a| a.container(cx.db)),
                 Some(AssocItemContainer::Impl(i))

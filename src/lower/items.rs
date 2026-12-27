@@ -744,7 +744,7 @@ fn shadows_accessor(cx: &Cx, st: ra_ap_hir::Struct) -> bool {
             if f.self_param(cx.db).is_none() || f.assoc_fn_params(cx.db).len() != 1 {
                 return false;
             }
-            let (own, read) = (cx.convert(&field.ty(cx.db)), cx.convert(&f.ret_type(cx.db)));
+            let (own, read) = (cx.field_ty(*field), cx.ret_ty_of(f));
             let body = cx.sema.source(f).and_then(|s| s.value.body());
             let body: String = body.map_or(String::new(), |b| b.syntax().text().to_string());
             let body = body
@@ -1997,7 +1997,7 @@ fn index_mut_setter(cx: &mut Cx, f: &ast::Fn, target: &Target) -> Option<Method>
     let out_ty = cx
         .sema
         .to_fn_def(f)
-        .map(|d| cx.convert(&d.ret_type(cx.db)).strip_refs().java())
+        .map(|d| cx.ret_ty_of(d).strip_refs().java())
         .unwrap_or_else(|| "Object".into());
     let line = cx.line(f.syntax());
     let saved_self = std::mem::replace(&mut cx.self_ty_java, target.java.clone());
@@ -2412,9 +2412,9 @@ fn lower_fn_sig(
         Some(t) => t,
         None => match def {
             Some(d) if super::slots::returns(cx, d.into()) => {
-                super::slots::stored(cx, &cx.convert(&d.ret_type(cx.db)))
+                super::slots::stored(cx, &cx.ret_ty_of(d))
             }
-            Some(d) => cx.convert(&d.ret_type(cx.db)),
+            Some(d) => cx.ret_ty_of(d),
             None => Ty::Unit,
         },
     };
@@ -2662,12 +2662,12 @@ fn trait_boxing(cx: &Cx, tr: Trait, name: &str) -> Boxing {
         return Boxing::default();
     };
     Boxing {
-        ret: generic_slot(&cx.convert(&f.ret_type(db))),
+        ret: generic_slot(&cx.ret_ty_of(f)),
         params: f
             .params_without_self(db)
             .iter()
             .enumerate()
-            .filter(|(_, p)| generic_slot(&cx.convert(p.ty())))
+            .filter(|(_, p)| generic_slot(&cx.param_ty(&p)))
             .map(|(i, _)| i)
             .collect(),
     }
@@ -2677,7 +2677,7 @@ fn trait_boxing(cx: &Cx, tr: Trait, name: &str) -> Boxing {
 // `Object` (`X::Out`, a trait method on a raw `dyn`/bound receiver): cast to what Rust knows.
 pub(crate) fn unbox_call(cx: &Cx, f: Function, call_ty: &Ty, call: Expr) -> Expr {
     let db = cx.db;
-    let own = cx.convert(&f.ret_type(db));
+    let own = cx.ret_ty_of(f);
     let container = f.as_assoc_item(db).map(|a| a.container(db));
     let trait_method = matches!(container, Some(AssocItemContainer::Trait(_)));
     if cx.known.slot_fns.contains(&f) {
@@ -2781,7 +2781,7 @@ fn owned_self(cx: &mut Cx, f: &ast::Fn, line: u32, prelude: &mut Vec<Stmt>) {
     else {
         return;
     };
-    let ty = cx.convert(&local.ty(cx.db));
+    let ty = cx.local_ty(local);
     let cell = super::is_mut_ref_cell_ty(&ty);
     let assigned = cx.expanded_descendants(f.syntax()).into_iter().any(|n| {
         ast::BinExpr::cast(n).is_some_and(|b| {
@@ -2854,7 +2854,7 @@ fn returns_type_param(cx: &Cx, f: Function) -> bool {
             _ => None,
         })
     });
-    declared.is_some_and(|g| matches!(cx.convert(&g.ret_type(cx.db)), Ty::Param(_)))
+    declared.is_some_and(|g| matches!(cx.ret_ty_of(g), Ty::Param(_)))
 }
 
 // `&mut i32` / `&mut String` parameters are passed as one-element arrays.
@@ -2967,7 +2967,7 @@ pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) 
     let mut hoisted: Vec<(usize, Expr)> = Vec::new();
     if hoist_fields {
         for (idx, e, name) in &provided {
-            let want = cx.convert(&fields[*idx].ty(cx.db));
+            let want = cx.field_ty(fields[*idx]);
             let v = match e {
                 Some(e) => expr::lower_expr_as(cx, e, &want, out),
                 None => Expr::name(cx.lookup(name)),
@@ -3006,7 +3006,7 @@ pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) 
     }
     let mut args = Vec::new();
     for (idx, f) in fields.iter().enumerate() {
-        let want = cx.convert(&f.ty(cx.db));
+        let want = cx.field_ty(*f);
         let field_value = |v: Expr| match &want {
             Ty::Iter(_) => Expr::call(Expr::call(v, "toList", vec![]), "listIterator", vec![]),
             _ => v,
@@ -3506,7 +3506,7 @@ fn lower_const(
         .and_then(|st| super::std_map::ptr::array_cell(cx, &st.ty(cx.db)));
     // rust-analyzer doesn't resolve every type written in a `static`.
     let ty = match ast::Static::cast(node.clone()).and_then(|st| cx.sema.to_def(&st)) {
-        Some(st) => cx.convert(&st.ty(cx.db)),
+        Some(st) => cx.item_ty(ModuleDef::Static(st), cx.convert(&st.ty(cx.db))),
         None => ty.map(|t| cx.type_ref(&t)).unwrap_or(Ty::Other("?".into())),
     };
     let body = body?;

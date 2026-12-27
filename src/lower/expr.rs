@@ -21,6 +21,10 @@ pub fn lower_expr(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
 }
 
 fn lower_unwatched(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
+    super::wide::cast_to_place(cx, e, |cx| lower_uncast(cx, e, out))
+}
+
+fn lower_uncast(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
     if let Some(v) = slots::lower(cx, e, out) {
         return v;
     }
@@ -791,10 +795,12 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             };
             let sym = arith_symbol(a, &lt);
             // A product landing in a 64-bit `usize` total must not overflow as int first.
-            let l = if cx.wide.ops.contains(b.syntax()) {
-                Expr::Cast("long".into(), Box::new(l))
-            } else {
-                l
+            let (l, r) = match (cx.widens(b.syntax()), &rhs) {
+                (true, ast::Expr::Literal(_)) if a != ast::ArithOp::Shl => {
+                    (l, super::wide::as_long(r))
+                }
+                (true, _) => (super::wide::as_long(l), r),
+                _ => (l, r),
             };
             let v = Expr::bin(l, sym, r);
             // `Wrapping<u8>` wraps at 256; a Java int would not.
@@ -2386,16 +2392,22 @@ fn lower_index(cx: &mut Cx, i: &ast::IndexExpr, out: &mut Vec<Stmt>) -> Expr {
     }
 }
 
+// A `long` as an `int`; a boxed one has to be unboxed first.
+pub fn narrowed(cx: &Cx, e: &ast::Expr, v: Expr) -> Expr {
+    let boxed = maybe_boxed(&v) || (matches!(v, Expr::Name(_)) && closure_param(cx, e));
+    let v = match boxed {
+        true => Expr::Cast("long".into(), Box::new(v)),
+        false => v,
+    };
+    Expr::Cast("int".into(), Box::new(v))
+}
+
 fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
     let (Some(inner), Some(t)) = (c.expr(), c.ty()) else {
         return cx.unsupported(c.syntax(), "cast");
     };
-    let from = if super::wide::is_long(cx, &cx.wide.locals, &cx.wide.ops, &inner) {
-        Ty::Int(crate::ty::Int::I64)
-    } else {
-        cx.ty(&inner)
-    };
-    let to = cx.type_ref(&t);
+    let from = cx.ty(&inner);
+    let to = cx.widened(c.syntax(), cx.type_ref(&t));
     let v = lower_expr(cx, &inner, out);
     let (from, to) = (from.strip_refs().clone(), to.strip_refs().clone());
     // `ord as i32` is -1/0/1; a Java comparison result may be any difference.
@@ -2500,7 +2512,7 @@ fn moved_cell_copies(
         if bound.contains(&local) || !cx.cells.contains(&local) || !seen.insert(local) {
             continue;
         }
-        let ty = cx.convert(&local.ty(cx.db));
+        let ty = cx.local_ty(local);
         // A `&mut` reference is copied as the same array; only plain values are copied.
         if matches!(ty, Ty::Ref { .. }) {
             continue;
@@ -2752,6 +2764,7 @@ fn read_early(cx: &mut Cx, v: &mut Expr, e: &ast::Expr, at: usize, out: &mut Vec
     let hint = super::name_hint(e).unwrap_or_else(|| "left".into());
     let name = cx.fresh(&hint);
     let init = std::mem::replace(v, Expr::name(&name));
+    let init = super::wide::for_variable(cx, e, init);
     out.insert(
         at,
         Stmt::new(

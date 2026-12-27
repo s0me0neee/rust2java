@@ -204,7 +204,8 @@ fn int_convert(a: Int, b: Int, v: Expr) -> Expr {
         | Int::I64
         | Int::I128
         | Int::U8
-        | Int::Usize => Expr::Cast(to.into(), Box::new(v)),
+        | Int::Usize
+        | Int::Usize64 => Expr::Cast(to.into(), Box::new(v)),
         Int::U16 => {
             let masked = masked(v, "0xFFFF", 16);
             Expr::Cast(to.into(), Box::new(masked))
@@ -291,7 +292,7 @@ pub(crate) fn int_bounds(i: Int) -> (i128, i128) {
         Int::U8 => (0, 255),
         Int::U16 => (0, 65535),
         Int::U32 => (0, u32::MAX as i128),
-        Int::Usize => (0, i64::MAX as i128),
+        Int::Usize | Int::Usize64 => (0, i64::MAX as i128),
         Int::U64 | Int::U128 => (0, u64::MAX as i128),
     }
 }
@@ -404,7 +405,7 @@ fn int_as(a: Int, b: Int, v: Expr) -> Option<Expr> {
                 Expr::Cast("int".into(), Box::new(v))
             }
         }
-        Int::I64 | Int::U64 | Int::I128 | Int::U128 => match a {
+        Int::I64 | Int::U64 | Int::I128 | Int::U128 | Int::Usize64 => match a {
             Int::U16 => Expr::Cast("long".into(), Box::new(masked(v, "0xFFFF", 16))),
             // Simple mode: no unsigned values, so a plain widening (of the uncast value).
             Int::U32 | Int::Usize if crate::mode::simple() => match v {
@@ -472,6 +473,15 @@ fn float_as(b: Int, v: Expr) -> Expr {
             "long".into(),
             Box::new(clamp("0.0", "1.8446744073709552E19")),
         ),
+        // The cast itself stops at the largest `long`.
+        Int::Usize64 => Expr::Cast(
+            "long".into(),
+            Box::new(Expr::call(
+                Expr::raw("Math"),
+                "max",
+                vec![Expr::raw("0.0"), v],
+            )),
+        ),
     }
 }
 
@@ -481,7 +491,8 @@ pub(crate) fn unsigned_arith(ty: &Ty, op: ast::ArithOp, a: Expr, b: Expr) -> Opt
         return None;
     };
     // `usize`/`u8` are Java ints that never exceed the signed range in practice: keep `/` and `%`.
-    if !i.is_unsigned() || matches!(i, Int::Usize | Int::U8) || crate::mode::simple() {
+    if !i.is_unsigned() || matches!(i, Int::Usize | Int::Usize64 | Int::U8) || crate::mode::simple()
+    {
         return None;
     }
     match op {
@@ -550,7 +561,9 @@ pub(crate) fn compare_expr(ty: &Ty, a: Expr, b: Expr) -> Option<Expr> {
         )),
         // `usize` stays signed like its Display, so `i < v.len()` reads naturally.
         Ty::Int(i)
-            if i.is_unsigned() && !matches!(i, Int::U8 | Int::Usize) && !crate::mode::simple() =>
+            if i.is_unsigned()
+                && !matches!(i, Int::U8 | Int::Usize | Int::Usize64)
+                && !crate::mode::simple() =>
         {
             Some(unsigned_compare(*i, a, b))
         }
@@ -617,6 +630,23 @@ pub(super) fn lower_int_method(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
+    // Never negative, so it computes like an `i64`, except where Rust stops at zero.
+    if i == Int::Usize64 {
+        let b0 = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
+        return match name {
+            "checked_sub" => Some(conditional(
+                Expr::bin(recv.clone(), ">=", b0.clone()),
+                opt_of(Expr::bin(recv, "-", b0)),
+                opt_empty(opt_inner(ret).as_ref()),
+            )),
+            "saturating_sub" => Some(Expr::call(
+                Expr::raw("Math"),
+                "max",
+                vec![Expr::bin(recv, "-", b0), Expr::raw("0")],
+            )),
+            _ => lower_int_method(cx, recv, args, Int::I64, name, ret, line, out),
+        };
+    }
     let long = i.is_long();
     let unsigned = i.is_unsigned();
     let b0 = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
@@ -1400,7 +1430,7 @@ fn mask_for(i: Int) -> &'static str {
 }
 
 fn compare_int(a: Expr, b: Expr, i: Int) -> Expr {
-    if i.is_unsigned() && !matches!(i, Int::U8) {
+    if i.is_unsigned() && !matches!(i, Int::U8 | Int::Usize64) {
         return unsigned_compare(i, a, b);
     }
     Expr::call(
@@ -1419,7 +1449,7 @@ pub(super) fn min_max(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if i.is_unsigned() && !matches!(i, Int::U8) && !crate::mode::simple() {
+    if i.is_unsigned() && !matches!(i, Int::U8 | Int::Usize64) && !crate::mode::simple() {
         let (a, b) = (
             simple(cx, a, &Ty::Int(i), line, out),
             simple(cx, b, &Ty::Int(i), line, out),
@@ -1988,7 +2018,7 @@ pub(super) fn int_max(i: Int) -> &'static str {
         Int::I8 => "127",
         Int::I16 => "32767",
         Int::I32 | Int::Isize => "Integer.MAX_VALUE",
-        Int::I64 | Int::I128 => "Long.MAX_VALUE",
+        Int::I64 | Int::I128 | Int::Usize64 => "Long.MAX_VALUE",
         Int::U8 => "255",
         Int::U16 => "65535",
         Int::U32 | Int::Usize => "4294967295L",

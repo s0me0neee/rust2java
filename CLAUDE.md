@@ -97,6 +97,9 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
 - `lower/pat.rs`: patterns, `match`, `if let`, `?`. `lower/iter.rs`: `for`, ranges, iterator chains →
   streams. `lower/fmt.rs` and `macros.rs`: format strings and std macros. `lower/calls.rs`: call routing;
   `std_fn_key` makes the keys such as `str::split_once`.
+- `lower/wide/`: decides which `usize`/`isize` values are Java `long`s, once, over all files, before lowering.
+  `walk.rs` links what flows where, `std_calls.rs` knows the std methods, `solve.rs` picks the widths. Lowering
+  must ask `cx.ty`/`local_ty`/`field_ty`/`param_ty`/`ret_ty_of`, not `cx.convert`, or it sees the plain `int`.
 - `lower/std_map/mod.rs`: std dispatch (`lower_std_fn_call`/`lower_std_method`/`lower_std_path`/
   `lower_std_ctor`) and shared helpers. Each area file (`text`, `num`, `option`, `coll`, `io`, `mem`, `ptr`,
   `sync`, `fs`, `big`, `arrays`) has a `fn_call` and a `method` hook. The dispatcher tries them first. To add std

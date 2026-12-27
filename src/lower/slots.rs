@@ -104,7 +104,7 @@ fn field_keeps(cx: &Cx, f: Field) -> bool {
         .krate(cx.db)
         .origin(cx.db)
         .is_local()
-        && keeps(cx, &cx.convert(&f.ty(cx.db)))
+        && keeps(cx, &cx.field_ty(f))
 }
 
 fn is_local_fn(cx: &Cx, f: Function) -> bool {
@@ -120,7 +120,7 @@ pub fn returns(cx: &Cx, f: Function) -> bool {
         _ => false,
     };
     is_local_fn(cx, f) && !std_trait && {
-        let ret = cx.convert(&f.ret_type(cx.db));
+        let ret = cx.ret_ty_of(f);
         keeps(cx, &ret) || cx.known.slot_fns.contains(&f) && mentions_or(&ret, true)
     }
 }
@@ -140,7 +140,7 @@ pub fn by_ref(cx: &Cx, f: Function, at: Option<usize>) -> bool {
     {
         // `fn set<T>(x: &mut T, v: T) { *x = v; }`: `T` may be anything, a number too.
         let generic = cx.known.slot_fns.contains(&f)
-            && is_generic_ref(&cx.convert(&local.ty(cx.db)))
+            && is_generic_ref(&cx.local_ty(local))
             && f.as_assoc_item(cx.db)
                 .is_none_or(|a| a.implemented_trait(cx.db).is_none())
             && needs_place(cx, &ip);
@@ -191,7 +191,7 @@ fn holder(cx: &Cx, ty: &ra_ap_hir::Type) -> bool {
 
 // A call of `f` hands out a `&mut T` to a number or the like: `f` must return a `MutRef<T>`.
 fn ask_for_slot(cx: &Cx, f: Function) {
-    let ret = cx.convert(&f.ret_type(cx.db));
+    let ret = cx.ret_ty_of(f);
     let own = match f.as_assoc_item(cx.db).map(|a| a.container(cx.db)) {
         Some(AssocItemContainer::Impl(imp)) => imp.trait_(cx.db).is_none(),
         Some(AssocItemContainer::Trait(_)) => false,
@@ -231,7 +231,7 @@ fn unwrapped(cx: &mut Cx, e: &ast::Expr, ty: &Ty, out: &mut Vec<Stmt>) -> Option
 }
 
 fn in_option(cx: &Cx, f: Function) -> bool {
-    matches!(cx.convert(&f.ret_type(cx.db)), Ty::Option(_))
+    matches!(cx.ret_ty_of(f), Ty::Option(_))
 }
 
 // The function an Option or Result goes through: `f` in `o.map(f)`.
@@ -741,7 +741,7 @@ fn argument(cx: &Cx, args: &ast::ArgList, at: usize) -> bool {
             f.assoc_fn_params(cx.db)
         };
         params.get(at).is_some_and(|p| {
-            let ty = cx.convert(p.ty());
+            let ty = cx.param_ty(&p);
             let at = match f.self_param(cx.db) {
                 Some(_) if !skip_self => at.checked_sub(1),
                 _ => Some(at),
@@ -816,7 +816,7 @@ fn parameter_of(cx: &Cx, a: &ast::Expr) -> Option<(Function, Option<usize>, Ty)>
         true => f.params_without_self(cx.db),
         false => f.assoc_fn_params(cx.db),
     };
-    let ty = cx.convert(params.get(at)?.ty());
+    let ty = cx.param_ty(params.get(at)?);
     let at = match f.self_param(cx.db) {
         Some(_) if !method => at.checked_sub(1),
         _ => Some(at),
@@ -1139,7 +1139,8 @@ pub fn pin(
     let (value, ty) = if is_ref(cx, &cx.raw_ty(e)) && holds(cx, e) {
         (raw(cx, e, out), stored(cx, &cx.raw_ty(e)))
     } else {
-        (expr::lower_expr(cx, e, out), cx.ty(e))
+        let value = expr::lower_expr(cx, e, out);
+        (super::wide::for_variable(cx, e, value), cx.ty(e))
     };
     let name = local(cx, e, &stmt::decl_type(&ty), value, hint, out);
     cx.held.insert(e.syntax().clone(), name);
@@ -1700,7 +1701,7 @@ pub fn guarded_payloads(cx: &mut Cx, guard: &SyntaxNode) -> Vec<(String, String,
         if let Some(parts) = cx.variant_parts.get_mut(&pat) {
             parts[at] = Some(java.clone());
         }
-        let ty = cx.convert(&local.ty(cx.db)).strip_refs().clone();
+        let ty = cx.local_ty(local).strip_refs().clone();
         out.push((rust, was, java, ty));
     }
     out

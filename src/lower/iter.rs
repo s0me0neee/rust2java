@@ -3677,7 +3677,6 @@ fn lower_adaptor_core(
     }
 }
 
-// `node` is the `sum()` call, or `Sum::sum(it)`.
 pub(super) fn lower_sum_product(
     cx: &mut Cx,
     node: &ra_ap_syntax::SyntaxNode,
@@ -3686,12 +3685,6 @@ pub(super) fn lower_sum_product(
     ret_ty: &Ty,
 ) -> Expr {
     let call = |name: &str, args: Vec<Expr>| Expr::call(src.clone(), name, args);
-    let widened = Ty::Int(crate::ty::Int::I64);
-    let ret_ty = if cx.wide.ops.contains(node) {
-        &widened
-    } else {
-        ret_ty
-    };
     match ret_ty.strip_refs() {
         Ty::Int(i) if !product => {
             let to = if i.is_long() { "mapToLong" } else { "mapToInt" };

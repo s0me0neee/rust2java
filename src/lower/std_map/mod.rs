@@ -1068,7 +1068,11 @@ fn cmp_min_max(
         .unwrap_or_else(|| Ty::Int(Int::I32));
     let method = if max { "max" } else { "min" };
     match ty.strip_refs() {
-        Ty::Int(i) if i.is_unsigned() && !matches!(i, Int::U8) && !crate::mode::simple() => {
+        Ty::Int(i)
+            if i.is_unsigned()
+                && !matches!(i, Int::U8 | Int::Usize64)
+                && !crate::mode::simple() =>
+        {
             num::min_max(cx, a, b, *i, max, line, out)
         }
         Ty::Int(_) | Ty::F32 | Ty::F64 => Expr::call(Expr::raw("Math"), method, vec![a, b]),
@@ -1138,6 +1142,14 @@ fn primitive_method_call(
         "char" => Ty::Char,
         "bool" => Ty::Bool,
         _ => Int::from_name(owner)?.ty(),
+    };
+    // A `usize` argument may be a `long` here.
+    let first = c.arg_list().and_then(|a| a.args().next());
+    let t = match (owner, first.map(|a| cx.ty(&a))) {
+        ("usize" | "isize", Some(a)) if matches!(a.strip_refs(), Ty::Int(_)) => {
+            a.strip_refs().clone()
+        }
+        _ => t,
     };
     let ast::Expr::PathExpr(p) = c.expr()? else {
         return None;
@@ -1314,6 +1326,18 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                         )
                     })
             });
+            let whole = path.syntax().parent().and_then(ast::PathExpr::cast);
+            let long = whole.is_some_and(|p| {
+                matches!(
+                    cx.ty(&ast::Expr::PathExpr(p)),
+                    Ty::Int(Int::Usize64 | Int::I64)
+                )
+            });
+            let ty_tok = match ty_tok {
+                Some("usize") if long && last == "MAX" => Some("i64"),
+                Some("isize") if long => Some("i64"),
+                t => t,
+            };
             if let Some(e) = int_const(ty_tok, last, !exact) {
                 return Expr::raw(e);
             }

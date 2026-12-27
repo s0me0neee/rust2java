@@ -1,0 +1,9 @@
+ok 9000000012
+err 9999900000 > 9000000000 TooBig { got: 9999900000, max: 9000000000 }
+err empty Empty
+err parse: invalid digit found in string Parse(ParseIntError { kind: InvalidDigit })
+1250000002.00 [Item { qty: 50000, price: 50000 }, Item { qty: 2, price: 2 }]
+Ok(9000000000)
+true
+2500000000 0
+50000

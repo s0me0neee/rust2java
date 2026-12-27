@@ -1663,7 +1663,7 @@ pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
 fn simple_parser(t: &Ty) -> Option<DirectParse> {
     match t.strip_refs() {
         // Simple mode has no unsigned types, so the signed parsers read as intended.
-        Ty::Int(Int::U64) => Some(DirectParse::Call("Long.parseLong")),
+        Ty::Int(Int::U64 | Int::Usize64) => Some(DirectParse::Call("Long.parseLong")),
         Ty::Int(i) if i.is_long() => Some(DirectParse::Call(int_parser(*i)?)),
         Ty::Int(Int::U32 | Int::Usize) => Some(DirectParse::Call("Integer.parseInt")),
         Ty::Int(i @ (Int::I8 | Int::I16)) => Some(DirectParse::Call(int_parser(*i)?)),
@@ -1725,7 +1725,7 @@ pub(super) fn int_parser(i: Int) -> Option<&'static str> {
         Int::I32 => "Integer.parseInt",
         Int::I64 => "Long.parseLong",
         Int::U32 | Int::Usize => "Integer.parseUnsignedInt",
-        Int::U64 => "Long.parseUnsignedLong",
+        Int::U64 | Int::Usize64 => "Long.parseUnsignedLong",
         _ => return None,
     })
 }

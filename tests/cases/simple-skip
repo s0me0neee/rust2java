@@ -1,2 +1,3 @@
 # Cases that rely on exact-mode semantics, excluded from SIMPLE=1 exit checks.
 prog_deep_recursion  # needs the big-stack thread exact mode adds
+num_wide_hash  # `u64 % n` past 2^63 is negative without unsigned operators

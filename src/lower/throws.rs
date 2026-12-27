@@ -301,7 +301,7 @@ fn same_error(cx: &Cx, e: &ast::Expr) -> bool {
 // The error type of the function `node` is in, when it returns a Result.
 fn fn_error(cx: &Cx, node: &SyntaxNode) -> Option<Ty> {
     let f = node.ancestors().find_map(ast::Fn::cast)?;
-    match cx.convert(&cx.sema.to_def(&f)?.ret_type(cx.db)) {
+    match cx.ret_ty_of(cx.sema.to_def(&f)?) {
         Ty::Result(_, to) => Some(*to),
         _ => None,
     }

@@ -158,13 +158,14 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         _ => None,
     };
     let mut known = lower::Learned::default();
+    let wide = std::rc::Rc::new(lower::wide::analyze(&sema, &units));
     let all = loop {
         frontend::set_written_enums(&known.enums);
         let all: Vec<lower::Lowered> = units
             .iter()
             .map(|unit| {
                 tuples::enable(args.simple && single(unit));
-                lower::lower_unit(&sema, unit, single(unit), &known)
+                lower::lower_unit(&sema, unit, single(unit), &known, &wide)
             })
             .collect();
         // Functions that copy a `T` get a parameter for it, which their callers must then have.
