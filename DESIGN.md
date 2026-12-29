@@ -187,7 +187,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 | tuples `(A, B, C, …)` | a generated `record Tuple3<A, B, C>(A _0, B _1, C _2)`, emitted only for the arities the program uses |
 | `Box<T>`, `Rc<T>`, `Arc<T>` | `T` |
 | `Weak<T>` | `T` as well: `Rc::downgrade(&r)` is `r`, `w.upgrade()` is `Optional.ofNullable(w)` (empty only for `Weak::new()`). The GC keeps the target alive, so Rust's dropped-target `None` is never observed. |
-| `RefCell<T>`, `Cell<T>` | `T`, or a one-element array cell (§8). `borrow()` and `borrow_mut()` disappear. |
+| `RefCell<T>`, `Cell<T>`, `Mutex<T>`, `RwLock<T>` | `T`, or a one-element array cell (§8). `borrow()`, `borrow_mut()` and `lock()` disappear. |
 | `&T`, `&mut T` | `T`, or a cell when `&mut` points at a primitive or `String` (§8) |
 | `std::cmp::Ordering` | `int` from `compare`/`compareTo`. `Less`/`Equal`/`Greater` become `< 0`, `== 0`, `> 0`, and `match` on it becomes an `if` chain. |
 | closures, `fn` pointers, `impl Fn`, `Box<dyn Fn>` | `java.util.function` interfaces (`Function`, `BiFunction`, `Supplier`, `Consumer`, `BiConsumer`, `Predicate`, `IntBinaryOperator`, `Runnable`, …). Higher arities use a generated `@FunctionalInterface`. |
@@ -273,13 +273,14 @@ Derived methods are emitted on the type's closing-brace line:
 | `Clone` | a copy constructor plus `public S clone()`. `.clone()` calls stay `.clone()`. For std types, `.clone()` becomes `new ArrayList<>(v)`, `new HashMap<>(m)`, …; a nested value is copied too when the crate changes its type in place somewhere, and shared otherwise (`lower::copies`). `Rc`, `Arc` and references are always shared. On `String`, primitives and `Optional` of them it's dropped. |
 | `PartialEq`, `Eq`, `Hash` | `equals`, `hashCode` (records get them for free) |
 | `PartialOrd`, `Ord` | `implements Comparable<S>`, comparing fields in declaration order; for enums, variant index first |
-| `Default` | `public static S default_()` |
+| `Default` | `public static S default_()`; a `[T; N]` field starts with `N` defaults |
 | `Copy` | no code; it drives the copy rule in §7.1 |
 
 ### 7.3 Traits and impls
 
 - A **trait** becomes an `interface`, with default methods as `default` methods and associated consts as `static final` fields. `impl Trait for UserType` adds `implements Trait` to the class header.
 - **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = u32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter, with its bounds (`type Node: Ord` → `Node extends Comparable<Node>`); an impl that sets such a type to a tuple or list, which Java can't compare, is reported. `G::Node` in `fn walk<G: Graph>` is a type parameter of the method: `<G extends Graph<GNode>, GNode extends Comparable<GNode>>`.
+- **One trait implemented twice for a type** (`impl Conv<i32> for S`, `impl Conv<String> for S`): Java allows one `Conv<…>` per class, so `S` implements neither and the methods are overloads. It is reported when the program needs the trait itself (a bound, a `dyn`, a default method) or when the overloads would have the same Java parameters.
 - **Bounds only on the impl** (`impl<K, P: Policy<K>> Cache<K, P>`) go on the class (`Cache<K, P extends Policy<K>>`) when the impl calls the trait's methods.
 - **Parameters only the operand has** (`impl<T, U> Add<Tag<U>> for Tag<T>`, `impl<T> From<Vec<T>> for Data`) are declared by the method: `<U> Tag<T> add(Tag<U> o)`. For other traits the class would have to declare them, which is reported.
 - **Associated consts through a type parameter** (`U::PER_METER` with no `U` value): the consts are instance methods, so the function gets a hidden `Object w_u` parameter (a witness), and callers pass a unit struct's `INSTANCE` or their own witness. A `PhantomData<U>` field holds the witness instead of `null`, so `impl<U: Unit> Length<U>` methods read `((Unit) this.unit).PER_METER()`. A witness for a non-unit type is a diagnostic.
@@ -331,6 +332,15 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 - `&mut v[i]` / `&mut s.f` on a primitive or `String` element: a temporary cell, the call, then a write-back, all on the same line. Inside a bigger expression the call runs first, into a local, and operands it could change are read before it.
 - `Option<T>`, tuples and changed enums (§7.1) are immutable in Java like `String`, so a `&mut` to one uses the same cells.
 - `let p = &mut s.a;` / `for x in v.iter_mut()` / `if let Some(n) = &mut self.o`: the binding is another name for the place. A write goes there (`s.a += 1`, `v.set(i, ..)`, `this.o = Optional.of(this.o.get() + 1)`).
+- **`Cell<T>`, `RefCell<T>`** (also `Mutex`, `RwLock`, atomics) of such a value are the same one-element array wherever others can reach them: a local, a parameter, a return value, an element or tuple part, and a field of type `Rc<…>`, `Arc<…>` or `&…`. A bare `Cell`/`Mutex` field is a plain Java field.
+  ```java
+  int[] count;                                       // count: Arc<Mutex<i32>>,
+  int[] c = this.count; c[0] += i;                   // let mut c = self.count.lock().unwrap(); *c += i;
+  this.n += 1;                                       // let mut g = self.n.lock().unwrap(); *g += 1;   (n: Mutex<i32>)
+  ```
+  - `if let Ok(mut g) = m.lock()` and `match m.lock()` keep only the `Ok` body, and `.unwrap_or_else(|e| e.into_inner())` disappears: no lock is ever poisoned.
+  - `*g = value`, `*c.borrow_mut() = value`, `c.replace(..)`, `c.take()` and `a.swap(&b)` on an object others hold refill it, like `*r = value` below.
+  - A guard of a number that Java can't tie to its cell is reported: one passed to or returned by a function, or bound to the value of a block or `match`.
 - **`MutRef<T>`** (`src/support/helpers/mut_ref.java`) stands for a `&mut` to such a value that is returned, kept in a field or collection, or re-pointed (`cur = &mut node.next`). It is a getter and a setter lambda (`lower/slots.rs`):
   ```java
   MutRef<Integer> slot(int i) { return new MutRef<>(() -> this.v.get(i), v2 -> this.v.set(i, v2)); }
@@ -589,7 +599,7 @@ Spawned threads are real Java threads, but a global fair lock (`GIL`) lets only 
 |---|---|
 | `thread::spawn(move \|\| …)`, `h.join()` | `thr_spawn(() -> …)` returns a `JoinHandle<T>`, and `join()` returns `Result<T, Object>`. A panicking thread prints its message and its `join()` is an `Err`. Threads are daemons: as in Rust, `main` returning ends the program. |
 | `thread::scope(\|s\| … s.spawn(…) …)` | `thr_scope(s -> …)`: the scope's threads are joined when it ends, and borrows are ordinary Java captures |
-| `Mutex<T>`, `RwLock<T>` | the same as `RefCell<T>` (§8): `lock()`/`write()` are `borrow_mut()`, `read()` is `borrow()`, and the `LockResult` is never an `Err`. A guard bound with `let` to a number aliases the cell array. |
+| `Mutex<T>`, `RwLock<T>` | the same as `RefCell<T>` (§8): `lock()`/`write()` are `borrow_mut()`, `read()` is `borrow()`, and the `LockResult` is never an `Err`. A guard of a number names the cell array or the field. |
 | `AtomicUsize` etc., `Arc<AtomicBool>` | a `Cell` of the number (a `static` one is a one-element array); `fetch_add` and friends read, then write, and `compare_exchange` returns a `Result`. The `Ordering` arguments are dropped. |
 | `Condvar`, `Barrier` | a `Condition` of the global lock (`wait` → `awaitUninterruptibly()`), a `Phaser` |
 | `mpsc::channel()`, `sync_channel(n)` | a `Chan` with a `Sender` and a `Receiver`. `recv()`/`iter()` end once the queue is empty and no `Sender` is left. |
@@ -1043,7 +1053,7 @@ Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` 
   - `max_by`/`max_by_key` are `stream.max(cmp)`, which returns the first of equal maxima where Rust returns the last.
   - `u32::MAX`/`u64::MAX` are `Integer.MAX_VALUE`/`Long.MAX_VALUE`, since they're mostly an infinity or a running minimum's start. Under a cast (`u32::MAX as f64`, a scale) they keep the exact value.
 - **Tests.**
-  - `SIMPLE=1 cargo nextest run --test cases --no-capture`: every case must compile and fail or succeed like Rust (`tests/cases/simple-skip` lists exceptions), and print like Rust unless listed in `tests/cases/simple-diffs`. That list has 119 cases, grouped by reason: `{:?}` as `toString` (102), unsigned values past the signed range (14), Java double formatting (2) and Java's parse error text (1). A listed case that starts matching is reported for removal.
+  - `SIMPLE=1 cargo nextest run --test cases --no-capture`: every case must compile and fail or succeed like Rust (`tests/cases/simple-skip` lists exceptions), and print like Rust unless listed in `tests/cases/simple-diffs`. That list is grouped by reason: mostly `{:?}` as `toString`, then unsigned values past the signed range, Java's double formatting and Java's parse error text. A listed case that starts matching is reported for removal.
   - `tests/simple/*.rs` are golden files: the §22.2 program, user errors, lookups (records, null lookups, heap loop), counters (`&mut` parameters), a contest-style `read_token!` reader, index loops, `StringBuilder` parameters and tuple records. Each also prints what rustc prints.
   - All 22 Codeforces programs (`tests/corpus/cf_*`) pass in exact mode; in simple mode 17 print the same output and 5 differ only in `{:?}` text or Java's parse error text.
 

@@ -8,16 +8,27 @@ fn unsupported_pointer_operations_are_reported() {
         &source,
         r#"use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
+trait Shape { fn area(&self) -> i32; }
+struct Dot; impl Shape for Dot { fn area(&self) -> i32 { 0 } }
+struct Tally { n: Mutex<i32> }
+impl Tally { fn open(&self) -> MutexGuard<'_, i32> { self.n.lock().unwrap() } }
+fn bump(mut g: MutexGuard<'_, i32>) { *g += 1; }
 fn main() {
+    let t = Tally { n: Mutex::new(1) };
+    *t.open() += 1;
+    { let mut g = t.open(); *g += 1; }
+    bump(t.n.lock().unwrap());
     let a = Rc::new(1);
     let b = Rc::new(1);
     println!("{}", Rc::ptr_eq(&a, &b));
     println!("{}", Rc::strong_count(&a));
     let c = Cell::new(1);
     println!("{c:?}");
-    let shared = Rc::new(RefCell::new(vec![1]));
-    shared.replace(vec![2]);
-    *shared.borrow_mut() = vec![3];
+    let shared: Rc<RefCell<Box<dyn Shape>>> = Rc::new(RefCell::new(Box::new(Dot)));
+    shared.replace(Box::new(Dot));
+    *shared.borrow_mut() = Box::new(Dot);
+    println!("{}", shared.borrow().area());
 }"#,
     )
     .unwrap();
@@ -34,7 +45,10 @@ fn main() {
         "`Rc::strong_count`/`weak_count`",
         "Debug/Display of a `Cell`/`RefCell` value",
         "replacing a shared object-backed cell",
-        "replacing a shared object through `borrow_mut`",
+        "replacing a shared object through a guard",
+        "a guard returned by a function",
+        "a guard from anything but its cell",
+        "a guard passed to a function",
     ] {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }

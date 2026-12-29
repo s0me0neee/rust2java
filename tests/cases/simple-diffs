@@ -40,6 +40,8 @@ coll_into_keys coll_option_values items_field_getter iter_collect_fallible ptr_l
 traits_assoc_params traits_impl_bounds
 num_wide_assoc num_wide_colls num_wide_index num_wide_iters num_wide_lexer num_wide_misc num_wide_mix
 num_wide_structs
+coll_lists_in_tuples ptr_cell_fields ptr_cell_params ptr_guard_bindings ptr_guard_replace
+ptr_cell_replace ptr_shared_cell_more ptr_shared_tuples sync_lock_patterns traits_static_assoc
 
 # `parse().unwrap_or(f())` is a `try`/`catch`, so `f` runs only when it is needed (also above):
 # text_order

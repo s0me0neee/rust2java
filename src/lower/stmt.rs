@@ -167,6 +167,8 @@ pub(super) fn with_write_backs(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) 
 // Long/Short/Byte/Float are excluded: `Map.entry(i, 0)` would infer Integer from the literal.
 fn var_infers(jty: &str, init: &Expr) -> bool {
     if !jty.contains('<')
+        // `List.of(new Optional[]{..})` is a raw `List`.
+        || jty.contains(">[]")
         || ["Long", "Short", "Byte", "Float"]
             .iter()
             .any(|t| jty.contains(t))
@@ -362,23 +364,13 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
     if matches!(ty, Ty::Iter(_)) && super::iter::lower_iter_let(cx, l, ip, &rust_name, &ty, out) {
         return;
     }
-    // `let mut g = c.borrow_mut();` / `m.lock().unwrap()` on a number: `g` is the cell itself.
-    if let Some(init) = l.initializer()
-        && let Some((recv, inner)) = super::std_map::ptr::guard_source(cx, ip, &init)
-    {
-        let line = cx.line(l.syntax());
-        let v = expr::lower_expr(cx, &recv, out);
-        let name = cx.declare(&rust_name);
-        cx.mark_cell(ip);
-        out.push(Stmt::new(
-            line,
-            StmtKind::Local {
-                ty: format!("{}[]", inner.java()),
-                name,
-                init: Some(v),
-            },
-        ));
-        return;
+    if let Some(init) = l.initializer() {
+        if bind_guard(cx, ip, &init, cx.line(l.syntax()), out) {
+            return;
+        }
+        if super::slots::is_copied_guard(cx, ip) {
+            cx.unsupported(init.syntax(), "a guard from anything but its cell");
+        }
     }
     if let Some(inner) = super::std_map::ptr::array_cell_pat(cx, ip) {
         lower_handle_let(cx, l, ip, &rust_name, &inner, out);
@@ -625,6 +617,105 @@ fn lower_slot_let(
         return false;
     };
     cx.elem_aliases.insert(local, slot);
+    true
+}
+
+// `let mut g = c.borrow_mut();` / `m.lock().unwrap()` on a number: `g` is the cell itself, or
+// another name for the field that is one.
+fn bind_guard(
+    cx: &mut Cx,
+    ip: &ast::IdentPat,
+    init: &ast::Expr,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> bool {
+    let init = &super::slots::guard_behind(cx, init).unwrap_or_else(|| init.clone());
+    let Some((recv, inner)) = super::std_map::ptr::guard_source(cx, init) else {
+        return super::slots::guard_let(cx, ip, init, out);
+    };
+    let v = expr::lower_expr(cx, &recv, out);
+    let name = cx.declare(&ip.name().map(|n| n.text().to_string()).unwrap_or_default());
+    cx.mark_cell(ip);
+    out.push(Stmt::new(
+        line,
+        StmtKind::Local {
+            ty: format!("{}[]", inner.java()),
+            name,
+            init: Some(v),
+        },
+    ));
+    true
+}
+
+// `if let Ok(mut g) = m.lock() { .. }`, `match m.lock() { Ok(g) => .., Err(_) => .. }`: a lock never
+// fails in Java, so only `body` is left.
+pub(super) fn lower_locked(
+    cx: &mut Cx,
+    pat: Option<ast::Pat>,
+    lock: &ast::Expr,
+    body: &ast::Expr,
+    others: bool,
+    dest: &Dest,
+    out: &mut Vec<Stmt>,
+) -> bool {
+    let Some(ast::Pat::TupleStructPat(ok)) = pat else {
+        return false;
+    };
+    let is_ok = ok.path().is_some_and(|p| p.syntax().text() == "Ok");
+    let (Some(ast::Pat::IdentPat(ip)), true) = (ok.fields().next(), is_ok) else {
+        return false;
+    };
+    let ast::Expr::MethodCallExpr(call) = super::strip_parens(lock) else {
+        return false;
+    };
+    if !super::std_map::ptr::never_fails(cx, &call) {
+        return false;
+    }
+    let line = cx.line(lock.syntax());
+    cx.push_scope();
+    let mut stmts = Vec::new();
+    if !bind_guard(cx, &ip, lock, line, &mut stmts) {
+        let Some(held) = super::std_map::ptr::held_by(cx, &call, &mut stmts) else {
+            cx.pop_scope();
+            return false;
+        };
+        let name = cx.declare(&ip.name().map(|n| n.text().to_string()).unwrap_or_default());
+        stmts.push(Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: decl_type(&cx.pat_ty(&ast::Pat::IdentPat(ip))),
+                name,
+                init: Some(held),
+            },
+        ));
+    }
+    match body {
+        ast::Expr::BlockExpr(b) if b.label().is_none() && b.stmt_list().is_some() => {
+            stmts.append(&mut lower_block(cx, b, dest).stmts);
+        }
+        _ => lower_to_dest(cx, body, dest, &mut stmts),
+    }
+    cx.pop_scope();
+    let block = Block {
+        stmts,
+        close_line: cx.end_line(body.syntax()),
+    };
+    // Java rejects code after a block that always returns, but not after `if (true)`.
+    let leaves = cx
+        .sema
+        .type_of_expr(body)
+        .is_some_and(|t| t.original.is_never());
+    out.push(Stmt::new(
+        line,
+        match leaves && !others {
+            true => StmtKind::If {
+                cond: Expr::raw("true"),
+                then: block,
+                els: None,
+            },
+            false => StmtKind::Block(block),
+        },
+    ));
     true
 }
 
@@ -1422,6 +1513,20 @@ fn lower_break(cx: &mut Cx, b: &ast::BreakExpr, out: &mut Vec<Stmt>) {
 pub fn lower_if(cx: &mut Cx, i: &ast::IfExpr, dest: &Dest, out: &mut Vec<Stmt>) {
     let line = cx.line(i.syntax());
     let Some(cond) = i.condition() else { return };
+    if let ast::Expr::LetExpr(le) = &cond
+        && let (Some(lock), Some(then)) = (le.expr(), i.then_branch())
+        && lower_locked(
+            cx,
+            le.pat(),
+            &lock,
+            &ast::Expr::BlockExpr(then),
+            i.else_branch().is_some(),
+            dest,
+            out,
+        )
+    {
+        return;
+    }
     if crate::mode::throws()
         && let ast::Expr::LetExpr(le) = &cond
         && le

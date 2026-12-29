@@ -881,6 +881,13 @@ fn shallow_clone_ty(cx: &Cx, ty: &ra_ap_hir::Type<'_>, depth: usize) -> bool {
     })
 }
 
+fn field_ty(cx: &Cx, t: &ast::Type) -> Ty {
+    match super::std_map::ptr::array_cell_field(cx, t) {
+        Some(inner) => Ty::CellArray(Box::new(inner)),
+        None => super::slots::declared(cx, &cx.type_ref(t)),
+    }
+}
+
 fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> {
     let mut out = Vec::new();
     match list {
@@ -890,7 +897,7 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
                     escape_keyword(&f.name().map(|n| n.text().to_string()).unwrap_or_default());
                 let ty = f
                     .ty()
-                    .map(|t| super::slots::declared(cx, &cx.type_ref(&t)))
+                    .map(|t| field_ty(cx, &t))
                     .unwrap_or(Ty::Other("?".into()));
                 let vis = if f.visibility().is_some() {
                     "public ".to_string()
@@ -915,7 +922,7 @@ fn field_list_info(cx: &mut Cx, list: Option<ast::FieldList>) -> Vec<FieldInfo> 
             for (i, f) in tfl.fields().enumerate() {
                 let ty = f
                     .ty()
-                    .map(|t| super::slots::declared(cx, &cx.type_ref(&t)))
+                    .map(|t| field_ty(cx, &t))
                     .unwrap_or(Ty::Other("?".into()));
                 let vis = if f.visibility().is_some() {
                     "public ".to_string()
@@ -1601,10 +1608,18 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
             tname = tr.name(cx.db).as_str().to_string();
             if local {
                 let name = trait_java_name(cx.db, cx.module, tr);
-                implements.push(match local_trait_args(cx, imp, tr) {
-                    Some(args) => format!("{name}<{}>", args.join(", ")),
-                    None => name,
-                });
+                let args = local_trait_args(cx, imp, tr);
+                match super::traits::implemented_again(cx, imp, tr) {
+                    None => implements.push(match args {
+                        Some(args) => format!("{name}<{}>", args.join(", ")),
+                        None => name,
+                    }),
+                    // Java allows one `Conv<..>` per class: the methods are only overloads.
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => {
+                        cx.unsupported(imp.syntax(), &why);
+                    }
+                }
             } else {
                 match tname.as_str() {
                     // Java has no destructors: whatever `drop` prints would silently vanish.
@@ -2460,6 +2475,11 @@ fn lower_fn_sig(
     if let Some(pl) = f.param_list() {
         for (index, p) in pl.params().enumerate() {
             let returns = returned == Some(index);
+            if let Some(ast::Pat::IdentPat(ip)) = p.pat()
+                && super::slots::is_copied_guard(cx, &ip)
+            {
+                cx.unsupported(p.syntax(), "a guard passed to a function");
+            }
             let builder = def.is_some_and(|d| cx.builder_params.contains(&(d, index)));
             let ast_ty = p.ty();
             let ty = ast_ty
@@ -4198,7 +4218,8 @@ fn derive_methods(
     // Data-enum variants are Java records: their implicit equals/hashCode is component-wise,
     // which matches Rust's derive unless a component is a float (records compare bits).
     let record = !is_struct;
-    let record_safe = record && fields.iter().all(|f| !f.ty.is_float());
+    let by_value = |f: &FieldInfo| !f.ty.is_float() && !matches!(f.ty, Ty::CellArray(_));
+    let record_safe = record && fields.iter().all(by_value);
     let (all, fields) = (fields, visible_fields(fields));
     let fields = fields.as_slice();
     if all.len() != fields.len() && has("Default") {
@@ -4496,7 +4517,13 @@ pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
 
 // A field's Debug text. `Rc`/`Box` are transparent, a cell names itself: `RefCell { value: 1 }`.
 fn debug_field(cx: &mut Cx, f: &FieldInfo) -> Expr {
-    let value = debug_value(cx, &f.ty, this_field(f), 0);
+    let value = match &f.ty {
+        Ty::CellArray(t) => {
+            let kept = Expr::raw(format!("this.{}[0]", f.name));
+            debug_value(cx, t, kept, 0)
+        }
+        t => debug_value(cx, t, this_field(f), 0),
+    };
     let mut ty = f.ast.as_ref().and_then(|t| cx.sema.resolve_type(t));
     while let Some(t) = ty {
         let name = t
@@ -4576,12 +4603,21 @@ fn equals_method(name: &str, fields: &[FieldInfo]) -> String {
     format!("public boolean equals(Object o) {{ {body} }}")
 }
 
+// What comparing a field looks at: `n`, or `n[0]` for a shared cell.
+fn cell_contents(f: &FieldInfo) -> (&Ty, String) {
+    match &f.ty {
+        Ty::CellArray(t) => (t, format!("{}[0]", f.name)),
+        t => (t, f.name.clone()),
+    }
+}
+
 // Rust's derive(PartialEq) uses `==` on primitives (floats included); references use equals.
 fn field_eq(f: &FieldInfo) -> String {
-    if f.ty.is_primitive() || f.ty.strip_refs() == &Ty::Ordering {
-        format!("this.{0} == other.{0}", f.name)
+    let (ty, name) = cell_contents(f);
+    if ty.is_primitive() || ty.strip_refs() == &Ty::Ordering {
+        format!("this.{name} == other.{name}")
     } else {
-        format!("Objects.equals(this.{0}, other.{0})", f.name)
+        format!("Objects.equals(this.{name}, other.{name})")
     }
 }
 
@@ -4599,10 +4635,11 @@ fn compare_method(cx: &mut Cx, node: &SyntaxNode, name: &str, fields: &[FieldInf
     // A plain last field returns its comparison directly; the `cN` dance would need `return 0`.
     let mut direct = false;
     for (i, f) in fields.iter().enumerate() {
+        let (ty, name) = cell_contents(f);
         match compare_field(
-            &f.ty,
-            &format!("this.{}", f.name),
-            &format!("other.{}", f.name),
+            ty,
+            &format!("this.{name}"),
+            &format!("other.{name}"),
             i,
             i == last,
         ) {
@@ -4699,11 +4736,36 @@ fn default_method(
     if kind == StructKind::Unit {
         return format!("public static {generics}{name} default_() {{ return INSTANCE; }}");
     }
-    let args: Vec<String> = fields.iter().map(|f| default_value(cx, &f.ty)).collect();
+    let default = |f: &FieldInfo| {
+        let rust = f.ast.as_ref().and_then(|t| cx.sema.resolve_type(t));
+        rust.and_then(|t| array_default(cx, &t))
+            .unwrap_or_else(|| default_value(cx, &f.ty))
+    };
+    let args: Vec<String> = fields.iter().map(default).collect();
     format!(
         "public static {generics}{name} default_() {{ return new {name}({}); }}",
         args.join(", ")
     )
+}
+
+// `[0; 4]` for a `[i32; 4]`; a `Vec` starts empty.
+pub(crate) fn array_default<'db>(cx: &mut Cx<'_, 'db>, t: &ra_ap_hir::Type<'db>) -> Option<String> {
+    let (elem, len) = t.as_array(cx.db)?;
+    let i = cx.fresh("i");
+    let inner = match array_default(cx, &elem) {
+        Some(list) => list,
+        None => match cx.convert(t) {
+            Ty::Vec(e) => default_value(cx, &e),
+            _ => return None,
+        },
+    };
+    Some(match inner.starts_with("new ") || inner.contains('(') {
+        // Each element is an object of its own.
+        true => format!(
+            "IntStream.range(0, {len}).mapToObj({i} -> {inner}).collect(Collectors.toCollection(ArrayList::new))"
+        ),
+        false => format!("new ArrayList<>(Collections.nCopies({len}, {inner}))"),
+    })
 }
 
 pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
@@ -4712,6 +4774,11 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
         return crate::emit::render_expr(&e);
     }
     match ty.strip_refs() {
+        Ty::CellArray(t) => {
+            let java = t.java();
+            let raw = java.split('<').next().unwrap_or(&java);
+            format!("new {raw}[]{{{}}}", default_value(cx, t))
+        }
         Ty::Int(i) if i.is_long() => "0L".into(),
         Ty::Int(i) if matches!(i.java(), "byte" | "short") => format!("({}) 0", i.java()),
         Ty::Int(_) => "0".into(),

@@ -1644,23 +1644,26 @@ pub fn place_assign(
                     Box::new(Expr::call(Expr::raw("Optional"), "of", vec![value])),
                 );
             }
-            if let ast::Expr::MethodCallExpr(m) = super::strip_parens(&inner)
-                && m.name_ref().is_some_and(|n| n.text() == "borrow_mut")
-                && m.receiver()
-                    .is_some_and(|r| std_map::ptr::shared_object(cx, &r))
-            {
-                slots::note_shared_write(cx, &inner);
-                return cx.unsupported(
-                    lhs.syntax(),
-                    "replacing a shared object through `borrow_mut`",
-                );
-            }
             // A struct behind `&mut`: Java can't swap the object, so its fields are overwritten.
             let line = cx.line(lhs.syntax());
             if sym == "="
                 && let Some(e) = super::values::assign_through(cx, lhs, r.clone(), line, out)
             {
                 return e;
+            }
+            if slots::is_guard(cx, &inner)
+                && is_call_result(&inner)
+                && std_map::ptr::opened(cx, &inner).is_none()
+                && super::is_mut_ref_cell_ty(&cx.ty(&inner))
+            {
+                return cx.unsupported(lhs.syntax(), "a guard returned by a function");
+            }
+            if slots::is_guard(cx, &inner)
+                && std_map::ptr::opened(cx, &inner)
+                    .is_some_and(|c| std_map::ptr::shared_object(cx, &c))
+            {
+                slots::note_shared_write(cx, &inner);
+                return cx.unsupported(lhs.syntax(), "replacing a shared object through a guard");
             }
             // A Java local holding a copy of an immutable value: the write would be lost.
             if cx.local_of_path(&inner).is_some()
@@ -1686,7 +1689,7 @@ pub fn place_assign(
                 && cx
                     .local_of_path(&inner)
                     .is_some_and(|l| !cx.cells.contains(&l))
-                && cx.raw_ty(&inner).is_mut_reference()
+                && (cx.raw_ty(&inner).is_mut_reference() || slots::is_guard(cx, &inner))
             {
                 return cx
                     .unsupported(lhs.syntax(), "replacing the whole value behind this `&mut`");

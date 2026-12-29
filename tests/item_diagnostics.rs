@@ -129,7 +129,14 @@ trait Graph { type Node: Ord; fn first(&self) -> Self::Node; }
 struct Grid;
 impl Graph for Grid { type Node = (i32, i32); fn first(&self) -> (i32, i32) { (0, 0) } }
 fn width(r: std::ops::Range<i32>) -> i32 { r.end - r.start }
+trait Conv<T> { fn conv(&self, t: T) -> T; fn two(&self, t: T) -> T { self.conv(t) } }
+impl Conv<i32> for Grid { fn conv(&self, t: i32) -> i32 { t } }
+impl Conv<bool> for Grid { fn conv(&self, t: bool) -> bool { !t } }
+trait Get<T> { fn get(&self) -> T; }
+impl Get<i32> for Grid { fn get(&self) -> i32 { 1 } }
+impl Get<bool> for Grid { fn get(&self) -> bool { true } }
 fn main() {
+    println!("{} {}", Grid.two(1), Grid.two(true));
     println!("{:>8}", Mixed(1));
     let mut bytes: Vec<u8> = Vec::new();
     greet(&mut bytes);
@@ -152,6 +159,8 @@ fn main() {
         "impl type parameter `T` that the type itself does not have",
         "associated type `Node: Ord` that Java can't compare",
         "a bound of a range kept as a value",
+        "a second `Conv` for one type, where the program takes any `Conv`",
+        "a second `Get` for one type whose methods look the same to Java",
     ] {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }

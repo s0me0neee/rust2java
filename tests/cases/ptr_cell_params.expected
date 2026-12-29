@@ -1,0 +1,10 @@
+(6, 2) 2
+Some(3)
+Some(3) None
+Run(1)
+Idle
+(2, 2)
+Some(8)
+Some("s!")
+(2, "pq")
+2 pq

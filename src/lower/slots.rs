@@ -462,6 +462,14 @@ fn binding_holds(cx: &Cx, local: Local, ip: &ast::IdentPat) -> bool {
     if !mentions(cx, &ty) {
         return false;
     }
+    // `&mut *c.borrow_mut()` names the cell itself.
+    let init = ip.syntax().parent().and_then(ast::LetStmt::cast);
+    if init
+        .and_then(|l| l.initializer())
+        .is_some_and(|i| guard_behind(cx, &i).is_some())
+    {
+        return false;
+    }
     // What the pattern takes apart must itself contain the `&mut`: `Some(n) = &mut o` binds a place.
     let part_of = |e: Option<ast::Expr>| {
         e.is_some_and(|e| {
@@ -1280,22 +1288,77 @@ pub fn alias_let(cx: &mut Cx, ip: &ast::IdentPat, init: &ast::Expr, out: &mut Ve
             true
         });
     }
+    name_place(cx, local, &place, out);
+    true
+}
+
+// `mut g` where `g` guards a number, and nothing ties it to the cell: a write would be lost.
+pub fn is_copied_guard(cx: &Cx, ip: &ast::IdentPat) -> bool {
+    let p = ast::Pat::IdentPat(ip.clone());
+    let adt = cx.sema.type_of_pat(&p).and_then(|t| t.original.as_adt());
+    ip.mut_token().is_some()
+        && adt.is_some_and(|a| is_guard_name(a.name(cx.db).as_str()))
+        && is_mut_ref_cell_ty(&cx.pat_ty(&p))
+}
+
+// `c.borrow_mut()` in `&mut *c.borrow_mut()`.
+pub fn guard_behind(cx: &Cx, init: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::RefExpr(r) = strip_parens(init) else {
+        return None;
+    };
+    let ast::Expr::PrefixExpr(d) = r.expr()? else {
+        return None;
+    };
+    let guard = d.expr()?;
+    let opened = super::std_map::ptr::opened(cx, &guard).is_some();
+    (r.mut_token().is_some() && opened && is_guard(cx, &guard)).then_some(guard)
+}
+
+fn is_guard_name(name: &str) -> bool {
+    matches!(name, "RefMut" | "MutexGuard" | "RwLockWriteGuard")
+}
+
+// `let mut g = self.n.lock().unwrap();`: the field is the number itself, and `g` names it.
+pub fn guard_let(cx: &mut Cx, ip: &ast::IdentPat, init: &ast::Expr, out: &mut Vec<Stmt>) -> bool {
+    let (Some(cell), Some(local)) = (super::std_map::ptr::opened(cx, init), cx.sema.to_def(ip))
+    else {
+        return false;
+    };
+    let cell = strip_parens(&cell);
+    let p = ast::Pat::IdentPat(ip.clone());
+    let written = is_copied_guard(cx, ip) || cx.raw_pat_ty(&p).is_mut_reference();
+    if !written
+        || !is_mut_ref_cell_ty(&cx.pat_ty(&p))
+        || super::std_map::ptr::is_array(cx, &cell).is_some()
+        || !matches!(cell, ast::Expr::FieldExpr(_) | ast::Expr::IndexExpr(_))
+    {
+        return false;
+    }
+    name_place(cx, local, &cell, out);
+    true
+}
+
+fn name_place<'db>(
+    cx: &mut Cx<'_, 'db>,
+    local: Local<'db>,
+    place: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) {
     let mut held = Vec::new();
-    hold(cx, &place, out, &mut held);
-    let alias = match &place {
+    hold(cx, place, out, &mut held);
+    let alias = match place {
         ast::Expr::IndexExpr(i) if let (Some(base), Some(at)) = (i.base(), i.index()) => {
             let list = expr::lower_expr(cx, &base, out);
             let at = expr::lower_expr(cx, &at, out);
             (render(&list), render(&at), ElemAliasKind::List)
         }
         _ => {
-            let place = expr::lower_expr(cx, &place, out);
+            let place = expr::lower_expr(cx, place, out);
             (render(&place), String::new(), ElemAliasKind::Place)
         }
     };
     release(cx, held);
     cx.elem_aliases.insert(local, alias);
-    true
 }
 
 // --- pattern bindings -------------------------------------------------------------------------
@@ -1858,10 +1921,18 @@ pub fn note_enum_write(cx: &Cx, lhs: &ast::Expr) {
     let Some(t) = cx.sema.type_of_expr(&e).map(|t| t.original) else {
         return;
     };
-    if !t.is_mutable_reference() {
-        return;
-    }
-    let mut t = t.strip_references();
+    let guarded = match super::std_map::ptr::opened(cx, &e) {
+        Some(cell) => super::std_map::ptr::seen_elsewhere(cx, &cell),
+        None => true,
+    };
+    let mut t = match is_guard(cx, &e) && guarded {
+        true => match t.type_arguments().next() {
+            Some(held) => held,
+            None => return,
+        },
+        false if t.is_mutable_reference() => t.strip_references(),
+        false => return,
+    };
     while t.as_adt().is_some_and(|a| a.name(cx.db).as_str() == "Box") {
         let inner = t.type_arguments().next();
         let Some(inner) = inner else { return };
@@ -1980,14 +2051,9 @@ fn guarded(cx: &mut Cx, recv: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Expr> {
     }
 }
 
-fn is_guard(cx: &Cx, e: &ast::Expr) -> bool {
+pub fn is_guard(cx: &Cx, e: &ast::Expr) -> bool {
     let adt = cx.sema.type_of_expr(e).and_then(|t| t.original.as_adt());
-    adt.is_some_and(|a| {
-        matches!(
-            a.name(cx.db).as_str(),
-            "RefMut" | "MutexGuard" | "RwLockWriteGuard"
-        )
-    })
+    adt.is_some_and(|a| is_guard_name(a.name(cx.db).as_str()))
 }
 
 // `*shared.borrow_mut() = St::Done;` on an `Rc<RefCell<St>>`: shared as an array from now on.

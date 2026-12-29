@@ -274,14 +274,31 @@ fn trait_static_param(cx: &Cx, path: &ast::Path) -> Option<(String, Function)> {
     }
 }
 
-// The functional type of `U::func`, with the trait's `Self` as `U`.
+// The functional type of `U::func`, with the trait's `Self` as `U` and its `Out` as `UOut`.
 pub(super) fn static_fn_ty(cx: &Cx, func: Function, u: &str) -> Option<Ty> {
+    let ra_ap_hir::AssocItemContainer::Trait(tr) = func.as_assoc_item(cx.db)?.container(cx.db)
+    else {
+        return None;
+    };
+    let items = tr.items(cx.db);
+    let own = |ty: &Ty| {
+        ty.map_params(&|p| {
+            let assoc = |i: &ra_ap_hir::AssocItem| match i {
+                ra_ap_hir::AssocItem::TypeAlias(a) => a.name(cx.db).as_str() == p,
+                _ => false,
+            };
+            items
+                .iter()
+                .any(assoc)
+                .then(|| Ty::Param(format!("{u}{p}")))
+        })
+    };
     let params: Vec<Ty> = func
         .assoc_fn_params(cx.db)
         .iter()
-        .map(|p| self_as(&cx.param_ty(&p), u))
+        .map(|p| own(&self_as(&cx.param_ty(p), u)))
         .collect();
-    let ret = self_as(&cx.ret_ty_of(func), u);
+    let ret = own(&self_as(&cx.ret_ty_of(func), u));
     let ty = Ty::Fn {
         params,
         ret: Box::new(ret),

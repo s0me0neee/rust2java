@@ -491,33 +491,29 @@ pub fn as_ref_target(tp: &ra_ap_syntax::ast::TypeParam) -> Option<Ty> {
 
 // Converts rust-analyzer's type into our simplified model. `from` is the module being emitted,
 // used to qualify user types defined in other modules.
-// `Rc<RefCell<i32>>` as a type argument: Java shares it as a one-element `int[]`, like a local.
-fn shared_cell(
+// `Cell<i32>` in a list, a tuple or as a type argument: Java can only change it as an `int[]`.
+fn cell_part(
     sema: &Semantics<'_, RootDatabase>,
     from: Module,
     ty: &ra_ap_hir::Type<'_>,
-    // A Java tuple can't change, so any cell in one is an array.
-    in_tuple: bool,
 ) -> Option<Ty> {
     let db = sema.db;
-    let mut t = ty.clone();
-    let mut shared = in_tuple;
+    let mut t = ty.strip_references();
     loop {
         match t.as_adt()?.name(db).as_str() {
-            "Rc" | "Arc" => shared = true,
-            "Box" | "Pin" => {}
+            "Rc" | "Arc" | "Box" | "Pin" => {}
             "Cell" | "RefCell" | "Mutex" | "RwLock" => {
                 let inner = convert(sema, from, &t.type_arguments().next()?);
-                return (shared && crate::lower::is_array_cell_ty(&inner))
+                return crate::lower::is_array_cell_ty(&inner)
                     .then(|| Ty::CellArray(Box::new(inner)));
             }
             name => {
                 let first = t.type_arguments().next().map(|a| convert(sema, from, &a));
                 let inner = crate::ty::atomic_inner(name, first)?;
-                return shared.then(|| Ty::CellArray(Box::new(inner)));
+                return Some(Ty::CellArray(Box::new(inner)));
             }
         }
-        let next = t.type_arguments().next()?;
+        let next = t.type_arguments().next()?.strip_references();
         t = next;
     }
 }
@@ -575,14 +571,15 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             _ => {}
         }
     }
-    let elem_ty = |e: &ra_ap_hir::Type<'_>| {
-        shared_cell(sema, from, e, false).unwrap_or_else(|| convert(sema, from, e))
+    // What a list, a tuple, a function or an iterator hands over.
+    let part = |e: &ra_ap_hir::Type<'_>| {
+        cell_part(sema, from, e).unwrap_or_else(|| convert(sema, from, e))
     };
     if let Some(elem) = ty.as_slice() {
-        return Ty::Vec(Box::new(elem_ty(&elem)));
+        return Ty::Vec(Box::new(part(&elem)));
     }
     if let Some((elem, _)) = ty.as_array(db) {
-        return Ty::Vec(Box::new(elem_ty(&elem)));
+        return Ty::Vec(Box::new(part(&elem)));
     }
     // `[T; N]` with a const-generic `N` has no known length; the walk visits `T` right after it.
     if ty.is_array() {
@@ -593,16 +590,11 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             }
         });
         if let Some(elem) = visits.get(1) {
-            return Ty::Vec(Box::new(elem_ty(elem)));
+            return Ty::Vec(Box::new(part(elem)));
         }
     }
     if ty.is_tuple() {
-        return Ty::Tuple(
-            ty.tuple_fields(db)
-                .iter()
-                .map(|t| shared_cell(sema, from, t, true).unwrap_or_else(|| convert(sema, from, t)))
-                .collect(),
-        );
+        return Ty::Tuple(ty.tuple_fields(db).iter().map(&part).collect());
     }
     if crate::lower::writers::is_writer(db, ty) {
         return crate::lower::std_map::io::any_writer();
@@ -685,10 +677,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     {
         return Ty::Param("Object".into());
     }
-    let args: Vec<Ty> = ty
-        .type_arguments()
-        .map(|t| shared_cell(sema, from, &t, false).unwrap_or_else(|| convert(sema, from, &t)))
-        .collect();
+    let args: Vec<Ty> = ty.type_arguments().map(|t| part(&t)).collect();
     let arg = |i: usize| Box::new(args.get(i).cloned().unwrap_or(Ty::Other("?".into())));
     if let Some(adt) = ty.as_adt() {
         // A type declared inside a function is hoisted to its file's class.
@@ -706,9 +695,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
             let args = crate::lower::iter_params::adt_args(db, adt, ty.type_arguments().collect())
                 .iter()
                 .flatten()
-                .map(|t| {
-                    shared_cell(sema, from, t, false).unwrap_or_else(|| convert(sema, from, t))
-                })
+                .map(&part)
                 .collect();
             let written = matches!(adt, ra_ap_hir::Adt::Enum(e) if is_written(e));
             return Ty::Adt {
@@ -770,7 +757,8 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                 "Box" | "Rc" | "Arc" | "Weak" | "RefCell" | "Cell" | "Reverse" | "Wrapping"
                 | "Ref" | "RefMut" | "Pin" | "ManuallyDrop" | "Cow" | "Mutex" | "RwLock"
                 | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => {
-                    return *arg(0);
+                    let held = ty.type_arguments().next();
+                    return held.map_or(Ty::Other("?".into()), |t| convert(sema, from, &t));
                 }
                 // Runtime classes from `thread_helpers.java`.
                 "JoinHandle" | "ScopedJoinHandle" | "Sender" | "SyncSender" | "Receiver" => {
@@ -832,12 +820,8 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     if !ty.is_unknown()
         && let Some(c) = ty.as_callable(db)
     {
-        let params = c
-            .params(db)
-            .iter()
-            .map(|p| convert(sema, from, p.ty()))
-            .collect();
-        let ret = convert(sema, from, &c.return_type(db));
+        let params = c.params(db).iter().map(|p| part(p.ty())).collect();
+        let ret = part(&c.return_type(db));
         return Ty::Fn {
             params,
             ret: Box::new(ret),
@@ -846,7 +830,7 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
     if ty.clone().impls_iterator(db)
         && let Some(item) = ty.clone().iterator_item(db)
     {
-        return Ty::Iter(Box::new(convert(sema, from, &item)));
+        return Ty::Iter(Box::new(part(&item)));
     }
     let text = ty
         .display(db, from.krate(db).to_display_target(db))

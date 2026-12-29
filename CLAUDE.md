@@ -78,8 +78,8 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
 - `src/frontend.rs`: the only place that loads projects. It also does `convert()` from RA types to `Ty`.
   `ra_ap_hir`/`ra_ap_syntax` are still used throughout `lower/` (`cx.sema`, `cx.db`, `ast::*`).
 - `src/ty.rs`: the `Ty` model and Java type rendering (`java()`, `boxed()`). Mapping: `u8`→`int`; other
-  unsigned types → the same-width signed type; `usize`→`int`; `i128`→`BigInteger`; `Vec`/slices/arrays →
-  `List`; `Option`→`Optional`; pairs → `Map.Entry`; 3+-tuples → `TupleN`.
+  unsigned types → the same-width signed type; `usize`→`int`, or `long` (DESIGN §6.1); `i128`→`BigInteger`;
+  `Vec`/slices/arrays → `List`; `Option`→`Optional`; pairs → `Map.Entry`; 3+-tuples → `TupleN`.
 - `src/jir.rs`: the Java IR (`Expr`, `Stmt{line, kind}`, `Block`, `Method`, `Member`, `Class`, `JavaFile`).
   `Expr::Raw` text is opaque to later passes. That's why `javafmt` reparses the printed Java.
 - `src/mode.rs`: process-wide `simple()`/`throws()` flags. They are global because `Ty::java()` and the
@@ -106,6 +106,9 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
   support, extend the area's hook and return `None`, without lowering anything, when the key isn't yours.
   `lower/eval_order.rs` may run a hook a second time with its operands in locals, when their Java would
   otherwise run twice, out of order, or only sometimes.
+- Cells and guards (`std_map/ptr.rs`, `slots.rs`, DESIGN §8): a `Cell`/`RefCell`/`Mutex` of a value Java can't
+  change in place (`is_mut_ref_cell_ty`) is a one-element array, except as a bare struct field. A `let` or
+  pattern that binds a guard must name that array or field; a copy would lose the write.
 - Simple-mode-only lowering: `lower/throws.rs` (Result as exceptions, decided per file by a pre-pass),
   `mutret.rs` (`&mut` primitive params become return values), `builders.rs` (`&mut String` →
   `StringBuilder`), `tuples.rs` (named tuple records). Mode checks belong at these choke points, not

@@ -1,7 +1,7 @@
 // Standard-trait support on user types: which local ADTs implement Iterator/Deref, and the
 // receiver rewriting those impls need at call sites.
 
-use ra_ap_syntax::{ast, ast::HasModuleItem, ast::HasName};
+use ra_ap_syntax::{AstNode, ast, ast::HasModuleItem, ast::HasName};
 
 use super::{Cx, items};
 use crate::ty::Ty;
@@ -76,6 +76,83 @@ pub fn impl_assoc_type(cx: &mut Cx, imp: &ast::Impl, name: &str) -> Option<Ty> {
         }
     }
     None
+}
+
+// `impl Conv<i32> for X` next to `impl Conv<String> for X`, and whether plain overloads will do.
+pub fn implemented_again(
+    cx: &Cx,
+    imp: &ast::Impl,
+    tr: ra_ap_hir::Trait,
+) -> Option<Result<(), String>> {
+    let own = cx.sema.to_def(imp)?;
+    let adt = own.self_ty(cx.db).as_adt()?;
+    let same =
+        |i: &ra_ap_hir::Impl| i.trait_(cx.db) == Some(tr) && i.self_ty(cx.db).as_adt() == Some(adt);
+    let impls = crate::frontend::package_impls(cx.db);
+    let others: Vec<_> = impls.into_iter().filter(|i| same(i) && *i != own).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let name = tr.name(cx.db).as_str().to_string();
+    if used_as_type(cx, tr) {
+        return Some(Err(format!(
+            "a second `{name}` for one type, where the program takes any `{name}`"
+        )));
+    }
+    let erased = |i: &ra_ap_hir::Impl| -> Vec<String> {
+        let mut out = Vec::new();
+        for item in i.items(cx.db) {
+            if let ra_ap_hir::AssocItem::Function(f) = item {
+                let params = f.assoc_fn_params(cx.db);
+                let java = params.iter().skip(1).map(|p| cx.param_ty(p).boxed());
+                let java = java.map(|j| j.split('<').next().unwrap_or_default().to_string());
+                let java = java.collect::<Vec<_>>().join(",");
+                out.push(format!("{}({java})", f.name(cx.db).as_str()));
+            }
+        }
+        out
+    };
+    let mine = erased(&own);
+    if others
+        .iter()
+        .any(|o| erased(o).iter().any(|m| mine.contains(m)))
+    {
+        return Some(Err(format!(
+            "a second `{name}` for one type whose methods look the same to Java"
+        )));
+    }
+    Some(Ok(()))
+}
+
+// Whether some code needs `tr` itself: as a bound, a `dyn`, or for a method only it defines.
+fn used_as_type(cx: &Cx, tr: ra_ap_hir::Trait) -> bool {
+    use ra_ap_hir::{AsAssocItem, AssocItemContainer, ModuleDef, ModuleSource, PathResolution};
+    let is_tr = |p: ast::Path| matches!(cx.sema.resolve_path(&p), Some(PathResolution::Def(ModuleDef::Trait(t))) if t == tr);
+    let inherited = |f: ra_ap_hir::Function| {
+        let owner = f.as_assoc_item(cx.db).map(|a| a.container(cx.db));
+        matches!(owner, Some(AssocItemContainer::Trait(t)) if t == tr)
+            && cx.sema.source(f).is_some_and(|s| s.value.body().is_some())
+    };
+    crate::frontend::package_modules(cx.db)
+        .into_iter()
+        .any(|m| {
+            let src = m.definition_source(cx.db);
+            if !matches!(src.value, ModuleSource::SourceFile(_)) {
+                return false;
+            }
+            let root = cx.sema.parse(src.file_id.original_file(cx.db));
+            cx.expanded_descendants(root.syntax()).into_iter().any(|n| {
+                if let Some(b) = ast::TypeBound::cast(n.clone()) {
+                    return match b.ty() {
+                        Some(ast::Type::PathType(p)) => p.path().is_some_and(is_tr),
+                        _ => false,
+                    };
+                }
+                ast::MethodCallExpr::cast(n)
+                    .and_then(|m| cx.sema.resolve_method_call(&m))
+                    .is_some_and(inherited)
+            })
+        })
 }
 
 // The `Iterator` item type of a local user type, if it implements Iterator.

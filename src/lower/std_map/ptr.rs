@@ -12,12 +12,13 @@ use crate::lower::{calls, is_array_cell_ty, is_cell_value_ty, strip_parens};
 // ---- representation --------------------------------------------------------------------------
 
 // What `Cell`/`RefCell` hold, seeing through references and `Rc`/`Arc`/`Box`/`Pin`.
-// `shared` marks `Rc`/`Arc`, whose clone must alias the same cell.
+// `shared` marks `Rc`/`Arc`/`&`, whose copy must alias the same cell.
 fn wrapper<'db>(cx: &Cx<'_, 'db>, ty: &ra_ap_hir::Type<'db>) -> Option<(Ty, bool)> {
     let mut t = ty.clone();
     let mut shared = false;
     loop {
         if t.is_reference() {
+            shared = true;
             t = t.as_reference()?.0;
             continue;
         }
@@ -51,12 +52,12 @@ fn is_atomic_owner(owner: &str) -> bool {
 
 // The cell behind a guard binding of a number (`let g = c.borrow_mut()`, `m.lock().unwrap()`):
 // the binding must alias the array, or writes through it would change a copy.
-pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
-    let ty = cx
-        .sema
-        .type_of_pat(&ast::Pat::IdentPat(ip.clone()))?
-        .original;
-    let guard = ty.as_adt()?.name(cx.db);
+pub fn guard_source(cx: &Cx, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
+    let ty = cx.sema.type_of_expr(init)?.original;
+    let mut guard = ty.as_adt()?.name(cx.db);
+    if guard.as_str() == "Result" {
+        guard = ty.type_arguments().next()?.as_adt()?.name(cx.db);
+    }
     if !matches!(
         guard.as_str(),
         "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
@@ -66,13 +67,49 @@ pub fn guard_source(cx: &Cx, ip: &ast::IdentPat, init: &ast::Expr) -> Option<(as
     lock_source(cx, init)
 }
 
-// The cell a `.lock().unwrap()` / `.borrow_mut()` expression opens, if it holds a number.
+// `m.lock()`, `c.try_borrow_mut()`: Java has no poisoning and no borrow flags.
+pub fn never_fails(cx: &Cx, m: &ast::MethodCallExpr) -> bool {
+    let name = method_name(m);
+    let tried = matches!(
+        name.as_str(),
+        "try_lock" | "try_read" | "try_write" | "try_borrow" | "try_borrow_mut"
+    );
+    let std = cx
+        .sema
+        .resolve_method_call(m)
+        .is_some_and(|f| !calls::is_local_fn(cx, f));
+    std && (tried || matches!(name.as_str(), "lock" | "read" | "write") && is_lock_call(cx, m))
+}
+
+// What the guard of such a call leads to.
+pub fn held_by(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Option<Expr> {
+    lower_cell_op(
+        cx,
+        m.syntax(),
+        "RefCell::borrow_mut",
+        &m.receiver()?,
+        &[],
+        out,
+    )
+}
+
+// The cell a `.lock().unwrap()` / `.borrow_mut()` expression opens, if it is a Java array.
 pub(super) fn lock_source(cx: &Cx, init: &ast::Expr) -> Option<(ast::Expr, Ty)> {
+    let recv = opened(cx, init)?;
+    let inner = is_array(cx, &recv)?;
+    // A binding of such a cell, however it was bound, is the array.
+    let path = matches!(strip_parens(&recv), ast::Expr::PathExpr(_));
+    (path || is_handle(cx, &recv)).then_some((recv, inner))
+}
+
+// `c` in `c.borrow_mut()` and `c.lock().unwrap()`.
+pub fn opened(cx: &Cx, init: &ast::Expr) -> Option<ast::Expr> {
     let mut call = match strip_parens(init) {
         ast::Expr::MethodCallExpr(m) => m,
         _ => return None,
     };
-    if matches!(method_name(&call).as_str(), "unwrap" | "expect") {
+    let taken = method_name(&call);
+    if matches!(taken.as_str(), "unwrap" | "expect" | "unwrap_or_else") {
         call = match call.receiver().map(|r| strip_parens(&r)) {
             Some(ast::Expr::MethodCallExpr(m)) => m,
             _ => return None,
@@ -80,13 +117,44 @@ pub(super) fn lock_source(cx: &Cx, init: &ast::Expr) -> Option<(ast::Expr, Ty)> 
     }
     if !matches!(
         method_name(&call).as_str(),
-        "borrow" | "borrow_mut" | "lock" | "read" | "write"
+        "borrow"
+            | "borrow_mut"
+            | "lock"
+            | "read"
+            | "write"
+            | "try_lock"
+            | "try_read"
+            | "try_write"
+            | "try_borrow"
+            | "try_borrow_mut"
     ) {
         return None;
     }
-    let recv = call.receiver()?;
-    let inner = is_array(cx, &recv)?;
-    is_handle(cx, &recv).then_some((recv, inner))
+    let own = cx.sema.resolve_method_call(&call);
+    call.receiver()
+        .filter(|_| own.is_some_and(|f| !calls::is_local_fn(cx, f)))
+}
+
+// Whether others reach `cell` too, so that `c = value` would only re-point one Java variable.
+pub fn seen_elsewhere(cx: &Cx, cell: &ast::Expr) -> bool {
+    let cell = strip_parens(cell);
+    let Some(t) = cx.sema.type_of_expr(&cell).map(|t| t.original) else {
+        return false;
+    };
+    if t.is_reference() || wrapper(cx, &t).is_some_and(|(_, shared)| shared) {
+        return true;
+    }
+    let Some(name) = cx.local_of_path(&cell).map(|l| l.name(cx.db)) else {
+        return false;
+    };
+    let body = cell.syntax().ancestors().filter_map(ast::Fn::cast).last();
+    body.is_some_and(|f| {
+        f.syntax()
+            .descendants()
+            .filter_map(ast::RefExpr::cast)
+            .filter_map(|r| r.expr())
+            .any(|e| e.syntax().text() == name.as_str())
+    })
 }
 
 // `m.lock()` / `rw.read()`: the guard is the contents, and the `LockResult` is never an `Err`.
@@ -149,19 +217,24 @@ pub fn is_array(cx: &Cx, e: &ast::Expr) -> Option<Ty> {
     let t = cx.sema.type_of_expr(e)?.original.clone();
     if matches!(strip_parens(e), ast::Expr::FieldExpr(_)) {
         let (inner, shared) = wrapper(cx, &t)?;
-        return ((shared || tuple_field_of(cx, e)) && is_array_cell_ty(&inner)).then_some(inner);
+        return ((shared || tuple_field_of(cx, e)) && is_array_cell_ty(&inner))
+            .then(|| kept(cx.raw_ty(e)));
     }
-    array_cell(cx, &t)
+    array_cell(cx, &t).map(|_| kept(cx.raw_ty(e)))
+}
+
+// The contents' type, from the type of the cell.
+fn kept(cell: Ty) -> Ty {
+    match cell.strip_refs() {
+        Ty::CellArray(t) => (**t).clone(),
+        t => t.clone(),
+    }
 }
 
 // The array declared for a `let` binding or parameter (`Cell<i32>` -> `int[]`).
 pub fn array_cell_pat(cx: &Cx, p: &ast::IdentPat) -> Option<Ty> {
-    array_cell(
-        cx,
-        &cx.sema
-            .type_of_pat(&ast::Pat::IdentPat(p.clone()))?
-            .original,
-    )
+    let p = ast::Pat::IdentPat(p.clone());
+    array_cell(cx, &cx.sema.type_of_pat(&p)?.original).map(|_| kept(cx.raw_pat_ty(&p)))
 }
 
 // `let r = &mut x;`: the binding is itself the one-element array of `x`.
@@ -178,7 +251,13 @@ pub fn ref_mut_pat(cx: &Cx, p: &ast::IdentPat) -> Option<Ty> {
 }
 
 pub fn array_cell_type_ref(cx: &Cx, t: &ast::Type) -> Option<Ty> {
-    array_cell(cx, &cx.sema.resolve_type(t)?)
+    array_cell(cx, &cx.sema.resolve_type(t)?).map(|_| kept(cx.type_ref(t)))
+}
+
+// The array in a field `total: Rc<Cell<i32>>`; a bare `Cell<i32>` field is the number itself.
+pub fn array_cell_field(cx: &Cx, t: &ast::Type) -> Option<Ty> {
+    let (inner, shared) = wrapper(cx, &cx.sema.resolve_type(t)?)?;
+    (shared && is_array_cell_ty(&inner)).then(|| kept(cx.type_ref(t)))
 }
 
 // The array a function returns, if its return type is a cell.
@@ -288,7 +367,14 @@ pub fn as_handle(cx: &Cx, e: &ast::Expr, v: Expr, inner: &Ty) -> Expr {
     if is_handle(cx, e) {
         return v;
     }
-    Expr::raw(format!("new {}[]{{{}}}", inner.java(), render(&v)))
+    new_array(inner, &v)
+}
+
+// Java can't create an `Optional<Integer>[]`, only an `Optional[]`.
+fn new_array(inner: &Ty, v: &Expr) -> Expr {
+    let java = inner.java();
+    let raw = java.split('<').next().unwrap_or(&java);
+    Expr::raw(format!("new {raw}[]{{{}}}", render(v)))
 }
 
 // The cell's contents: `x[0]` for an array cell, the value itself for a Java object.
@@ -376,6 +462,28 @@ pub(super) fn fn_call(
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let (owner, name) = key.split_once("::")?;
+    if name == "default" {
+        let made = ast::Expr::CallExpr(c.clone());
+        let t = cx.sema.type_of_expr(&made)?.original;
+        if let Some(list) = crate::lower::items::array_default(cx, &t) {
+            return Some(Expr::raw(list));
+        }
+        if array_cell(cx, &t).is_some() {
+            let inner = kept(cx.raw_ty(&made));
+            let zero = default_value_cx(cx, &inner);
+            return Some(
+                match plain_slot(c.syntax()) && wrapper(cx, &t).is_some_and(|w| !w.1) {
+                    true => zero,
+                    false => new_array(&inner, &zero),
+                },
+            );
+        }
+        return matches!(
+            owner,
+            "Rc" | "Arc" | "Box" | "Cell" | "RefCell" | "Mutex" | "RwLock"
+        )
+        .then(|| default_value_cx(cx, ret));
+    }
     let owner = if is_lock_owner(owner) || is_atomic_owner(owner) {
         "RefCell"
     } else {
@@ -396,9 +504,7 @@ pub(super) fn fn_call(
             let v = expr::lower_expr(cx, a, out);
             let inner = cx.ty(a);
             if is_array_cell_ty(&inner) && !plain_slot(c.syntax()) {
-                let java = inner.java();
-                let raw = java.split('<').next().unwrap_or(&java);
-                return Some(Expr::raw(format!("new {raw}[]{{{}}}", render(&v))));
+                return Some(new_array(&inner, &v));
             }
             Some(v)
         }
@@ -629,6 +735,13 @@ pub(super) fn method(
     if key == "LocalKey::with" {
         return Some(lower_local_key_with(cx, m, out));
     }
+    // `m.lock().unwrap_or_else(|e| e.into_inner())`: no lock is ever poisoned.
+    if key == "Result::unwrap_or_else"
+        && let Some(ast::Expr::MethodCallExpr(lock)) = m.receiver().map(|r| strip_parens(&r))
+        && is_lock_call(cx, &lock)
+    {
+        return Some(expr::lower_expr(cx, &ast::Expr::MethodCallExpr(lock), out));
+    }
     let owner = key.split_once("::").map(|(o, _)| o)?;
     if is_atomic_owner(owner) {
         return lower_atomic_op(cx, m, out);
@@ -667,7 +780,10 @@ fn lower_lock_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> O
     let v = lower_cell_op(cx, m.syntax(), as_cell, &recv, &[], out)?;
     let e = ast::Expr::MethodCallExpr(m.clone());
     if as_cell.ends_with("try_borrow_mut")
-        || matches!(consumed_by(cx, &e).as_deref(), Some("unwrap" | "expect"))
+        || matches!(
+            consumed_by(cx, &e).as_deref(),
+            Some("unwrap" | "expect" | "unwrap_or_else")
+        )
     {
         return Some(v);
     }
@@ -829,11 +945,56 @@ fn stable_place(e: &ast::Expr) -> bool {
     }
 }
 
+// A cell of a Java object that others reach too.
 pub fn shared_object(cx: &Cx, e: &ast::Expr) -> bool {
-    cx.sema.type_of_expr(e).is_some_and(|t| {
-        wrapper(cx, &t.original.clone())
-            .is_some_and(|(inner, shared)| shared && !is_array_cell_ty(&inner))
-    })
+    let inner = cx
+        .sema
+        .type_of_expr(e)
+        .and_then(|t| wrapper(cx, &t.original));
+    inner.is_some_and(|(inner, _)| !is_array_cell_ty(&inner)) && seen_elsewhere(cx, e)
+}
+
+// `c.set(v)`, `c.replace(v)`, `c.take()`, `a.swap(&b)` on such a cell: the object is refilled.
+fn refill_object(
+    cx: &mut Cx,
+    name: &str,
+    recv: &ast::Expr,
+    args: &[ast::Expr],
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
+    use crate::lower::values;
+    let ty = kept(cx.raw_ty(recv));
+    if !values::refillable(cx, recv) {
+        return None;
+    }
+    let target = expr::lower_expr(cx, recv, out);
+    let value = match name {
+        "set" | "replace" => expr::lower_expr_as(cx, args.first()?, &ty, out),
+        "take" => default_value_cx(cx, &ty),
+        _ => {
+            let other = expr::lower_expr(cx, args.first()?, out);
+            values::object_copy(cx, args.first()?, other, &ty)?
+        }
+    };
+    let decl = super::super::stmt::decl_type(&ty);
+    let old = (name != "set")
+        .then(|| values::object_copy(cx, recv, target.clone(), &ty))
+        .flatten()
+        .map(|old| push_local(cx, line, decl, Some(old), out, "old"));
+    let last = values::overwrite(cx, recv, target, value, line, out)?;
+    match (name, old) {
+        ("swap", Some(old)) => {
+            out.push(Stmt::new(line, StmtKind::Expr(last)));
+            let other = expr::lower_expr(cx, args.first()?, out);
+            values::overwrite(cx, args.first()?, other, Expr::name(old), line, out)
+        }
+        (_, Some(old)) => {
+            out.push(Stmt::new(line, StmtKind::Expr(last)));
+            Some(Expr::name(old))
+        }
+        _ => Some(last),
+    }
 }
 
 // `Cell`/`RefCell` operations on a lowered receiver.
@@ -851,7 +1012,10 @@ fn lower_cell_op(
         && shared_object(cx, recv)
     {
         crate::lower::slots::note_shared_write(cx, recv);
-        return Some(cx.unsupported(node, "replacing a shared object-backed cell"));
+        return Some(match refill_object(cx, name, recv, args, line, out) {
+            Some(e) => e,
+            None => cx.unsupported(node, "replacing a shared object-backed cell"),
+        });
     }
     if matches!(
         name,

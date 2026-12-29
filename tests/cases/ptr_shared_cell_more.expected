@@ -1,0 +1,9 @@
+Shared { n: Cell { value: 5 }, s: RefCell { value: "hi" }, o: RefCell { value: Some(2) }, own: Cell { value: 9 }, v: RefCell { value: [1] } }
+Shared { n: Cell { value: 5 }, s: RefCell { value: "hi" }, o: RefCell { value: Some(2) }, own: Cell { value: 0 }, v: RefCell { value: [1] } }
+false true true
+true
+3 ["p1", "q2", "p3"]
+10 4 Some("w3") (4, 4)
+16 66
+24
+23

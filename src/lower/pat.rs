@@ -676,7 +676,11 @@ fn pop_idiom(cx: &mut Cx, p: &ast::Pat, init: &ast::Expr) -> Option<(Expr, Optio
             let line = cx.line(ip.syntax());
             let rust = ident_name(&ip);
             let java = cx.declare(&rust);
-            let ty = cx.pat_ty(&inner);
+            let mut ty = cx.pat_ty(&inner);
+            if let Some(kept) = super::std_map::ptr::array_cell_pat(cx, ip) {
+                cx.mark_cell_handle(ip);
+                ty = Ty::CellArray(Box::new(kept));
+            }
             Some(Bind {
                 cell: cx.binding_needs_cell(ip, &ty).then(|| ip.clone()),
                 line,
@@ -748,7 +752,11 @@ fn get_idiom(cx: &mut Cx, p: &ast::Pat, init: &ast::Expr) -> Option<(Expr, Optio
             let line = cx.line(ip.syntax());
             let rust = ident_name(ip);
             let java = cx.declare(&rust);
-            let ty = cx.pat_ty(&inner);
+            let mut ty = cx.pat_ty(&inner);
+            if let Some(kept) = super::std_map::ptr::array_cell_pat(cx, ip) {
+                cx.mark_cell_handle(ip);
+                ty = Ty::CellArray(Box::new(kept));
+            }
             Some(Bind {
                 cell: cx.binding_needs_cell(ip, &ty).then(|| ip.clone()),
                 line,
@@ -952,6 +960,14 @@ pub fn lower_match_stmt(cx: &mut Cx, m: &ast::MatchExpr, dest: &Dest, out: &mut 
         return;
     };
     let arms: Vec<ast::MatchArm> = list.arms().collect();
+    if let Some(arm) = arms.iter().find(|a| {
+        let ok = a.pat().map(|p| p.syntax().text().to_string());
+        a.guard().is_none() && ok.is_some_and(|p| p.starts_with("Ok("))
+    }) && let Some(body) = arm.expr()
+        && stmt::lower_locked(cx, arm.pat(), &scrut, &body, true, dest, out)
+    {
+        return;
+    }
     if arms.is_empty() {
         let e = cx.unsupported(m.syntax(), "`match` without arms");
         out.push(Stmt::new(line, StmtKind::Expr(e)));
@@ -1806,6 +1822,8 @@ fn lower_pat(
                 if super::std_map::ptr::array_cell_pat(cx, ip).is_some() {
                     cx.mark_cell_handle(ip);
                     ty = Ty::Other("cell array".into());
+                } else if super::slots::is_copied_guard(cx, ip) {
+                    cx.unsupported(p.syntax(), "a guard bound in this pattern");
                 }
                 let cell =
                     (payload.is_none() && cx.binding_needs_cell(ip, &ty)).then(|| ip.clone());

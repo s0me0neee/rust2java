@@ -1777,7 +1777,7 @@ pub fn is_mut_ref_cell_ty(ty: &Ty) -> bool {
 
 // What a shared `RefCell` keeps in a one-element array.
 pub fn is_array_cell_ty(ty: &Ty) -> bool {
-    is_cell_value_ty(ty) || matches!(ty.strip_refs(), Ty::Adt { written: true, .. })
+    is_mut_ref_cell_ty(ty)
 }
 
 pub fn is_cell_value_ty(ty: &Ty) -> bool {

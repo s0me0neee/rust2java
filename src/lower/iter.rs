@@ -473,6 +473,15 @@ fn lower_for_kind(
     for_each(cx, f, p, iterable, out)
 }
 
+// `for c in &cells` over `Rc<RefCell<i32>>`: each element is its `int[]`.
+fn item_ty(cx: &Cx, p: &ast::Pat) -> Ty {
+    let cell = match p {
+        ast::Pat::IdentPat(ip) => super::std_map::ptr::array_cell_pat(cx, ip),
+        _ => None,
+    };
+    cell.map_or_else(|| cx.pat_ty(p), |inner| Ty::CellArray(Box::new(inner)))
+}
+
 fn for_each(
     cx: &mut Cx,
     f: &ast::ForExpr,
@@ -512,11 +521,8 @@ fn for_each(
     let mut body = loop_body(cx, f);
     binds.append(&mut body.stmts);
     body.stmts = binds;
-    // `for c in &cells` over `Rc<RefCell<i32>>`: each element is its `int[]`.
-    let decl_ty = match p {
-        ast::Pat::IdentPat(ip) => super::std_map::ptr::array_cell_pat(cx, ip)
-            .map(|inner| Ty::CellArray(Box::new(inner)))
-            .unwrap_or(elem_ty),
+    let decl_ty = match item_ty(cx, p) {
+        Ty::CellArray(t) => Ty::CellArray(t),
         _ => elem_ty,
     };
     ForStmt::Each {
@@ -1154,7 +1160,7 @@ fn for_each_loop(
     let v = expr::lower_expr(cx, &coll, out);
     let iter = collection_iterable(v, &cty);
     cx.push_scope();
-    let ty = cx.pat_ty(&p);
+    let ty = item_ty(cx, &p);
     let jty = if ty.is_nameable() {
         ty.strip_refs().java()
     } else {

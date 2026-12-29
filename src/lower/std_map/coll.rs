@@ -2898,7 +2898,10 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
         (factory.0, format!("<{t}>{}", factory.1))
     } else if one_variant
         || elem_ty.boxed().contains('<')
-            && (items.iter().any(untyped_empty) || mixed_diamonds(&items))
+            && (items.iter().any(untyped_empty)
+                || mixed_diamonds(&items)
+                || parts_infer_apart(&elem_ty, &items)
+                    && used_on_the_spot(cx, a.syntax(), &elem_ty))
     {
         (factory.0, format!("<{}>{}", elem_ty.boxed(), factory.1))
     } else {
@@ -2951,6 +2954,47 @@ fn mixed_diamonds(items: &[Expr]) -> bool {
         .iter()
         .any(|e| ty(e).is_some_and(|t| t.ends_with("<>")))
         && items.iter().any(|e| ty(e) != ty(&items[0]))
+}
+
+// `List.of(Map.entry(1, new ArrayList<>(..)))` infers `Entry<Integer, ArrayList<..>>`, not `List`.
+fn parts_infer_apart(elem: &Ty, items: &[Expr]) -> bool {
+    let made = ["List<>(", "Map<>(", "Set<>(", "Deque<>(", "Queue<>("];
+    let holds_one = |e: &Expr| made.iter().any(|m| render(e).contains(m));
+    matches!(elem.strip_refs(), Ty::Tuple(_)) && items.iter().any(holds_one)
+}
+
+// `for x in vec![..]`, `[..].iter()`: no declared type tells javac what the list holds.
+fn used_on_the_spot(cx: &Cx, list: &ra_ap_syntax::SyntaxNode, elem: &Ty) -> bool {
+    let up: Vec<_> = cx
+        .sema
+        .ancestors_with_macros(list.clone())
+        .skip(1)
+        .collect();
+    let vec = up
+        .iter()
+        .take_while(|n| !ast::ArrayExpr::can_cast(n.kind()) && !ast::TupleExpr::can_cast(n.kind()))
+        .position(|n| {
+            let mc = ast::MacroExpr::cast(n.clone()).and_then(|m| m.macro_call());
+            mc.is_some_and(|mc| crate::lower::macros::macro_name(&mc) == "vec")
+        });
+    let user = up[vec.map_or(0, |i| i + 1)..].iter().find(|n| {
+        !ast::RefExpr::can_cast(n.kind())
+            && !ast::ParenExpr::can_cast(n.kind())
+            && !ast::ArgList::can_cast(n.kind())
+    });
+    // `HashMap::from([(k, (vec![1], 2))])` streams it, which hides the lists inside a value.
+    let nested = matches!(elem.strip_refs(), Ty::Tuple(ts) if ts.iter().any(|t| {
+        matches!(t.strip_refs(), Ty::Tuple(_) | Ty::Option(_)) && t.boxed().contains("<")
+    }));
+    let made_from = |n: &ra_ap_syntax::SyntaxNode| {
+        let callee = ast::CallExpr::cast(n.clone()).and_then(|c| c.expr());
+        callee.is_some_and(|e| e.syntax().text().to_string().ends_with("::from"))
+    };
+    user.is_some_and(|n| {
+        ast::MethodCallExpr::can_cast(n.kind())
+            || ast::ForExpr::can_cast(n.kind())
+            || nested && made_from(n)
+    })
 }
 
 // `[x; n]` / `vec![x; n]`.

@@ -172,6 +172,16 @@ fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
                     found.field_written.insert(s);
                 }
             }
+            // `c.replace(P { .. })` on a shared cell does too.
+            if let Some(m) = ast::MethodCallExpr::cast(node.clone())
+                && m.name_ref()
+                    .is_some_and(|n| matches!(&*n.text(), "set" | "replace" | "take" | "swap"))
+                && let Some(cell) = m.receiver()
+                && super::std_map::ptr::shared_object(cx, &cell)
+                && let Some(held) = contents_of(cx, &cell)
+            {
+                note(cx, &held, &mut found);
+            }
             // `s.n.bump()` stores the new number in `s.n`.
             if let Some(ast::Expr::FieldExpr(f)) = ast::MethodCallExpr::cast(node.clone())
                 .and_then(|m| m.receiver())
@@ -186,6 +196,15 @@ fn mutated_types<'db>(cx: &Cx<'_, 'db>) -> Mutated {
                     .map(|fd| fd.parent_def(cx.db))
             {
                 found.field_written.insert(s);
+            }
+            // `*g = P { .. }` through a guard overwrites the fields.
+            for w in &written {
+                if let ast::Expr::PrefixExpr(p) = super::strip_parens(w)
+                    && p.expr().is_some_and(|g| super::slots::is_guard(cx, &g))
+                    && let Some(t) = cx.sema.type_of_expr(w)
+                {
+                    note(cx, &t.original, &mut found);
+                }
             }
             if assign.is_some() {
                 // `a.b.c = x` changes `a.b` (and so `a`) in place.
@@ -376,7 +395,7 @@ fn behind_ref<'db>(
         base = super::strip_parens(&inner);
     }
     let t = cx.sema.type_of_expr(&base)?.original;
-    if !t.is_mutable_reference() {
+    if !t.is_mutable_reference() && !guards_object(cx, &base) {
         return None;
     }
     let held = if held.is_mutable_reference() {
@@ -385,6 +404,16 @@ fn behind_ref<'db>(
         held
     };
     Some((base, held))
+}
+
+// `g` or `c.borrow_mut()`, where the object must stay the one others see.
+fn guards_object(cx: &Cx, base: &ast::Expr) -> bool {
+    use super::std_map::ptr;
+    super::slots::is_guard(cx, base)
+        && match ptr::opened(cx, base) {
+            Some(cell) => ptr::seen_elsewhere(cx, &cell),
+            None => true,
+        }
 }
 
 fn named(cx: &mut Cx, v: Expr, ty: String, hint: &str, line: u32, out: &mut Vec<Stmt>) -> Expr {
@@ -414,9 +443,58 @@ pub fn assign_through(
     out: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let (base, held) = behind_ref(cx, place)?;
-    let how = refill(cx, &held)?;
-    let ty = super::stmt::decl_type(&cx.widened(place.syntax(), cx.convert(&held)));
+    refill(cx, &held)?;
     let target = super::expr::lower_expr(cx, &base, out);
+    let ty = cx.widened(place.syntax(), cx.convert(&held));
+    refilled(cx, &held, &ty, target, value, line, out)
+}
+
+// What a cell holds.
+fn contents_of<'db>(cx: &Cx<'_, 'db>, cell: &ast::Expr) -> Option<ra_ap_hir::Type<'db>> {
+    let mut t = cx.sema.type_of_expr(cell)?.original.strip_references();
+    while t.as_adt().is_some_and(|a| {
+        let name = a.name(cx.db);
+        matches!(name.as_str(), "Rc" | "Arc" | "Box" | "Pin")
+    }) {
+        let inner = t.type_arguments().next()?.strip_references();
+        t = inner;
+    }
+    t.type_arguments().next()
+}
+
+pub fn refillable(cx: &Cx, cell: &ast::Expr) -> bool {
+    contents_of(cx, cell).is_some_and(|t| refill(cx, &t).is_some())
+}
+
+pub fn overwrite(
+    cx: &mut Cx,
+    cell: &ast::Expr,
+    target: Expr,
+    value: Expr,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
+    let held = contents_of(cx, cell)?;
+    let ty = cx.raw_ty(cell).strip_refs().clone();
+    refilled(cx, &held, &ty, target, value, line, out)
+}
+
+pub fn object_copy(cx: &mut Cx, cell: &ast::Expr, target: Expr, ty: &Ty) -> Option<Expr> {
+    let how = refill(cx, &contents_of(cx, cell)?)?;
+    Some(copied(how, target, ty))
+}
+
+fn refilled<'db>(
+    cx: &mut Cx<'_, 'db>,
+    held: &ra_ap_hir::Type<'db>,
+    ty: &Ty,
+    target: Expr,
+    value: Expr,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> Option<Expr> {
+    let how = refill(cx, held)?;
+    let ty = super::stmt::decl_type(ty);
     let target = named(cx, target, "var".into(), "target", line, out);
     let fields = match how {
         Refill::Fields(names) => names,
@@ -473,6 +551,10 @@ pub fn contents_copy(cx: &mut Cx, place: &ast::Expr, out: &mut Vec<Stmt>) -> Opt
     let target = super::expr::lower_expr(cx, &base, out);
     let target = named(cx, target, "var".into(), "target", line, out);
     let ty = cx.widened(place.syntax(), cx.convert(&held));
+    Some(copied(how, target, &ty))
+}
+
+fn copied(how: Refill, target: Expr, ty: &Ty) -> Expr {
     let (class, args) = match how {
         Refill::Fields(names) => {
             let text = crate::emit::render_expr(&target);
@@ -480,7 +562,7 @@ pub fn contents_copy(cx: &mut Cx, place: &ast::Expr, out: &mut Vec<Stmt>) -> Opt
             (ty.java(), fields.collect())
         }
         _ => {
-            let class = match &ty {
+            let class = match ty {
                 Ty::Vec(_) => "ArrayList<>".into(),
                 other => other.java(),
             };
@@ -491,7 +573,7 @@ pub fn contents_copy(cx: &mut Cx, place: &ast::Expr, out: &mut Vec<Stmt>) -> Opt
         Some((head, _)) => format!("{head}<>"),
         None => class,
     };
-    Some(Expr::New { ty: class, args })
+    Expr::New { ty: class, args }
 }
 
 // Whether `mem::take(p)` would only re-point Java's `p`: no array, `MutRef` or place holds it.
