@@ -695,7 +695,6 @@ pub(super) fn default_supplier(cx: &mut Cx, ty: &Ty) -> Option<String> {
         // The literal must box to the parameter's own class: `Long`, not `Integer`.
         Ty::Int(i) => match i.java() {
             "long" => "() -> 0L".to_string(),
-            "short" | "byte" => format!("() -> ({}) 0", i.java()),
             _ => "() -> 0".to_string(),
         },
         Ty::Big(_) => "() -> BigInteger.ZERO".to_string(),

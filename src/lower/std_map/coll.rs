@@ -98,15 +98,8 @@ pub(super) fn fn_call(
 pub(crate) fn ord_comparator(cx: &mut Cx, ty: &Ty) -> Option<String> {
     let boxed = ty.boxed();
     match ty.strip_refs() {
-        Ty::Int(_) if crate::mode::simple() => None,
-        Ty::Int(Int::U16) => {
-            let x = cx.fresh("x");
-            Some(format!(
-                "Comparator.comparingInt(({boxed} {x}) -> {x} & 0xFFFF)"
-            ))
-        }
-        Ty::Int(Int::U32) => Some("Integer::compareUnsigned".into()),
-        Ty::Int(Int::U64 | Int::U128) => Some("Long::compareUnsigned".into()),
+        Ty::Int(Int::UsizeWrap) => Some("Integer::compareUnsigned".into()),
+        Ty::Int(i) if i.wraps() => Some("Long::compareUnsigned".into()),
         Ty::Tuple(fields) if fields.len() >= 2 => {
             let cmps = fields.iter().map(|f| ord_comparator(cx, f)).collect();
             Some(tuple_comparator(cx, ty, cmps))
@@ -1011,7 +1004,7 @@ fn modified_value(cx: &mut Cx, f: &ast::ClosureExpr, x: &str, v_ty: &Ty) -> Opti
             return None;
         }
         let mut no_out = Vec::new();
-        let rhs = expr::lower_expr_as(cx, &b.rhs()?, v_ty, &mut no_out);
+        let rhs = expr::lower_expr(cx, &b.rhs()?, &mut no_out);
         if !no_out.is_empty() {
             return None;
         }
@@ -1232,7 +1225,7 @@ pub fn lower_entry_assign(
         _ => false,
     };
     let sum = match v_ty.strip_refs() {
-        Ty::Int(i) if !matches!(i.java(), "byte" | "short") => Some(if i.is_long() {
+        Ty::Int(i) if i.bits() > 16 || crate::mode::simple() => Some(if i.is_long() {
             "Long::sum"
         } else {
             "Integer::sum"
@@ -1247,13 +1240,13 @@ pub fn lower_entry_assign(
     {
         let map = expr::lower_expr(cx, &map_ast, out);
         let key = expr::lower_expr(cx, &key_ast, out);
-        let mut value = expr::lower_expr_as(cx, rhs, &v_ty, out);
+        let mut value = expr::lower_expr(cx, rhs, out);
         if symbol == Some("-") {
             value = Expr::Unary("-", Box::new(value));
         }
         return Some(Expr::call(map, "merge", vec![key, value, Expr::raw(sum)]));
     }
-    let rhs = expr::lower_expr_as(cx, rhs, &v_ty, out);
+    let rhs = expr::lower_expr(cx, rhs, out);
     let rhs = push_local(cx, line, v_ty.java(), Some(rhs), out, "value");
     let map = expr::lower_expr(cx, &map_ast, out);
     let map = push_local(cx, line, map_ty.java(), Some(map), out, "map");
@@ -1262,7 +1255,7 @@ pub fn lower_entry_assign(
     let default = match method_name(mc).as_str() {
         "or_insert" => {
             let arg = mc.arg_list()?.args().next()?;
-            let value = expr::lower_expr_as(cx, &arg, &v_ty, out);
+            let value = expr::lower_expr(cx, &arg, out);
             let value = push_local(cx, line, v_ty.java(), Some(value), out, "default");
             Expr::name(value)
         }
@@ -1508,10 +1501,11 @@ pub(super) fn lower_vec_method(
             let p = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
             let (ps, ns) = (render(&p), render(&n));
+            let over = render(&Expr::bin(Expr::call(p, "size", vec![]), ">", n));
             push_raw(
                 out,
                 line,
-                format!("if ({ps}.size() > {ns}) {ps}.subList({ns}, {ps}.size()).clear();"),
+                format!("if ({over}) {ps}.subList({ns}, {ps}.size()).clear();"),
             );
             Some(Expr::raw("null"))
         }
@@ -1637,6 +1631,7 @@ pub(super) fn lower_vec_method(
             cx.needs_result = true;
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
             let key = simple(cx, b0, elem, line, out);
+            let order = unsigned_order(elem);
             let n = push_local(
                 cx,
                 line,
@@ -1644,7 +1639,10 @@ pub(super) fn lower_vec_method(
                 Some(Expr::call(
                     Expr::raw("Collections"),
                     "binarySearch",
-                    vec![recv.clone(), key.clone()],
+                    [recv.clone(), key.clone()]
+                        .into_iter()
+                        .chain(order)
+                        .collect(),
                 )),
                 out,
                 "pos",
@@ -2721,12 +2719,13 @@ pub(super) fn lower_deque_method(
         }
         "truncate" => {
             let dty = Ty::Deque(Box::new(elem.clone()));
-            let d = render(&simple(cx, recv, &dty, line, out));
-            let n = render(&simple(cx, b0, &Ty::Int(Int::Usize), line, out));
+            let d = simple(cx, recv, &dty, line, out);
+            let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
+            let over = render(&Expr::bin(Expr::call(d.clone(), "size", vec![]), ">", n));
             push_raw(
                 out,
                 line,
-                format!("while ({d}.size() > {n}) {d}.pollLast();"),
+                format!("while ({over}) {}.pollLast();", render(&d)),
             );
             Some(Expr::raw("null"))
         }
@@ -2840,22 +2839,7 @@ pub fn lower_array_expr(cx: &mut Cx, a: &ast::ArrayExpr, out: &mut Vec<Stmt>) ->
     if a.semicolon_token().is_some() && exprs.len() == 2 {
         return lower_repeat(cx, a.syntax(), &exprs[0], &exprs[1], out);
     }
-    let mut items = expr::in_order(cx, &exprs, out, |cx, e, out| expr::lower_expr(cx, &e, out));
-    // `List.of((short) 1, 2)` mixes Short and Integer.
-    items = items
-        .into_iter()
-        .zip(&exprs)
-        .map(|(v, e)| match cx.ty(e).strip_refs() {
-            Ty::Int(i)
-                if matches!(i.java(), "short" | "byte")
-                    && !matches!(&v, Expr::Cast(..))
-                    && !matches!(&v, Expr::Raw(s) if s.starts_with('(')) =>
-            {
-                Expr::Cast(i.java().into(), Box::new(v))
-            }
-            _ => v,
-        })
-        .collect();
+    let items = expr::in_order(cx, &exprs, out, |cx, e, out| expr::lower_expr(cx, &e, out));
     if items.is_empty() {
         // `f::<f64>(&[])`: an argument position gives the diamond nothing to infer from.
         let ty = match cx.ty(&ast::Expr::ArrayExpr(a.clone())).strip_refs() {
@@ -3037,13 +3021,6 @@ fn repeat(
     };
     if crate::lower::is_cell_value_ty(&elem_ty) || matches!(elem_ty.strip_refs(), Ty::Option(_)) {
         let x = expr::lower_expr(cx, elem, out);
-        // `[0u16; 2]`: an int literal would make the list `List<Integer>`.
-        let x = match elem_ty.strip_refs() {
-            Ty::Int(i) if matches!(i.java(), "short" | "byte") && !matches!(x, Expr::Cast(..)) => {
-                Expr::Cast(i.java().into(), Box::new(x))
-            }
-            _ => x,
-        };
         // `mapToObj(i -> new ArrayList<>(nCopies(8, Optional.empty())))` has no target type.
         let item = match elem_ty.strip_refs() {
             Ty::Option(_) if cx.lambda_depth > 0 && elem_ty.is_nameable() => elem_ty.boxed(),
@@ -3530,12 +3507,25 @@ fn search_expr(cx: &mut Cx, call: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> 
         ast::Expr::RefExpr(r) => r.expr()?,
         k => k,
     };
+    let order = unsigned_order(&cx.ty(&key));
     let key = expr::lower_expr(cx, &key, out);
     Some(Expr::call(
         Expr::raw("Collections"),
         "binarySearch",
-        vec![v, key],
+        [v, key].into_iter().chain(order).collect(),
     ))
+}
+
+// `Long`'s own order is wrong for a `u64` past `i64::MAX`.
+fn unsigned_order(elem: &Ty) -> Option<Expr> {
+    match elem.strip_refs() {
+        Ty::Int(i) if i.wraps() => Some(Expr::raw(if i.is_long() {
+            "Long::compareUnsigned"
+        } else {
+            "Integer::compareUnsigned"
+        })),
+        _ => None,
+    }
 }
 
 // `v.binary_search(&x).is_ok()` → `Collections.binarySearch(v, x) >= 0`; `.unwrap_or_else(|i| i)`

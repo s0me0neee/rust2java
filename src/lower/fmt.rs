@@ -225,11 +225,16 @@ fn template_of(fa: &ast::FormatArgsExpr) -> Option<String> {
 }
 
 // The arguments that give a width or precision (`{:>w$}`): positions, and captured names.
-pub fn counts_of(fa: &ast::FormatArgsExpr) -> (Vec<usize>, Vec<String>) {
-    let (mut at, mut names) = (Vec::new(), Vec::new());
+pub fn counts_of(fa: &ast::FormatArgsExpr) -> (Vec<usize>, Vec<String>, Vec<String>) {
+    let (mut at, mut names, mut values) = (Vec::new(), Vec::new(), Vec::new());
     let pieces = template_of(fa).and_then(|t| parse_template(&t));
     for p in pieces.into_iter().flatten() {
-        let Piece::Arg { spec, .. } = p else { continue };
+        let Piece::Arg { pos, spec } = p else {
+            continue;
+        };
+        if let ArgRef::Name(n) = pos {
+            values.push(n);
+        }
         let Some(spec) = parse_spec(&spec) else {
             continue;
         };
@@ -247,7 +252,7 @@ pub fn counts_of(fa: &ast::FormatArgsExpr) -> (Vec<usize>, Vec<String>) {
             }
         }
     }
-    (at, names)
+    (at, names, values)
 }
 
 // Lowers the format string + args to a Java String expression.
@@ -568,10 +573,7 @@ fn printf_piece(cx: &mut Cx, v: Expr, ty: &Ty, spec: &Spec, counts: &Counts) -> 
         // Narrow signed values are sign-extended; Java needs the unsigned window.
         if let Ty::Int(i) = t
             && matches!(spec.kind.as_str(), "x" | "X" | "o")
-            && matches!(
-                i,
-                crate::ty::Int::I8 | crate::ty::Int::I16 | crate::ty::Int::U16
-            )
+            && matches!(i, crate::ty::Int::I8 | crate::ty::Int::I16)
         {
             let mask = if *i == crate::ty::Int::I8 {
                 "255"
@@ -708,10 +710,7 @@ fn lower_printf(
                     )
                 } else if let Ty::Int(i) = ty.strip_refs()
                     && matches!(spec.kind.as_str(), "x" | "X" | "o")
-                    && matches!(
-                        i,
-                        crate::ty::Int::I8 | crate::ty::Int::I16 | crate::ty::Int::U16
-                    )
+                    && matches!(i, crate::ty::Int::I8 | crate::ty::Int::I16)
                 {
                     let mask = if *i == crate::ty::Int::I8 {
                         "255"
@@ -790,10 +789,25 @@ fn debug_via_to_string(cx: &Cx, ty: &Ty) -> bool {
     match ty.strip_refs() {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Str => true,
         Ty::Vec(t) | Ty::Deque(t) | Ty::Set { t, .. } | Ty::Heap(t) | Ty::Option(t) => {
-            debug_via_to_string(cx, t)
+            debug_via_to_string(cx, t) && (t.is_primitive() || !holds_unsigned(t))
         }
-        Ty::Map { k, v, .. } => debug_via_to_string(cx, k) && debug_via_to_string(cx, v),
+        Ty::Map { k, v, .. } => {
+            let plain = |t: &Ty| debug_via_to_string(cx, t) && !holds_unsigned(t);
+            plain(k) && plain(v)
+        }
         t @ Ty::Adt { .. } => super::items::debug_via_to_string(cx, t),
+        _ => false,
+    }
+}
+
+// A `u64` past `i64::MAX` is negative in Java's `toString`.
+fn holds_unsigned(ty: &Ty) -> bool {
+    match ty.strip_refs() {
+        Ty::Int(i) => i.wraps(),
+        Ty::Vec(t) | Ty::Deque(t) | Ty::Set { t, .. } | Ty::Heap(t) | Ty::Option(t) => {
+            holds_unsigned(t)
+        }
+        Ty::Map { k, v, .. } => holds_unsigned(k) || holds_unsigned(v),
         _ => false,
     }
 }
@@ -1182,7 +1196,7 @@ fn format_one(
         if matches!(ty.strip_refs(), Ty::Adt { .. }) {
             return Expr::call(Expr::raw("String"), "valueOf", vec![v]);
         }
-        return v;
+        return unsigned_contents(v, ty);
     }
     if spec.alternate && spec.kind == "?" {
         if width.is_some() || precision.is_some() || spec.plus || spec.zero {
@@ -1277,10 +1291,7 @@ fn format_one(
             _ => unreachable!(),
         };
         let mut number = v;
-        if matches!(
-            i,
-            crate::ty::Int::I8 | crate::ty::Int::I16 | crate::ty::Int::U16
-        ) {
+        if matches!(i, crate::ty::Int::I8 | crate::ty::Int::I16) {
             let mask = if *i == crate::ty::Int::I8 {
                 "255"
             } else {
@@ -2089,6 +2100,21 @@ fn debug_operand(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
 }
 
 // `{:?}`: Rust Debug as a Java expression.
+// Java's `toString` would show a `u64` past `i64::MAX` as a negative number.
+fn unsigned_contents(v: Expr, ty: &Ty) -> Expr {
+    let wraps = |t: &Ty| matches!(t.strip_refs(), Ty::Int(i) if i.wraps());
+    let text = || vec![Expr::raw("Long::toUnsignedString")];
+    match ty.strip_refs() {
+        Ty::Int(i) => unsigned_string(*i, v.clone()).unwrap_or(v),
+        Ty::Option(t) if wraps(t) => Expr::call(v, "map", text()),
+        Ty::Vec(t) | Ty::Deque(t) | Ty::Set { t, .. } if wraps(t) => {
+            let texts = Expr::call(Expr::call(v, "stream", vec![]), "map", text());
+            Expr::call(texts, "toList", vec![])
+        }
+        _ => v,
+    }
+}
+
 pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
     match ty.strip_refs() {
         t if super::expr::is_duration(t) => {

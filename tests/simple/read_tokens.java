@@ -41,13 +41,13 @@ class Main {
     }
 
     public static void main(String[] args) throws IOException {
-        var n = Integer.parseInt(read_token());
+        long n = Long.parseUnsignedLong(read_token());
         long total = 0L;
         for (int i = 0; i < n; i++) {
             String s = read_token();
-            long digits = (long) s.chars().mapToObj(c2 -> (char) c2).filter(Character::isDigit).count();
-            total += digits * Long.parseLong(read_token());
+            long digits = s.chars().mapToObj(c2 -> (char) c2).filter(Character::isDigit).count();
+            total += digits * Long.parseUnsignedLong(read_token());
         }
-        System.out.println(total);
+        System.out.println(Long.toUnsignedString(total));
     }
 }

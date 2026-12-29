@@ -14,6 +14,8 @@ pub enum Int {
     Usize,
     // A `usize` that Java keeps in a `long` (see `lower::wide`).
     Usize64,
+    // One in an `int` that may have wrapped below zero: -1 is `usize::MAX`.
+    UsizeWrap,
 }
 
 impl Int {
@@ -38,7 +40,7 @@ impl Int {
     pub fn is_long(self) -> bool {
         matches!(
             self,
-            Int::I64 | Int::U64 | Int::I128 | Int::U128 | Int::Usize64
+            Int::I64 | Int::U32 | Int::U64 | Int::I128 | Int::U128 | Int::Usize64
         )
     }
 
@@ -53,28 +55,34 @@ impl Int {
     }
 
     pub fn is_unsigned(self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Int::U8 | Int::U16 | Int::U32 | Int::U64 | Int::U128 | Int::Usize | Int::Usize64
+            Int::I8 | Int::I16 | Int::I32 | Int::I64 | Int::I128 | Int::Isize
         )
     }
 
     pub fn java(self) -> &'static str {
+        if self.is_long() { "long" } else { "int" }
+    }
+
+    // Java's number is the value's bit pattern, negative for the upper half.
+    pub fn wraps(self) -> bool {
+        matches!(self, Int::U64 | Int::U128 | Int::UsizeWrap)
+    }
+
+    // Rust's width; Java may hold the value in more.
+    pub fn bits(self) -> u32 {
         match self {
-            Int::I8 => "byte",
-            Int::I16 | Int::U16 => "short",
-            i if i.is_long() => "long",
-            _ => "int",
+            Int::I8 | Int::U8 => 8,
+            Int::I16 | Int::U16 => 16,
+            Int::I32 | Int::U32 => 32,
+            Int::I128 | Int::U128 => 128,
+            _ => 64,
         }
     }
 
     pub fn boxed(self) -> &'static str {
-        match self.java() {
-            "byte" => "Byte",
-            "short" => "Short",
-            "long" => "Long",
-            _ => "Integer",
-        }
+        if self.is_long() { "Long" } else { "Integer" }
     }
 }
 

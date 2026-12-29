@@ -23,6 +23,8 @@ pub enum Width {
     Long,
     // Also wraps at 64 bits (a hash), so all of them count: an unsigned `long`.
     Bits,
+    // An `int` that may have wrapped below zero (`i.wrapping_sub(1)`, `-1i32 as usize`).
+    Wrapped,
 }
 
 // One width per `usize` of a type, left to right.
@@ -58,6 +60,8 @@ fn apply(ty: Ty, widths: Option<&Widths>) -> Ty {
         n += 1;
         let i = match (widths.get(n - 1)?, i) {
             (Width::Int, i) => *i,
+            (Width::Wrapped, Int::Isize) => Int::Isize,
+            (Width::Wrapped, _) => Int::UsizeWrap,
             (_, Int::Isize) => Int::I64,
             (Width::Long, _) => Int::Usize64,
             (Width::Bits, _) => Int::U64,
@@ -111,8 +115,75 @@ impl<'db> Cx<'_, 'db> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Limit {
+    // `v.iter().take(e)`, `for i in 0..e`
+    Count,
+    // `len.min(e)`: a number of its own.
+    Number,
+}
+
+fn limit_of(cx: &Cx, e: &ast::Expr) -> Option<Limit> {
+    let parent = e.syntax().parent()?;
+    if let Some(r) = ast::RangeExpr::cast(parent.clone()) {
+        let mut up = r.syntax().ancestors().skip(1);
+        let outer =
+            up.find(|n| !ast::ParenExpr::can_cast(n.kind()) && !ast::RefExpr::can_cast(n.kind()));
+        return (!ast::IndexExpr::can_cast(outer?.kind())).then_some(Limit::Count);
+    }
+    let m = ast::MethodCallExpr::cast(ast::ArgList::cast(parent)?.syntax().parent()?)?;
+    match super::iter::method_name(&m).as_str() {
+        "take" | "skip" | "truncate" | "nth" | "nth_back" => {
+            let own = cx.sema.resolve_method_call(&m);
+            let own = own.is_some_and(|f| walk::is_local(cx.db, f.module(cx.db)));
+            (!own).then_some(Limit::Count)
+        }
+        "min" | "saturating_sub" => {
+            let plain = cx.ty(&m.receiver()?).strip_refs() == &Ty::Int(Int::Usize);
+            plain.then_some(Limit::Number)
+        }
+        _ => None,
+    }
+}
+
+// A limit Java's `int` can't hold is past every length: one that wrapped below zero as well.
+fn as_limit(cx: &mut Cx, e: &ast::Expr, v: Expr, kind: Limit) -> Option<Expr> {
+    let most = Expr::raw("Integer.MAX_VALUE");
+    match cx.ty(e).strip_refs() {
+        Ty::Int(Int::UsizeWrap) if matches!(&v, Expr::Raw(s) if s == "-1") => Some(most),
+        Ty::Int(Int::UsizeWrap) => Some(Expr::bin(v, "&", most)),
+        Ty::Int(i)
+            if i.is_long() && kind == Limit::Count && cx.wide.casts.contains_key(e.syntax()) =>
+        {
+            let v = match i.wraps() {
+                true => Expr::bin(v, "&", Expr::raw("Long.MAX_VALUE")),
+                false => v,
+            };
+            let v = Expr::static_call("Math.min", vec![v, most]);
+            Some(Expr::Cast("int".into(), Box::new(v)))
+        }
+        _ => None,
+    }
+}
+
 // `v`, the value of `e`, in the width of the place it lands in.
 pub fn cast_to_place(cx: &mut Cx, e: &ast::Expr, lower: impl FnOnce(&mut Cx) -> Expr) -> Expr {
+    if !cx.wide.nodes.is_empty()
+        && !cx.uncast.contains(e.syntax())
+        && !cx.held.contains_key(e.syntax())
+        && let Some(kind) = limit_of(cx, e)
+    {
+        let to = cx.wide.casts.get(e.syntax()).copied();
+        cx.uncast.insert(e.syntax().clone());
+        let v = lower(cx);
+        let limit = as_limit(cx, e, v.clone(), kind);
+        cx.uncast.remove(e.syntax());
+        return match (limit, to) {
+            (Some(limit), _) => limit,
+            (None, Some(to)) => in_width(cx, e, v, to),
+            (None, None) => v,
+        };
+    }
     let Some(to) = cx.wide.casts.get(e.syntax()).copied() else {
         return lower(cx);
     };
@@ -126,8 +197,12 @@ pub fn cast_to_place(cx: &mut Cx, e: &ast::Expr, lower: impl FnOnce(&mut Cx) -> 
     cx.uncast.insert(e.syntax().clone());
     let v = lower(cx);
     cx.uncast.remove(e.syntax());
+    in_width(cx, e, v, to)
+}
+
+fn in_width(cx: &mut Cx, e: &ast::Expr, v: Expr, to: Width) -> Expr {
     match to {
-        Width::Int => super::expr::narrowed(cx, e, v),
+        Width::Int | Width::Wrapped => super::expr::narrowed(cx, e, v),
         _ => as_long(v),
     }
 }

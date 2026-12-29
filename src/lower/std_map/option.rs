@@ -1053,7 +1053,7 @@ pub(super) fn parse_int(
     if !exact
         && radix.is_none()
         && !big
-        && let Some(f) = super::text::int_parser(i)
+        && let Some(parsed) = super::text::int_parse(i, &render(&input))
     {
         let ty = result_java(ret);
         let res = cx.result_name();
@@ -1062,8 +1062,7 @@ pub(super) fn parse_int(
             out,
             line,
             format!(
-                "{ty} {res}; try {{ {res} = new Ok<>({f}({})); }} catch (NumberFormatException {ex}) {{ {res} = new Err<>({ex}); }}",
-                render(&input)
+                "{ty} {res}; try {{ {res} = new Ok<>({parsed}); }} catch (NumberFormatException {ex}) {{ {res} = new Err<>({ex}); }}"
             ),
         );
         cx.release_param(&ex);

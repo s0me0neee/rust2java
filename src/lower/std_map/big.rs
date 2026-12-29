@@ -116,8 +116,16 @@ fn can_overflow(a: ast::ArithOp, i: Int) -> bool {
 }
 
 pub(crate) fn arith(cx: &mut Cx, a: ast::ArithOp, i: Int, l: Expr, r: Expr, rt: &Ty) -> Expr {
+    let shift = matches!(a, ast::ArithOp::Shl | ast::ArithOp::Shr);
+    let r = match rt.strip_refs() {
+        Ty::Int(n) if shift && n.is_long() => num::as_int(cx, r),
+        _ => r,
+    };
     let v = raw_op(a, l, r, rt);
-    if can_overflow(a, i) {
+    // `<<` drops bits by design.
+    if a == ast::ArithOp::Shl {
+        wrap_always(cx, i, v)
+    } else if can_overflow(a, i) {
         wrap(cx, i, v)
     } else {
         v
@@ -155,7 +163,7 @@ pub(crate) fn cast(cx: &mut Cx, from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
         (Ty::Big(_), Ty::F64) => Expr::call(v, "doubleValue", vec![]),
         (Ty::Big(_), Ty::F32) => Expr::call(v, "floatValue", vec![]),
         (Ty::Int(a), Ty::Big(b)) => {
-            let big = if *a == Int::U64 && !crate::mode::simple() {
+            let big = if a.wraps() {
                 let text = Expr::call(Expr::raw("Long"), "toUnsignedString", vec![v]);
                 Expr::New {
                     ty: "BigInteger".into(),
@@ -246,12 +254,28 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
         }
         _ => {}
     }
+    if name == "wrapping_abs" {
+        return Some(wrap_always(cx, i, call("abs", vec![])));
+    }
+    // The bits pushed out on one side come back on the other.
+    if matches!(name, "rotate_left" | "rotate_right") {
+        let n = Expr::bin(num::as_int(cx, a0?), "&", Expr::raw("127"));
+        let rest = Expr::bin(Expr::raw("128"), "-", n.clone());
+        let (l, r) = if name == "rotate_left" {
+            (n, rest)
+        } else {
+            (rest, n)
+        };
+        let high = call("shiftLeft", vec![l]);
+        let low = Expr::call(unsigned_bits(cx), "shiftRight", vec![r]);
+        return Some(wrap_always(cx, i, Expr::call(high, "or", vec![low])));
+    }
     if let Some((kind, op)) = name.split_once('_')
         && matches!(kind, "wrapping" | "saturating" | "checked" | "overflowing")
     {
         // A shift checks or masks its count (`n & 127`), never the shifted value.
         if matches!(op, "shl" | "shr") {
-            let n = a0.clone()?;
+            let n = super::num::as_int(cx, a0.clone()?);
             let m = if op == "shl" {
                 "shiftLeft"
             } else {
@@ -275,7 +299,7 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
             };
         }
         let v = match op {
-            "pow" => call("pow", vec![a0.clone()?]),
+            "pow" => call("pow", vec![super::num::as_int(cx, a0.clone()?)]),
             "neg" => call("negate", vec![]),
             _ => raw_op(
                 arith_named(op)?,
@@ -290,16 +314,27 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
             "saturating" => Expr::static_call("saturate128", vec![v, sign]),
             "overflowing" => Expr::static_call("overflowing128", vec![v, sign]),
             "checked" => {
-                let checked = Expr::static_call("checked128", vec![v, sign]);
+                let d = a0.clone();
                 if matches!(op, "div" | "rem") {
-                    let zero = Expr::bin(Expr::call(a0?, "signum", vec![]), "==", Expr::raw("0"));
+                    let zero = Expr::bin(Expr::call(d?, "signum", vec![]), "==", Expr::raw("0"));
+                    // `MIN % -1` is None because `MIN / -1` has no result.
+                    let (none, some) = if op == "rem" && !i.is_unsigned() {
+                        let bits = Expr::call(call("divide", vec![a0?]), "bitLength", vec![]);
+                        let of = Expr::call(Expr::raw("Optional"), "of", vec![v]);
+                        (
+                            Expr::bin(zero, "||", Expr::bin(bits, ">", Expr::raw("127"))),
+                            of,
+                        )
+                    } else {
+                        (zero, Expr::static_call("checked128", vec![v, sign]))
+                    };
                     Expr::Ternary(
-                        Box::new(zero),
+                        Box::new(none),
                         Box::new(Expr::raw("Optional.empty()")),
-                        Box::new(checked),
+                        Box::new(some),
                     )
                 } else {
-                    checked
+                    Expr::static_call("checked128", vec![v, sign])
                 }
             }
             _ => return None,
@@ -309,7 +344,7 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
         "max" | "min" => call(name, vec![a0?]),
         "clamp" => Expr::call(call("max", vec![a0?]), "min", vec![args.get(1)?.clone()]),
         "abs" => wrap(cx, i, call("abs", vec![])),
-        "pow" => wrap(cx, i, call("pow", vec![a0?])),
+        "pow" => wrap(cx, i, call("pow", vec![super::num::as_int(cx, a0?)])),
         "abs_diff" => Expr::call(call("subtract", vec![a0?]), "abs", vec![]),
         "signum" => Expr::call(
             Expr::raw("BigInteger"),
@@ -435,6 +470,10 @@ pub(crate) fn convert(cx: &mut Cx, try_from: bool, from: &Ty, ret: &Ty, v: Expr)
         ty: format!("Ok<{args}>"),
         args: vec![cast(cx, from, t, v)?],
     };
+    // `i128::try_from(5i64)`
+    if e.boxed() == "Void" {
+        return Some(ok);
+    }
     let negative = Expr::bin(
         Expr::call(signed_value, "signum", vec![]),
         "<",

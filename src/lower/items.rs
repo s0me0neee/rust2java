@@ -2989,7 +2989,7 @@ pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) 
         for (idx, e, name) in &provided {
             let want = cx.field_ty(fields[*idx]);
             let v = match e {
-                Some(e) => expr::lower_expr_as(cx, e, &want, out),
+                Some(e) => expr::lower_expr(cx, e, out),
                 None => Expr::name(cx.lookup(name)),
             };
             let tmp = cx.fresh("fld");
@@ -3035,7 +3035,7 @@ pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) 
             args.push(field_value(v.clone()));
         } else if let Some((_, e, pname)) = provided.iter().find(|(i, _, _)| *i == idx) {
             args.push(field_value(match e {
-                Some(e) => expr::lower_expr_as(cx, e, &want, out),
+                Some(e) => expr::lower_expr(cx, e, out),
                 None => Expr::name(cx.lookup(pname)),
             }));
         } else if let Some(b) = &base {
@@ -3533,7 +3533,7 @@ fn lower_const(
     let saved = cx.save_method_state();
     cx.enter_method();
     let mut pre = Vec::new();
-    let v = super::expr::lower_expr_as(cx, &body, &ty, &mut pre);
+    let v = super::expr::lower_expr(cx, &body, &mut pre);
     cx.restore_method_state(saved);
     if !pre.is_empty() {
         cx.unsupported(node, "const initializer with statements");
@@ -3542,7 +3542,10 @@ fn lower_const(
         line: cx.line(node),
         text: format!(
             "static final {} {} = {};",
-            cell.map_or_else(|| ty.java(), |inner| format!("{}[]", inner.java())),
+            match cell {
+                Some(_) => Ty::CellArray(Box::new(super::std_map::ptr::kept(ty))).java(),
+                None => ty.java(),
+            },
             escape_keyword(&name),
             crate::emit::render_expr(&v)
         ),
@@ -3622,13 +3625,13 @@ fn lower_static_init(cx: &mut Cx, name: &str, init: &ast::Expr, members: &mut Ve
             }
             match list.tail_expr() {
                 Some(t) => (
-                    super::expr::lower_expr_as(cx, &t, &ty, &mut stmts),
+                    super::expr::lower_expr(cx, &t, &mut stmts),
                     cx.line(t.syntax()),
                 ),
                 None => (Expr::raw("null"), cx.end_line(init.syntax())),
             }
         }
-        _ => (super::expr::lower_expr_as(cx, init, &ty, &mut stmts), line),
+        _ => (super::expr::lower_expr(cx, init, &mut stmts), line),
     };
     cx.restore_method_state(saved);
     // Statics initialize in order, so the reader must be declared above the block using it.
@@ -4397,7 +4400,7 @@ fn debug_string(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
 
 // These need masking or an unsigned conversion, which `fmt::debug` supplies.
 fn wide_unsigned(i: Int) -> bool {
-    matches!(i, Int::U16 | Int::U32 | Int::U64 | Int::U128)
+    i.wraps()
 }
 
 pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
@@ -4697,6 +4700,8 @@ fn compare_field(ty: &Ty, a: &str, b: &str, n: usize, last: bool) -> Option<(Str
 
 fn compare_expr(ty: &Ty, a: &str, b: &str) -> Option<String> {
     Some(match ty.strip_refs() {
+        Ty::Int(Int::UsizeWrap) => format!("Integer.compareUnsigned({a}, {b})"),
+        Ty::Int(i) if i.wraps() => format!("Long.compareUnsigned({a}, {b})"),
         Ty::Int(i) if i.is_long() => format!("Long.compare({a}, {b})"),
         Ty::Int(_) => format!("Integer.compare({a}, {b})"),
         Ty::F32 => format!("Float.compare({a}, {b})"),
@@ -4780,7 +4785,6 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
             format!("new {raw}[]{{{}}}", default_value(cx, t))
         }
         Ty::Int(i) if i.is_long() => "0L".into(),
-        Ty::Int(i) if matches!(i.java(), "byte" | "short") => format!("({}) 0", i.java()),
         Ty::Int(_) => "0".into(),
         Ty::Big(_) => "BigInteger.ZERO".into(),
         Ty::F32 => "0.0f".into(),

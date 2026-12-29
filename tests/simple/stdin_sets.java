@@ -10,14 +10,14 @@ class Main {
 
     public static void main(String[] args) {
         ListIterator<String> lines = STDIN.lines().toList().listIterator();
-        var t = Integer.parseInt(lines.next());
+        var t = Integer.parseUnsignedInt(lines.next());
         for (int i = 0; i < t; i++) {
-            List<Integer> cs = Arrays.stream(lines.next().split(" ", -1)).map(Integer::parseInt).toList();
+            List<Long> cs = Arrays.stream(lines.next().split(" ", -1)).map(Long::parseUnsignedLong).toList();
             var hash = new HashSet<String>();
-            for (int j = 0; j < cs.get(0); j++) {
+            for (long j = 0L; j < cs.get(0); j++) {
                 hash.add(lines.next());
             }
-            for (int k = 0; k < cs.get(1); k++) {
+            for (long k = 0L; k < cs.get(1); k++) {
                 hash.remove(lines.next());
             }
             for (String s : hash) {

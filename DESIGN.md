@@ -20,7 +20,7 @@ A source-to-source transpiler that turns Rust (1.95+, edition 2021/2024) into re
 
 ### Non-goals
 
-- Exact integer type fidelity. `u8` is `int`, and the other unsigned types map to the same-width signed Java type (§6.1). Values outside the Java type's range, or `u8` arithmetic past 255, are allowed to behave differently.
+- Rust's integer type names. Several Rust types share a Java type (§6.1), but operations give Rust's numbers, apart from the gaps in §21.
 - Memory layout, allocation, and `Drop` timing. Constant-factor performance is not a goal, but the Java must not be asymptotically slower than the Rust (§12.1): competitive-programming input must still finish in time.
 - `unsafe`, raw pointers, FFI, `async`, `static mut`, `catch_unwind`, proc macros other than std derives, and external crates.
 - `HashMap`/`HashSet` iteration order. Rust randomises it per run, so programs whose output depends on it are already nondeterministic.
@@ -165,11 +165,10 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 
 | Rust | Java |
 |---|---|
-| `i8` | `byte` |
-| `u8` | `int` |
-| `i16`/`u16` | `short` |
-| `i32`/`u32`, `isize`/`usize` | `int`; a `usize`/`isize` that is multiplied or summed is `long` (§6.1) |
-| `i64`/`u64` | `long` |
+| `i8`, `i16`, `i32`, `u8`, `u16` | `int` |
+| `u32`, `i64` | `long` |
+| `u64` | `long` holding the same 64 bits, with Java's unsigned divide, compare and print (§6.1) |
+| `usize`, `isize` | `int` for indexes and lengths, `long` otherwise (§6.1) |
 | `i128`/`u128` | `java.math.BigInteger` (`Ty::Big`); exact mode wraps results back into 128 bits like `rustc -O` |
 | `f32`/`f64` | `float`/`double` |
 | `bool` | `boolean` |
@@ -195,27 +194,35 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 
 ### 6.1 Integers
 
-- **64-bit `usize` totals.** Rust's `usize` is 64-bit, Java's index type is `int`. A `usize`/`isize` value that is multiplied or summed (`*`, `<<`, `pow`, `sum()`, `product()`, `+=` of a non-literal), or that starts as a literal no `int` holds, is a `long`, and so is everything it flows into: locals, parameters, returns, fields, tuple parts, container elements, closure arguments and associated types, across files. Whatever is used as an index, a length, a count or a loop bound stays `int`.
+- **The Java type holds every value of the Rust type.** `int` covers the types up to 32 bits except `u32`, which needs a `long`; the 128-bit types are `BigInteger`. No value of these is ever stored as a negative stand-in.
+- **`u64` is a `long` with the same 64 bits.** Java's `+ - * <<` and bit operators give Rust's bits already. Division, `%`, comparison, printing and parsing go through `Long.divideUnsigned`, `remainderUnsigned`, `compareUnsigned`, `toUnsignedString` and `parseUnsignedLong`. By a power of two they are `n & 7` and `n >>> 3`. `BigInteger` would be exact too, but it was 5 to 20 times slower on hashing and modular arithmetic.
+- **Results are cut back to the type's width**: `(a + b) & 0xFF` for `u8`, `& 0xFFFF` for `u16`, `& 0xFFFFFFFFL` for `u32`, `(int) (byte) v` and `(int) (short) v` for `i8` and `i16`. `i32` and `i64` need nothing.
+  - Exact mode cuts plain `+ - *` as well, like `rustc -O`. A `count += 1` on a `u32` isn't cut: that takes four billion steps.
+  - Simple mode leaves plain `+ - *` uncut, because Rust's debug build panics where it would matter. `wrapping_*`, `<<`, `!`, `as` and `Wrapping<T>` drop bits on purpose, so both modes cut them.
+  - 128-bit results go through the `i128`/`u128` helpers in the same places.
+- **64-bit `usize` values.** Rust's `usize` is 64-bit, Java's index type is `int`. A `usize`/`isize` that is multiplied or summed (`*`, `<<`, `pow`, `sum()`, `product()`, `+=` of a non-literal), read from input, cast from a wider type, or starts as a literal no `int` holds, is a `long`. So is everything it flows into: locals, parameters, returns, fields, tuple parts, container elements, cells and atomics, closure arguments, trait constants and associated types, across files. Whatever is used as an index, a length, a count or a loop bound stays `int`.
   - `long area(int w, int h) { return (long) w * h; }`, `ans += (long) v.get(i) * v.get(i);`, `List<Long> size`, `mapToLong(..).sum()`.
   - A `long` that has to be an index is cast there: `v.get((int) (h % v.size()))`.
   - `len * 2` and products of small literals stay `int`, unless they land in a `long`.
-  - `usize::MAX` is `Long.MAX_VALUE` where its place is a `long`, else `Integer.MAX_VALUE`.
+  - A `long` that may use all 64 bits (`hash as usize`, `!x`, `wrapping_mul`) gets the unsigned methods of `u64`.
+  - An `int` that may have wrapped below zero is checked for it: `let nr = (r as i32 + dr) as usize; nr < rows` is `nr >= 0 && nr < rows`, and `-1` stands for `usize::MAX`.
+  - As a count, one that wrapped is past every length, so `v.iter().take(r.wrapping_sub(1))` is `limit((r - 1) & Integer.MAX_VALUE)`. The same goes for `skip`, `nth`, `truncate`, `len.min(i)` and the ends of a range.
+  - `usize::MAX` that only means "none yet" (compared with `==`, or replaced by smaller values) is `Integer.MAX_VALUE` or `Long.MAX_VALUE`. Where it's printed or computed with, it's the real one: `-1L`, shown with `toUnsignedString`.
   - One analysis over the whole program decides this before any file is lowered (`lower/wide/`). A value it can't follow stays `int`; §21 lists those.
-- Arithmetic uses Java's natural wrapping. Division and remainder truncate the same way in both languages. Dividing by zero throws `ArithmeticException`, which becomes a panic with exit code 101.
-- `byte` and `short` arithmetic promotes to `int` in Java, so an assignment back to an `i8`/`i16`/`u16` place gets the cast Java requires: `(byte) (a + b)`. `u8` is a plain `int`, so it needs no casts, and byte literals `b'a'` become `'a'`.
-- `as` casts become Java casts. Both languages wrap when narrowing an integer, and both saturate (with NaN → 0) when casting a float to an integer.
+- Division and remainder truncate the same way in both languages. Dividing by zero throws `ArithmeticException`, which becomes a panic with exit code 101.
+- `as` casts cut or extend like Rust's: `x as u8` is `x & 0xFF`, `x as i8` is `(int) (byte) x`, `x as u32` is `x & 0xFFFFFFFFL`. Casting a float to an integer saturates in both languages, with NaN → 0. Byte literals `b'a'` become `'a'`.
 - Methods map to `Math`, `Integer` and `Long`:
 
   | Rust | Java |
   |---|---|
   | `abs`, `pow`, `min`, `max` | `Math.abs`, `(int) Math.pow(a, b)` for 32-bit types (always exact), `Math.min`, `Math.max`. A 64-bit `pow` is folded when both operands are literals, else `BigInteger.valueOf(a).pow(b).longValue()` (exact, wrapping like Rust) |
-  | `rem_euclid` | `Math.floorMod` |
-  | `count_ones`, `leading_zeros`, `trailing_zeros` | `Integer.bitCount`, `Integer.numberOfLeadingZeros`, `Integer.numberOfTrailingZeros` |
+  | `rem_euclid` | `Math.floorMod(a, Math.abs(b))` |
+  | `count_ones`, `leading_zeros`, `trailing_zeros` | `Integer.bitCount`, `Integer.numberOfLeadingZeros`, `Integer.numberOfTrailingZeros`, adjusted to the Rust type's width; the `Long` versions for 64 bits |
   | `checked_sub` on unsigned, `checked_div` | `a >= b ? Optional.of(a - b) : Optional.empty()`, `b != 0 ? Optional.of(a / b) : Optional.empty()` |
-  | `checked_add`, `checked_mul` | `Math.addExact`/`multiplyExact` in a one-line `try`/`catch (ArithmeticException)` |
-  | `wrapping_*` | plain operators |
+  | `checked_add`, `checked_mul` | a range check where the `int` or `long` can't overflow (`a + b <= 255 ? Optional.of(a + b) : Optional.empty()`), else `Math.addExact`/`multiplyExact` in a one-line `try`/`catch (ArithmeticException)` |
+  | `wrapping_*` | plain operators, cut to the type's width |
   | `saturating_sub` on unsigned, `saturating_add` | `Math.max(a - b, 0)`, `(int) Math.min((long) a + b, Integer.MAX_VALUE)` |
-  | `i32::MAX` | `Integer.MAX_VALUE` |
+  | `i32::MAX`, `u32::MAX`, `u64::MAX` | `Integer.MAX_VALUE`, `4294967295L`, `-1L` |
 
 - Numeric literal suffixes are dropped. `1_000` stays `1_000`, because Java also allows underscores in number literals.
 
@@ -279,7 +286,7 @@ Derived methods are emitted on the type's closing-brace line:
 ### 7.3 Traits and impls
 
 - A **trait** becomes an `interface`, with default methods as `default` methods and associated consts as `static final` fields. `impl Trait for UserType` adds `implements Trait` to the class header.
-- **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = u32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter, with its bounds (`type Node: Ord` → `Node extends Comparable<Node>`); an impl that sets such a type to a tuple or list, which Java can't compare, is reported. `G::Node` in `fn walk<G: Graph>` is a type parameter of the method: `<G extends Graph<GNode>, GNode extends Comparable<GNode>>`.
+- **Generic traits and associated types**: `trait Conv<T> { type Out; }` becomes `interface Conv<T, Out>`, and `impl Conv<i64> for S { type Out = i32; }` becomes `implements Conv<Long, Integer>`. Methods whose return or parameters are such a slot take and return the boxed type, and call sites cast the result back (`(int) s.area()`). `Self::Out` is the interface's type parameter, with its bounds (`type Node: Ord` → `Node extends Comparable<Node>`); an impl that sets such a type to a tuple or list, which Java can't compare, is reported. `G::Node` in `fn walk<G: Graph>` is a type parameter of the method: `<G extends Graph<GNode>, GNode extends Comparable<GNode>>`.
 - **One trait implemented twice for a type** (`impl Conv<i32> for S`, `impl Conv<String> for S`): Java allows one `Conv<…>` per class, so `S` implements neither and the methods are overloads. It is reported when the program needs the trait itself (a bound, a `dyn`, a default method) or when the overloads would have the same Java parameters.
 - **Bounds only on the impl** (`impl<K, P: Policy<K>> Cache<K, P>`) go on the class (`Cache<K, P extends Policy<K>>`) when the impl calls the trait's methods.
 - **Parameters only the operand has** (`impl<T, U> Add<Tag<U>> for Tag<T>`, `impl<T> From<Vec<T>> for Data`) are declared by the method: `<U> Tag<T> add(Tag<U> o)`. For other traits the class would have to declare them, which is reported.
@@ -769,7 +776,7 @@ In simple mode, `tr_iterext` also fails in javac and `tr_money` exits with 1.
 | Inference gaps in ra (rare, mostly inside macros) | hard error with location; the corpus tracks how often it happens |
 | Copy-struct aliasing | crate-wide "mutated in place" analysis plus targeted differential cases |
 | Boxed `==` in generics (`Integer == Integer`) | always emit `Objects.equals` / `.equals` for non-primitive static types |
-| Unsigned values above the signed range (`u32`/`u64`), `u8` math past 255 | accepted by design (§1); shows up in the diff report |
+| Integer ranges and overflow | handled (§6.1); `tests/cases/num_ops_*` runs about 100 operations of each integer type over boundary values in both modes |
 | Streams vs Rust iterator edge semantics (`max` ties, float `sum`) | handled in the §11 table; differential cases for each |
 | Inline-only output gets long on heavy lines (`{:?}` of nested types, `?` chains) | accepted; long lines are fine under the line rule. If the corpus shows a pattern repeated often, revisit adding a helper. |
 
@@ -779,7 +786,11 @@ Programs that hit these compile and run, but can print something different from 
 
 | Area | Difference |
 |---|---|
-| `usize`/`isize` past 2^31 | Values that are multiplied or summed are `long` (§6.1). These stay `int` and wrap: a value also used as an index or length, numbers in a `Cell`, `Mutex`, `RwLock` or atomic, trait constants, the parameters and results of std trait impls other than `next`, `from` and `index` (`impl Mul` returning `usize`), and values passed through std methods the analysis doesn't know. A wide `usize` past 2^63 prints as negative. `usize::MAX`/`isize::MAX` are Java's limits. |
+| `usize`/`isize` past 2^31 | Most are `long` (§6.1). These stay `int` and wrap: a value also used as an index or length, and values passed through std methods or std trait impls the analysis doesn't know. |
+| `usize` past 2^63 | Right where the program wraps or hashes. One that is parsed from text, or an `isize` difference that large, prints as negative. |
+| `usize::MAX` for "none yet" | Printed without ever being replaced (the minimum of an empty list), it shows Java's maximum. |
+| `u64` past 2^63 | Compared through a generic `T: PartialOrd`, it orders as a negative number. A float cast to `u64` stops at 2^63 - 1. |
+| `rem_euclid` | Wrong for a divisor of `i32::MIN` or `i64::MIN`, which has no `Math.abs`. |
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
 | `{:.N}` in simple mode | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). Infinity prints as `Infinity`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
@@ -798,12 +809,12 @@ Partly implemented; §22.7 lists what works today. The rest of this section is t
 The exact mode reproduces Rust's behavior. That leads to wrappers, helpers and defensive code no person would write. Simple mode instead produces the Java a developer would write by hand while porting the Rust file next to it:
 - The structure, names and comments follow the Rust source.
 - Errors are exceptions, not `Result` plumbing.
-- There's no entry-point wrapper, no unsigned emulation and no Debug-format helpers.
+- There's no entry-point wrapper, no overflow checks and no Debug-format helpers.
 - Normal Java formatting: one statement per line, standard indentation.
 
 What still holds:
 - The output is valid Java 21 that compiles.
-- For well-behaved programs, it prints the same stdout as the Rust program. Well-behaved means no overflow, no reliance on unsigned wrapping, ASCII text and Display-style output.
+- For well-behaved programs, it prints the same stdout as the Rust program. Well-behaved means no overflow of plain `+ - *` (Rust's debug build panics on it), ASCII text and Display-style output.
 
 What's dropped:
 - Line correspondence (§4).
@@ -892,6 +903,7 @@ What it shows:
   - `main` returning `Result<(), Box<dyn Error>>` is a plain `void main(String[] args)`.
   - `lines.next().unwrap()?` is just `lines.next()`: line items are plain `String`s, not `Ok`-wrapped.
   - `parse::<usize>()?` is `Integer.parseUnsignedInt(..)`, with no range check and no Rust error-message emulation.
+  - The port reads the `u32` counts as `int`. The generated Java uses `long` for them (§6.1).
   - No `Result`/`Ok`/`Err` types are appended.
 - **No entry-point wrapper,** no Debug-printing of errors, no exit-code handling.
 - **No hoisted temporaries when nothing needs them:** `hash.add(lines.next())`, not `String next3; switch (...) ...; hash.add(next3);`.
@@ -917,7 +929,7 @@ What it shows:
 | `io::Error`, `ParseIntError`, `Box<dyn Error>` | `Result` payloads | `UncheckedIOException` (wrapping at the call), `NumberFormatException`, `Exception`. `main` that returns `Result` becomes `main(...) throws Exception`. |
 | `panic!`, `unreachable!`, `assert!` | `throw new RuntimeException(..)` | `throw new IllegalStateException(msg)`, `throw new AssertionError()`, `if (!c) throw new AssertionError(msg)` |
 | `Option` | `Optional` everywhere | `Optional` in signatures and fields. Map lookups and locals use null: `Integer v = m.get(k); if (v != null)`. `opt.unwrap()` becomes `opt.get()`. |
-| Integers | Unsigned display/compare/divide helpers, masks, narrowing casts, widened `usize` values | Plain `int`/`long` arithmetic. `u64` is `long`, printed as-is. `wrapping_*` are plain operators, `checked_*` use `Math.addExact`, `pow` is `(long) Math.pow`. |
+| Integers | Types and unsigned methods of §6.1; plain `+ - *` cut to the type's width | The same types and unsigned methods. Plain `+ - *` aren't cut. `checked_*` use a range check or `Math.addExact`, `pow` is `(long) Math.pow`. |
 | `{:?}` | `debug_str`/`debug_float` helpers, quoted strings, `Some(..)` | `toString()`. Lists, maps and records already print `[1, 2]`, `{a=1}`, `Point[x=1, y=2]`, and `#[derive(Debug)]` makes no generated `debug()`. Width and precision use `String.format`/`printf`. |
 | `println!` | String concatenation | `System.out.println(a + " " + b)`, or `System.out.printf("%5.2f%n", x)` when the line has format specs. |
 | Tuples | `Map.Entry`, generated `Tuple3` | A named `record` when a tuple type repeats (`record Edge(int to, long w)`). `Map.entry` stays for map iteration. |
@@ -939,7 +951,7 @@ What it shows:
   - `try_result`/`try_option` (`?`)
   - `lower_result_method`
   - `fmt::debug`
-  - `num::*` unsigned helpers
+  - `num::plain_cut` (overflow of plain operators)
   - the tuple and struct emitters
   - `Cx::declare` (`_` loop names)
   - the `?` and stdin-lines lowering
@@ -956,7 +968,7 @@ What it shows:
 
 | | Scope |
 |---|---|
-| S1 | Flag and mode. Plain `main`. Panics, asserts and `{:?}` via `toString`/`printf`. No unsigned helpers or narrowing. Normal-layout printer with explicit imports and `var` locals. Every case compiles. The §22.2 program reproduces the reference apart from whitespace. |
+| S1 | Flag and mode. Plain `main`. Panics, asserts and `{:?}` via `toString`/`printf`. No cuts after plain operators. Normal-layout printer with explicit imports and `var` locals. Every case compiles. The §22.2 program reproduces the reference apart from whitespace. |
 | S2 | `Result` as exceptions: `?`, `Err`, `match`/`if let` on results, error enums as exception classes, `main throws`. |
 | S3 | `Option` as null for map lookups and locals. Records for immutable structs and repeated tuples. |
 | S4 | Loops instead of streams for index-heavy chains. Single-`&mut` parameters as return values. Golden files (starting with §22.2) and the output-match subset in CI. |
@@ -1001,7 +1013,7 @@ Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` 
   - Parsing calls the Java parser directly (`Integer.parseInt`). `ok_or`/`ok_or_else` are `orElseThrow`. Stdin reads wrap `IOException` in `UncheckedIOException`, and `lines()` items are plain Strings.
   - Exceptions: `RuntimeException(msg)` for string errors, `NumberFormatException` for parse errors, `UncheckedIOException` for I/O. A user error type `AppError` gets a generated `AppErrorException` carrying the value (message = its Display), so a `catch` reads it back as `ex.error`. It is declared once, in the error type's file. `?` that converts between error types with `From` keeps the file on Result values. Other error values are thrown as `RuntimeException(String.valueOf(e))`.
   - Otherwise the file keeps exact-mode `Result` values and a warning names the first use that blocked it (a stored Result, `binary_search`, `Debug` of a Result, ...).
-- **Numbers.** No unsigned display, comparison, division or min/max helpers: `u32`/`u64` are plain `int`/`long`.
+- **Numbers.** The types and unsigned methods are those of exact mode (§6.1). Only the cut after a plain `+ - *` is dropped.
 - **`{:?}`** is `toString` for primitives, strings and std collections of them. A type with `#[derive(Debug)]` and no Display (or manual Debug) generates its Debug text as `toString()`, so `{:?}` of it, or of a list of it, prints directly. Types with a Display keep `debug()`; tuples and `Ordering` keep the exact text.
 - **Guarded lookups.** `v.get(i)`, `it.next()`, `it.peek()` and checked arithmetic are `cond ? Optional.of(x) : Optional.empty()`; taken apart on the spot they lose the Optional: `parts.next().unwrap_or("")` → `parts.hasNext() ? parts.next() : ""`, `.unwrap()` → `x`, `.is_some()` → `cond` (unless `x` advances an iterator), `if let Some(c) = it.next()` → `if (it.hasNext()) { String c = it.next();`, `v.get(i) == Some(c)` → `i < v.size() && v.get(i) == c`. `if let Some(x) = v.get_mut(i)` / `last_mut()` / `m.get_mut(&k)` test the slot (`i < v.size()`, `!v.isEmpty()`, `m.containsKey(k)`) and `x` reads and writes it.
 - **Display impls.** A `fmt` that is one `write!` returns its text (`return String.format(..)` / `return "(" + x + ")"`). One that is a `match` whose every arm is one `write!` returns a switch expression (`return switch (this) { case A(var n) -> "a " + n; ... };`). Other bodies keep the `StringBuilder f`.
@@ -1044,16 +1056,15 @@ Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` 
     - A `String`/`var` local that a macro expansion declares (lowering passes the names) and the next statement uses once is inlined into it: `var n = Integer.parseInt(read_token());`. The use must run exactly once (no lambda, loop, `?:` branch or `&&`/`||` right side), and nothing before it in the statement may call a method or read a non-constant field.
     - A user local renamed for a clash (`s3` for Rust `s`) gets its Rust name back once no printed code in its method uses that name.
 - **Parsing, splitting, characters, casts.**
-  - `u32`/`u64` parse with `Integer.parseInt`/`Long.parseLong`, and `u16` is `(short) Integer.parseInt(s)`, with no range check.
+  - Unsigned types parse with `Integer.parseUnsignedInt`/`Long.parseUnsignedLong`, so `-1` is rejected. With `.unwrap()` or `?` no other range is checked: `"300".parse::<u8>().unwrap()` is 300, where Rust panics. A program that handles the error itself (`match`, `.ok()`, `.unwrap_or(0)`) gets the range check.
   - In both modes a literal separator with no regex metacharacters is its own regex: `s.split(",", -1)`, not `Pattern.quote(",")`.
   - `is_ascii_digit`/`_alphabetic`/`_alphanumeric`/`_whitespace`/`_uppercase`/`_lowercase` are the `Character` tests (the same on ASCII text).
-  - `x as u64` from `u32`/`usize` is a plain `(long)` widening, without the unsigned mask.
+  - A non-negative `x as u64` from `u32`/`usize` is `x` itself, or a plain `(long)` widening.
   - `binary_search` read only for its position has no Result: `.is_ok()` / `.is_err()` is `Collections.binarySearch(v, x) >= 0` / `< 0`, `.unwrap_or_else(|i| i)` is `pos >= 0 ? pos : -pos - 1`, and a `match` on `Ok(i)` / `Err(i)` (guards allowed) is an if-chain on `int pos = Collections.binarySearch(v, x);` with a missing `i` as `-pos - 1`. An empty `Ok(_) => {}` arm is dropped. Duplicates may give a different (equally valid) index than Rust. Other uses (`{:?}`, stored) keep the Result.
   - `a.partial_cmp(&b).unwrap()` on floats is `Double.compare(a, b)` (NaN takes Java's total order instead of panicking); an unwrapped `Optional.of(e)` is `e`.
   - `max_by`/`max_by_key` are `stream.max(cmp)`, which returns the first of equal maxima where Rust returns the last.
-  - `u32::MAX`/`u64::MAX` are `Integer.MAX_VALUE`/`Long.MAX_VALUE`, since they're mostly an infinity or a running minimum's start. Under a cast (`u32::MAX as f64`, a scale) they keep the exact value.
 - **Tests.**
-  - `SIMPLE=1 cargo nextest run --test cases --no-capture`: every case must compile and fail or succeed like Rust (`tests/cases/simple-skip` lists exceptions), and print like Rust unless listed in `tests/cases/simple-diffs`. That list is grouped by reason: mostly `{:?}` as `toString`, then unsigned values past the signed range, Java's double formatting and Java's parse error text. A listed case that starts matching is reported for removal.
+  - `SIMPLE=1 cargo nextest run --test cases --no-capture`: every case must compile and fail or succeed like Rust (`tests/cases/simple-skip` lists exceptions), and print like Rust unless listed in `tests/cases/simple-diffs`. That list is grouped by reason: mostly `{:?}` as `toString`, then overflow of plain operators, Java's double formatting and Java's parse error text. A listed case that starts matching is reported for removal.
   - `tests/simple/*.rs` are golden files: the §22.2 program, user errors, lookups (records, null lookups, heap loop), counters (`&mut` parameters), a contest-style `read_token!` reader, index loops, `StringBuilder` parameters and tuple records. Each also prints what rustc prints.
   - All 22 Codeforces programs (`tests/corpus/cf_*`) pass in exact mode; in simple mode 17 print the same output and 5 differ only in `{:?}` text or Java's parse error text.
 

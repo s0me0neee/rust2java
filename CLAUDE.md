@@ -77,8 +77,8 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
 
 - `src/frontend.rs`: the only place that loads projects. It also does `convert()` from RA types to `Ty`.
   `ra_ap_hir`/`ra_ap_syntax` are still used throughout `lower/` (`cx.sema`, `cx.db`, `ast::*`).
-- `src/ty.rs`: the `Ty` model and Java type rendering (`java()`, `boxed()`). Mapping: `u8`→`int`; other
-  unsigned types → the same-width signed type; `usize`→`int`, or `long` (DESIGN §6.1); `i128`→`BigInteger`;
+- `src/ty.rs`: the `Ty` model and Java type rendering (`java()`, `boxed()`). Mapping: `i8 i16 i32 u8 u16`→`int`;
+  `u32 i64 u64`→`long`; `usize`→`int`, or `long` (DESIGN §6.1); `i128 u128`→`BigInteger`;
   `Vec`/slices/arrays → `List`; `Option`→`Optional`; pairs → `Map.Entry`; 3+-tuples → `TupleN`.
 - `src/jir.rs`: the Java IR (`Expr`, `Stmt{line, kind}`, `Block`, `Method`, `Member`, `Class`, `JavaFile`).
   `Expr::Raw` text is opaque to later passes. That's why `javafmt` reparses the printed Java.
@@ -100,6 +100,10 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
 - `lower/wide/`: decides which `usize`/`isize` values are Java `long`s, once, over all files, before lowering.
   `walk.rs` links what flows where, `std_calls.rs` knows the std methods, `solve.rs` picks the widths. Lowering
   must ask `cx.ty`/`local_ty`/`field_ty`/`param_ty`/`ret_ty_of`, not `cx.convert`, or it sees the plain `int`.
+- Integers (`std_map/num.rs`): types up to 32 bits always hold their true value; `u64` and a wrapped `usize`
+  (`Int::wraps()`) are bit patterns that need the unsigned Java methods. Every result that can leave its type's
+  range goes through `fit`; `plain_cut` decides whether plain `+ - *` do (exact mode only).
+  `tests/cases/num_ops_<type>.rs` runs about 100 operations per type over boundary values.
 - `lower/std_map/mod.rs`: std dispatch (`lower_std_fn_call`/`lower_std_method`/`lower_std_path`/
   `lower_std_ctor`) and shared helpers. Each area file (`text`, `num`, `option`, `coll`, `io`, `mem`, `ptr`,
   `sync`, `fs`, `big`, `arrays`) has a `fn_call` and a `method` hook. The dispatcher tries them first. To add std

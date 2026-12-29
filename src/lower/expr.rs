@@ -32,24 +32,8 @@ fn lower_uncast(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
         return v.clone();
     }
     let v = lower_expr_inner(cx, e, out);
-    let v = match cx.ty(e).strip_refs() {
-        // `&9i8` as a `dyn Trait` is an `Object`, where a plain `9` would be an Integer.
-        Ty::Int(i)
-            if matches!(i.java(), "short" | "byte")
-                && !matches!(v, Expr::Cast(..) | Expr::Name(..))
-                && becomes_object(cx, e) =>
-        {
-            Expr::Cast(i.java().into(), Box::new(v))
-        }
-        _ => v,
-    };
     // A `Copy` struct/array copied out of a place gets its own object if anyone changes one in place.
     super::values::copy_of(cx, e, v)
-}
-
-fn becomes_object(cx: &Cx, e: &ast::Expr) -> bool {
-    let adjusted = cx.sema.type_of_expr(e).and_then(|t| t.adjusted);
-    adjusted.is_some_and(|t| *cx.convert(&t).strip_refs() == Ty::Param("Object".into()))
 }
 
 pub(super) fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
@@ -130,18 +114,7 @@ pub(super) fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) 
         ast::Expr::TupleExpr(t) => {
             let ty = cx.ty(e);
             let fields: Vec<ast::Expr> = t.fields().collect();
-            let args = in_order(cx, &fields, out, |cx, f, out| {
-                let v = lower_expr(cx, &f, out);
-                // `Map.entry(x, 1)` can't be a `Map.Entry<Integer, Short>`.
-                match cx.ty(&f).strip_refs() {
-                    Ty::Int(i)
-                        if matches!(i.java(), "short" | "byte") && !matches!(v, Expr::Cast(..)) =>
-                    {
-                        Expr::Cast(i.java().into(), Box::new(v))
-                    }
-                    _ => v,
-                }
-            });
+            let args = in_order(cx, &fields, out, |cx, f, out| lower_expr(cx, &f, out));
             let tuple = tuple_expr(cx, &ty, args);
             match super::strip_parens(e).syntax() {
                 node if returned_untyped(node) => typed_variants(&ty, tuple),
@@ -194,13 +167,6 @@ pub(super) fn lower_expr_inner(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) 
     }
 }
 
-// Lowers `e` where a value of type `want` is expected (adds widening casts etc. if needed).
-pub fn lower_expr_as(cx: &mut Cx, e: &ast::Expr, want: &Ty, out: &mut Vec<Stmt>) -> Expr {
-    let v = lower_expr(cx, e, out);
-    let have = cx.ty(e);
-    coerce(v, &have, want)
-}
-
 // A declared local's type target-types its initializer, so javac infers a bare `Optional.empty()`.
 pub fn unwitness_empty(v: Expr) -> Expr {
     match v {
@@ -211,22 +177,6 @@ pub fn unwitness_empty(v: Expr) -> Expr {
         ),
         Expr::Raw(s) if s.starts_with("Optional.<") && s.ends_with(">empty()") => {
             Expr::raw("Optional.empty()")
-        }
-        _ => v,
-    }
-}
-
-pub fn coerce(v: Expr, have: &Ty, want: &Ty) -> Expr {
-    match (have.strip_refs(), want.strip_refs()) {
-        // Java won't implicitly narrow int-typed expressions into byte/short.
-        (Ty::Int(a), Ty::Int(b))
-            if a.java() != b.java() && matches!(b.java(), "byte" | "short") =>
-        {
-            if matches!(v, Expr::Raw(ref s) if s.chars().all(|c| c.is_ascii_digit())) {
-                v
-            } else {
-                Expr::Cast(b.java().into(), Box::new(v))
-            }
         }
         _ => v,
     }
@@ -392,7 +342,7 @@ fn lower_simple_if(cx: &mut Cx, i: &ast::IfExpr, out: &mut Vec<Stmt>) -> Expr {
 fn lower_literal(cx: &mut Cx, l: &ast::Literal, e: &ast::Expr) -> Expr {
     let ty = cx.ty(e);
     let v = literal_expr(cx, l, &ty);
-    super::narrow::literal(cx, e, v)
+    v
 }
 
 // Java literal for a Rust literal of type `ty`; pattern lowering uses this for case labels too.
@@ -788,11 +738,6 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
             if let Some(e) = std_map::unsigned_arith(&lt, a, l.clone(), r.clone()) {
                 return e;
             }
-            let l = match (a, lt.strip_refs()) {
-                // `x >>> 2` would bring in the sign bits of the `short`.
-                (ast::ArithOp::Shr, Ty::Int(Int::U16)) => Expr::bin(l, "&", Expr::raw("0xFFFF")),
-                _ => l,
-            };
             let sym = arith_symbol(a, &lt);
             // A product landing in a 64-bit `usize` total must not overflow as int first.
             let (l, r) = match (cx.widens(b.syntax()), &rhs) {
@@ -802,12 +747,13 @@ fn lower_bin(cx: &mut Cx, b: &ast::BinExpr, out: &mut Vec<Stmt>) -> Expr {
                 (true, _) => (super::wide::as_long(l), r),
                 _ => (l, r),
             };
-            let v = Expr::bin(l, sym, r);
-            // `Wrapping<u8>` wraps at 256; a Java int would not.
-            if wrapping_u8(cx, &lhs) {
-                return mask_u8(v);
+            match lt.strip_refs() {
+                Ty::Int(i) => {
+                    let wraps = erased_wrapper(cx, &lhs) == Some("Wrapping");
+                    std_map::arith(l, sym, r, *i, wraps || std_map::plain_cut(sym))
+                }
+                _ => Expr::bin(l, sym, r),
             }
-            narrow_if_needed(v, &cx.ty(&ast::Expr::BinExpr(b.clone())))
         }
         BinaryOp::Assignment { .. } => unreachable!(),
     }
@@ -871,11 +817,45 @@ pub(super) fn equality(lt: &Ty, l: Expr, rt: &Ty, r: Expr, negated: bool) -> Exp
     }
 }
 
+// `nr < h` where `nr` may have wrapped to a huge `usize`, a negative `int`: `nr >= 0 && nr < h`.
+fn wrapped_order(lt: &Ty, l: &Expr, rt: &Ty, r: &Expr, sym: &'static str) -> Option<Expr> {
+    let wraps = |t: &Ty| matches!(t.strip_refs(), Ty::Int(Int::UsizeWrap));
+    let plain = |e: &Expr| match e {
+        Expr::Name(_) | Expr::Raw(_) => true,
+        Expr::Field(o, _) => matches!(&**o, Expr::Name(_) | Expr::Raw(_)),
+        _ => false,
+    };
+    let literal = |e: &Expr| matches!(e, Expr::Raw(s) if s.parse::<u32>().is_ok());
+    let (a, b) = (wraps(lt) && !literal(l), wraps(rt) && !literal(r));
+    if !a && !b {
+        return (wraps(lt) || wraps(rt)).then(|| Expr::bin(l.clone(), sym, r.clone()));
+    }
+    let test = Expr::bin(l.clone(), sym, r.clone());
+    let (side, less) = if a {
+        (l, sym.starts_with('<'))
+    } else {
+        (r, sym.starts_with('>'))
+    };
+    if a && b || !plain(side) {
+        let cmp = Expr::static_call("Integer.compareUnsigned", vec![l.clone(), r.clone()]);
+        return Some(Expr::bin(cmp, sym, Expr::raw("0")));
+    }
+    let zero = |op| Expr::bin(side.clone(), op, Expr::raw("0"));
+    Some(if less {
+        Expr::bin(zero(">="), "&&", test)
+    } else {
+        Expr::bin(zero("<"), "||", test)
+    })
+}
+
 // `l < r` and the other orderings (also `a.lt(&b)`).
 pub(super) fn ordered(cx: &mut Cx, lt: &Ty, l: Expr, rt: &Ty, r: Expr, sym: &'static str) -> Expr {
     if is_ordering(lt) || is_ordering(rt) {
         let (l, r) = ordering_operands(l, lt, r, rt);
         return Expr::bin(l, sym, r);
+    }
+    if let Some(e) = wrapped_order(lt, &l, rt, &r, sym) {
+        return e;
     }
     if let Some(cmp) = std_map::compare_expr(lt, l.clone(), r.clone()) {
         return Expr::bin(cmp, sym, Expr::raw("0"));
@@ -1171,12 +1151,40 @@ fn plain_place(e: &ast::Expr) -> bool {
     }
 }
 
-// Java promotes byte/short arithmetic to int; cast back so the value fits its Rust type.
+// `v`, an operation on a `ty`, cut back to what the type holds.
 pub fn narrow_if_needed(v: Expr, ty: &Ty) -> Expr {
-    match ty.strip_refs() {
-        Ty::Int(i @ (Int::I8 | Int::I16 | Int::U16)) => Expr::Cast(i.java().into(), Box::new(v)),
-        _ => v,
+    let Ty::Int(i) = ty.strip_refs() else {
+        return v;
+    };
+    match v {
+        Expr::Binary(l, op, r) => {
+            let cut = std_map::plain_cut(op) && !counts_up(*i, op, &r);
+            std_map::arith(*l, op, *r, *i, cut)
+        }
+        v => v,
     }
+}
+
+// The operator of `x op= r` when Java's own `op=` would leave the type's range.
+fn cut_assign(
+    cx: &Cx,
+    lhs: &ast::Expr,
+    op: Option<ast::ArithOp>,
+    r: &Expr,
+    lt: &Ty,
+) -> Option<&'static str> {
+    let Ty::Int(i @ (Int::I8 | Int::I16 | Int::U8 | Int::U16 | Int::U32)) = lt.strip_refs() else {
+        return None;
+    };
+    let op = arith_symbol(op?, lt);
+    let wraps = erased_wrapper(cx, lhs) == Some("Wrapping");
+    let cut = std_map::plain_cut(op) && !counts_up(*i, op, r);
+    (matches!(op, "+" | "-" | "*" | "<<") && (wraps || cut)).then_some(op)
+}
+
+// `count += 1`: four billion steps of a `u32` counter are not checked.
+fn counts_up(i: Int, op: &str, r: &Expr) -> bool {
+    i == Int::U32 && op == "+" && matches!(r, Expr::Raw(s) if s == "1L")
 }
 
 fn lower_assign(
@@ -1230,7 +1238,7 @@ fn lower_plain_assign(
     out: &mut Vec<Stmt>,
 ) -> Expr {
     let lt = cx.ty(lhs);
-    let mut r = lower_expr_as(cx, rhs, &lt, out);
+    let mut r = lower_expr(cx, rhs, out);
     let overloaded = op.is_some() && matches!(lt.strip_refs(), Ty::Adt { .. });
     if !overloaded && super::eval_order::runs_first(cx, lhs, rhs) {
         let at = out.len();
@@ -1289,17 +1297,20 @@ fn lower_plain_assign(
         let v = std_map::big::arith(cx, a, i, cur, r, &cx.ty(rhs));
         return place_assign(cx, lhs, "=", v, out);
     }
-    if op == Some(ast::ArithOp::Shr) && matches!(lt.strip_refs(), Ty::Int(Int::U16)) {
-        let cur = Expr::bin(lower_expr(cx, lhs, out), "&", Expr::raw("0xFFFF"));
-        let v = Expr::Cast("short".into(), Box::new(Expr::bin(cur, ">>>", r)));
-        return place_assign(cx, lhs, "=", v, out);
-    }
-    // `Wrapping<u8>` is a Java int, so `+=` would carry it past 255.
-    if let Some(a) = op
-        && wrapping_u8(cx, lhs)
+    // Java's `x += y` would carry a `u8` past 255: `x = (x + y) & 0xFF`.
+    if let Some(sym) = cut_assign(cx, lhs, op, &r, &lt)
+        && let Ty::Int(i) = lt.strip_refs()
     {
         let cur = lower_expr(cx, lhs, out);
-        let v = mask_u8(Expr::bin(cur, arith_symbol(a, &lt), r));
+        return place_assign(cx, lhs, "=", std_map::arith(cur, sym, r, *i, true), out);
+    }
+    // `x /= y` and `x %= y` on a `u64` need Java's unsigned methods.
+    if let Some(a) = op
+        && matches!(lt.strip_refs(), Ty::Int(i) if i.wraps())
+        && matches!(a, ast::ArithOp::Div | ast::ArithOp::Rem)
+    {
+        let cur = lower_expr(cx, lhs, out);
+        let v = std_map::unsigned_arith(&lt, a, cur, r).expect("a u64 division");
         return place_assign(cx, lhs, "=", v, out);
     }
     place_assign(cx, lhs, sym, r, out)
@@ -1363,7 +1374,7 @@ fn destructuring_assign(
                 continue;
             }
             let ty = cx.ty(p);
-            let e = lower_expr_as(cx, v, &ty, out);
+            let e = lower_expr(cx, v, out);
             if !temp[i] {
                 lowered.push(Some(e));
                 continue;
@@ -1722,15 +1733,6 @@ pub fn place_assign(
     }
 }
 
-fn wrapping_u8(cx: &Cx, e: &ast::Expr) -> bool {
-    cx.ty(e).strip_refs() == &Ty::Int(crate::ty::Int::U8)
-        && erased_wrapper(cx, e) == Some("Wrapping")
-}
-
-fn mask_u8(v: Expr) -> Expr {
-    Expr::bin(v, "&", Expr::raw("0xFF"))
-}
-
 // `Wrapping` / `Reverse` from std, which Java erases to the value they hold.
 pub(super) fn erased_wrapper(cx: &Cx, e: &ast::Expr) -> Option<&'static str> {
     let adt = cx
@@ -1836,13 +1838,15 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
                 generic_neg(cx, v)
             } else if let Ty::Adt { .. } = ty.strip_refs() {
                 Expr::call(v, "neg", vec![])
-            } else if wrapping_u8(cx, &inner) {
-                mask_u8(Expr::Unary("-", Box::new(v)))
-            } else if matches!(super::strip_parens(&inner), ast::Expr::Literal(_)) {
-                let whole = ast::Expr::PrefixExpr(p.clone());
-                super::narrow::literal(cx, &whole, Expr::Unary("-", Box::new(v)))
             } else {
-                Expr::Unary("-", Box::new(v))
+                let literal = matches!(super::strip_parens(&inner), ast::Expr::Literal(_));
+                let wraps = erased_wrapper(cx, &inner) == Some("Wrapping");
+                match ty.strip_refs() {
+                    Ty::Int(i) if !literal && (wraps || std_map::plain_cut("-")) => {
+                        std_map::fit(Expr::Unary("-", Box::new(v)), *i)
+                    }
+                    _ => Expr::Unary("-", Box::new(v)),
+                }
             }
         }
         Some(ast::UnaryOp::Not) => {
@@ -1860,9 +1864,9 @@ fn lower_prefix(cx: &mut Cx, p: &ast::PrefixExpr, out: &mut Vec<Stmt>) -> Expr {
                 std_map::big::not(cx, *i, v)
             } else if matches!(ty.strip_refs(), Ty::Adt { .. }) {
                 Expr::call(v, "not", vec![])
-            } else if ty.strip_refs() == &Ty::Int(crate::ty::Int::U8) {
+            } else if let Ty::Int(i) = ty.strip_refs() {
                 // A `u8` is a Java int: `~5` is -6, not 250.
-                mask_u8(Expr::Unary("~", Box::new(v)))
+                std_map::fit(Expr::Unary("~", Box::new(v)), *i)
             } else {
                 Expr::Unary("~", Box::new(v))
             }
@@ -2906,7 +2910,7 @@ fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
                 _ => Expr::call(v, "stream", vec![]),
             };
         }
-        lower_expr_as(cx, &a, &want, out)
+        lower_expr(cx, &a, out)
     }
 }
 

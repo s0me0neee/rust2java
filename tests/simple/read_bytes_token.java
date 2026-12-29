@@ -22,7 +22,7 @@ class Main {
     }
 
     public static void main(String[] args) {
-        var n = Integer.parseInt(read_token());
+        long n = Long.parseUnsignedLong(read_token());
         long sum = 0L;
         for (int i = 0; i < n; i++) {
             sum += Long.parseLong(read_token());

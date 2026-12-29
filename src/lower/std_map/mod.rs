@@ -40,8 +40,8 @@ pub(crate) use io::{
     bytes_stream, is_io_target, is_reader_source, lines_stream, output_handle, write_status,
 };
 pub(crate) use num::{
-    compare_expr, num_cast, signum, unsigned_arith, unsigned_display, unsigned_literal,
-    unsigned_string,
+    arith, as_int, compare_expr, fit, num_cast, plain_cut, signum, unsigned_arith,
+    unsigned_display, unsigned_literal, unsigned_string,
 };
 
 type StdFnHook = fn(&mut Cx, &ast::CallExpr, &str, &Ty, &mut Vec<Stmt>) -> Option<Expr>;
@@ -88,12 +88,8 @@ fn optional(cond: Expr, value: Expr, ret: &Ty) -> Expr {
     )
 }
 
-// Java promotes byte/short arithmetic to int; cast back to the Rust type.
 fn narrow(v: Expr, i: Int) -> Expr {
-    match i {
-        Int::I8 | Int::I16 | Int::U16 => Expr::Cast(i.java().into(), Box::new(v)),
-        _ => v,
-    }
+    num::fit(v, i)
 }
 
 pub(crate) fn push_local(
@@ -615,7 +611,7 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             return if key == "f64::from_bits" {
                 Expr::call(Expr::raw("Double"), "longBitsToDouble", vec![bits])
             } else {
-                Expr::call(Expr::raw("Float"), "intBitsToFloat", vec![bits])
+                Expr::call(Expr::raw("Float"), "intBitsToFloat", vec![as_int(cx, bits)])
             };
         }
         "OnceCell::new" => return Expr::raw("Optional.empty()"),
@@ -975,20 +971,10 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
             Box::new(args.first().cloned().unwrap_or_else(|| Expr::raw("0"))),
         ),
         "char::from_digit" => {
-            let d = simple(
-                cx,
-                args.first().cloned().unwrap_or_else(|| Expr::raw("0")),
-                &Ty::Int(Int::U32),
-                line,
-                out,
-            );
-            let r = simple(
-                cx,
-                args.get(1).cloned().unwrap_or_else(|| Expr::raw("10")),
-                &Ty::Int(Int::U32),
-                line,
-                out,
-            );
+            let d = num::as_int(cx, args.first().cloned().unwrap_or_else(|| Expr::raw("0")));
+            let d = simple(cx, d, &Ty::Int(Int::I32), line, out);
+            let r = num::as_int(cx, args.get(1).cloned().unwrap_or_else(|| Expr::raw("10")));
+            let r = simple(cx, r, &Ty::Int(Int::I32), line, out);
             let (ds, rs) = (render(&d), render(&r));
             Expr::raw(format!(
                 "(Character.forDigit({ds}, {rs}) == '\\0' ? Optional.<Character>empty() : Optional.of(Character.forDigit({ds}, {rs})))"
@@ -1118,6 +1104,7 @@ fn from_str_radix(
     let owner = key.split("::").next().unwrap_or("i32");
     let s = args.first().cloned().unwrap_or_else(|| Expr::str_lit(""));
     let radix = args.get(1).cloned().unwrap_or_else(|| Expr::raw("10"));
+    let radix = num::as_int(cx, radix);
     if let Some(d) = text::direct_parse(cx, &ast::Expr::CallExpr(c.clone())) {
         return text::lower_direct_parse(cx, d, vec![s, radix], line, out);
     }
@@ -1307,38 +1294,21 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
             return e;
         }
         "MAX" | "MIN" | "BITS" => {
-            // Used for its bits or exact value (`u32::MAX as f64`, `u64::MAX.count_ones()`,
-            // `x & u32::MAX`), MAX keeps the exact value rather than the signed maximum.
-            let parent = path.syntax().parent().and_then(|p| p.parent());
-            let exact = parent.as_ref().is_some_and(|n| {
-                ast::CastExpr::can_cast(n.kind())
-                    || ast::MethodCallExpr::can_cast(n.kind())
-                    || ast::BinExpr::cast(n.clone()).is_some_and(|b| {
-                        matches!(
-                            b.op_kind(),
-                            Some(ast::BinaryOp::ArithOp(
-                                ast::ArithOp::BitAnd
-                                    | ast::ArithOp::BitOr
-                                    | ast::ArithOp::BitXor
-                                    | ast::ArithOp::Shl
-                                    | ast::ArithOp::Shr
-                            ))
-                        )
-                    })
-            });
             let whole = path.syntax().parent().and_then(ast::PathExpr::cast);
-            let long = whole.is_some_and(|p| {
-                matches!(
-                    cx.ty(&ast::Expr::PathExpr(p)),
-                    Ty::Int(Int::Usize64 | Int::I64)
-                )
-            });
+            let own = whole.map(|p| cx.ty(&ast::Expr::PathExpr(p)));
+            let long = matches!(own, Some(Ty::Int(Int::Usize64 | Int::I64)));
             let ty_tok = match ty_tok {
+                Some("usize") if last == "MAX" && matches!(own, Some(Ty::Int(Int::UsizeWrap))) => {
+                    return Expr::raw("-1");
+                }
+                Some("usize") if last == "MAX" && matches!(own, Some(Ty::Int(Int::U64))) => {
+                    Some("u64")
+                }
                 Some("usize") if long && last == "MAX" => Some("i64"),
                 Some("isize") if long => Some("i64"),
                 t => t,
             };
-            if let Some(e) = int_const(ty_tok, last, !exact) {
+            if let Some(e) = int_const(ty_tok, last) {
                 return Expr::raw(e);
             }
         }
@@ -1500,24 +1470,16 @@ pub fn lower_std_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
     cx.unsupported(path.syntax(), &format!("std path `{text}`"))
 }
 
-fn int_const(ty: Option<&str>, which: &str, sentinel: bool) -> Option<&'static str> {
+fn int_const(ty: Option<&str>, which: &str) -> Option<&'static str> {
     let max = which == "MAX";
     if which == "BITS" {
         return None;
     }
-    // Simple mode: MAX is mostly an infinity or a running minimum's start, so the signed max.
-    if crate::mode::simple() && max && sentinel {
-        match ty? {
-            "u32" => return Some("Integer.MAX_VALUE"),
-            "u64" | "u128" => return Some("Long.MAX_VALUE"),
-            _ => {}
-        }
-    }
     Some(match (ty?, max) {
-        ("i8", true) => "Byte.MAX_VALUE",
-        ("i8", false) => "Byte.MIN_VALUE",
-        ("i16", true) => "Short.MAX_VALUE",
-        ("i16", false) => "Short.MIN_VALUE",
+        ("i8", true) => "127",
+        ("i8", false) => "-128",
+        ("i16", true) => "32767",
+        ("i16", false) => "-32768",
         ("i32" | "isize", true) => "Integer.MAX_VALUE",
         ("i32" | "isize", false) => "Integer.MIN_VALUE",
         ("i64" | "i128", true) => "Long.MAX_VALUE",
@@ -1526,8 +1488,8 @@ fn int_const(ty: Option<&str>, which: &str, sentinel: bool) -> Option<&'static s
         ("u8", false) => "0",
         ("u16", true) => "65535",
         ("u16", false) => "0",
-        ("u32", true) => "(int) 4294967295L",
-        ("u32", false) => "0",
+        ("u32", true) => "4294967295L",
+        ("u32", false) => "0L",
         ("u64" | "u128", true) => "-1L",
         ("u64" | "u128", false) => "0L",
         ("usize", true) => "Integer.MAX_VALUE",

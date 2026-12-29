@@ -5,7 +5,7 @@ import java.util.PriorityQueue;
 
 // Records for immutable structs, map lookups and heap pops as nullable locals, Debug as toString.
 class Main {
-    record Item(String name, int price) {
+    record Item(String name, long price) {
         public String toString() {
             return "Item { name: " + debug_str(this.name, '"') + ", price: " + this.price + " }";
         }
@@ -15,8 +15,8 @@ class Main {
         Small, Large
     }
 
-    static Size size_of(int price) {
-        if (price >= 0 && price <= 9) {
+    static Size size_of(long price) {
+        if (price >= 0L && price <= 9L) {
             return Size.Small;
         } else {
             return Size.Large;
@@ -32,9 +32,9 @@ class Main {
 
     public static void main(String[] args) {
         var stock = new HashMap<String, Item>();
-        for (Pair item2 : List.of(new Pair("pen", 3), new Pair("lamp", 40))) {
+        for (Pair item2 : List.of(new Pair("pen", 3L), new Pair("lamp", 40L))) {
             String name = item2.name();
-            int price = item2.price();
+            long price = item2.price();
             stock.put(name, new Item(name, price));
         }
 
@@ -51,11 +51,11 @@ class Main {
             System.out.println(item);
         }
 
-        var heap = new PriorityQueue<Integer>(Comparator.reverseOrder());
-        for (int p : List.of(5, 1, 9)) {
+        var heap = new PriorityQueue<Long>(Comparator.reverseOrder());
+        for (long p : List.of(5L, 1L, 9L)) {
             heap.add(p);
         }
-        Integer top;
+        Long top;
         while ((top = heap.poll()) != null) {
             System.out.println(top + " " + size_of(top));
         }
@@ -67,5 +67,5 @@ class Main {
         return b.append(q).toString();
     }
 
-    record Pair(String name, int price) {}
+    record Pair(String name, long price) {}
 }

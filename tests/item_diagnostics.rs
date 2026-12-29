@@ -44,7 +44,7 @@ use std::sync::mpsc::{Sender, channel};
 struct Job { tx: Sender<i32> }
 trait Show { fn show(&self) -> String; }
 impl Show for i32 { fn show(&self) -> String { "i32".into() } }
-impl Show for u32 { fn show(&self) -> String { "u32".into() } }
+impl Show for u16 { fn show(&self) -> String { "u16".into() } }
 struct MapWith<I, F> { it: I, f: F }
 impl<A, B, I: Iterator<Item = A>, F: Fn(A) -> B> Iterator for MapWith<I, F> {
     type Item = B;
@@ -65,9 +65,9 @@ fn main() {
     let job = Job { tx };
     job.tx.send(1).unwrap();
     println!("{:?}", rx.recv());
-    let shown: Vec<Box<dyn Show>> = vec![Box::new(1i32), Box::new(2u32)];
+    let shown: Vec<Box<dyn Show>> = vec![Box::new(1i32), Box::new(2u16)];
     println!("{}", shown[0].show());
-    let any: Vec<Box<dyn Any>> = vec![Box::new(1i32), Box::new(2u32)];
+    let any: Vec<Box<dyn Any>> = vec![Box::new(1i32), Box::new(2u16)];
     println!("{:?}", any[0].downcast_ref::<i32>());
     println!("{}", MapWith { it: 0..3, f: |x| x + 1 }.count());
     let bag = Bag { v: vec![P { x: 1 }] };
@@ -92,8 +92,8 @@ fn main() {
     assert!(!output.status.success());
     for expected in [
         "`Sender` stored in a field",
-        "`show` called on a type parameter or `dyn` when `i32` and `u32` implement it differently",
-        "downcast to `i32` when a `u32` is also stored as `dyn Any`",
+        "`show` called on a type parameter or `dyn` when `i32` and `u16` implement it differently",
+        "downcast to `i32` when a `u16` is also stored as `dyn Any`",
         "impl type parameter `B` that the type itself does not have",
         "copying a `T` in a trait method",
         "a `&mut self` call on a type parameter or `dyn` that may be a number, String or Option",

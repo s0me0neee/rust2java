@@ -6,17 +6,21 @@ use std::collections::{HashMap, HashSet};
 use ra_ap_syntax::SyntaxNode;
 
 // What is known about a slot (bits of `Slots::marks`).
-pub const INT: u16 = 1; // must stay `int`: nothing here follows what happens to it
-pub const INDEX: u16 = 2; // used as an index, a size or a count
-pub const LOOSE: u16 = 4; // a loop bound, a mask's operand: no reason to widen by itself
-pub const GROWS: u16 = 8; // multiplied, summed up, or a large number
-pub const LONG: u16 = 16; // a literal no `int` can hold
-pub const PLACE: u16 = 32; // a local, field, parameter or return value
-pub const BOXED: u16 = 64; // inside a container
-pub const LENGTH: u16 = 128; // a length, count or loop index
-pub const BITS: u16 = 256; // wraps at 64 bits
-pub const PARSED: u16 = 512; // from the input or a wider type: any size
-pub const SOURCE: u16 = 1024; // Java has it as a `long` before the cast to `usize`
+pub const INT: u32 = 1; // must stay `int`: nothing here follows what happens to it
+pub const INDEX: u32 = 2; // used as an index, a size or a count
+pub const LOOSE: u32 = 4; // a loop bound, a mask's operand: no reason to widen by itself
+pub const GROWS: u32 = 8; // multiplied, summed up, or a large number
+pub const LONG: u32 = 16; // a literal no `int` can hold
+pub const PLACE: u32 = 32; // a local, field, parameter or return value
+pub const BOXED: u32 = 64; // inside a container
+pub const LENGTH: u32 = 128; // a length, count or loop index
+pub const BITS: u32 = 256; // wraps at 64 bits
+pub const PARSED: u32 = 512; // from the input or a wider type: any size
+pub const SOURCE: u32 = 1024; // Java has it as a `long` before the cast to `usize`
+pub const MAXED: u32 = 2048; // holds `usize::MAX`
+pub const EDGE: u32 = 4096; // holds `isize::MAX` or `isize::MIN`
+pub const READ: u32 = 8192; // printed or computed with: its digits count
+pub const MARKER: u32 = 16384; // `usize::MAX` only means "none yet" here
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Link {
@@ -58,18 +62,22 @@ pub struct Cast {
 #[derive(Default)]
 pub struct Slots {
     up: Vec<u32>,
-    marks: Vec<u16>,
+    marks: Vec<u32>,
     pub links: Vec<(u32, u32, Link)>,
     pub ops: Vec<Op>,
     pub casts: Vec<Cast>,
     // Casts to `usize` from a wider type: the value itself can be as wide as asked.
     pub elastic: HashSet<u32>,
+    // Compared with `==`: a `usize::MAX` must look the same on both sides.
+    pub pairs: Vec<(u32, u32)>,
+    // Compared with a constant, which makes the first a marker if the constant is `usize::MAX`.
+    pub named: Vec<(u32, u32)>,
     // What `sum()` and `+=` add up.
     pub summed: Vec<u32>,
 }
 
 impl Slots {
-    pub fn add(&mut self, marks: u16) -> u32 {
+    pub fn add(&mut self, marks: u32) -> u32 {
         self.up.push(self.up.len() as u32);
         self.marks.push(marks);
         self.up.len() as u32 - 1
@@ -82,12 +90,12 @@ impl Slots {
         s
     }
 
-    pub fn mark(&mut self, s: u32, marks: u16) {
+    pub fn mark(&mut self, s: u32, marks: u32) {
         let r = self.root(s) as usize;
         self.marks[r] |= marks;
     }
 
-    pub fn has(&self, s: u32, marks: u16) -> bool {
+    pub fn has(&self, s: u32, marks: u32) -> bool {
         self.marks[self.root(s) as usize] & marks != 0
     }
 
@@ -109,6 +117,7 @@ impl Slots {
             out[a].push((b, *link));
             into[b].push((a, *link));
         }
+        self.limits(&root, &out, &into);
         self.hold_back(&into);
         self.find_sums(&root, &out);
         let grown = |s: &Slots, c: usize| {
@@ -135,6 +144,18 @@ impl Slots {
         self.spread(&root, &out, &mut long, &mut small);
         self.optional(&asked, &out, &into, &mut long, &small);
         self.spread(&root, &out, &mut long, &mut small);
+        // `total < limit`: a `long` total can be past the largest `int`.
+        let holds_max = reach(&out, self.marked(MAXED));
+        let short: Vec<usize> = (self.pairs.iter())
+            .map(|(a, b)| (root[*a as usize], root[*b as usize]))
+            .filter(|(a, b)| holds_max[*a] && long[*b] && !small[*b] && !long[*a])
+            .map(|(a, _)| a)
+            .filter(|a| self.marks[*a] & INT == 0)
+            .collect();
+        if !short.is_empty() {
+            short.into_iter().for_each(|a| long[a] = true);
+            self.spread(&root, &out, &mut long, &mut small);
+        }
         for op in self.ops.iter_mut().filter(|o| o.timid) {
             let r = root[op.result as usize];
             if long[r] || out[r].iter().any(|(to, l)| *l == Link::Into && long[*to]) {
@@ -143,14 +164,52 @@ impl Slots {
         }
         self.inside_long(&root, &mut long);
         let mut bits: Vec<bool> = (0..n).map(|c| self.marks[c] & BITS != 0).collect();
-        let mut work: Vec<usize> = (0..n).filter(|c| bits[*c]).collect();
-        while let Some(c) = work.pop() {
-            for (to, _) in &out[c] {
-                if !bits[*to] {
-                    bits[*to] = true;
-                    work.push(*to);
+        let mut wrapped = bits.clone();
+        let flow = |seen: &mut Vec<bool>, all: bool| {
+            let mut work: Vec<usize> = (0..n).filter(|c| seen[*c]).collect();
+            while let Some(c) = work.pop() {
+                for (to, link) in &out[c] {
+                    // `x % n` of a wrapped number has not wrapped itself.
+                    if !seen[*to] && (all || matches!(link, Link::Into | Link::Keep)) {
+                        seen[*to] = true;
+                        work.push(*to);
+                    }
                 }
             }
+        };
+        flow(&mut bits, true);
+        flow(&mut wrapped, false);
+        // `usize::MAX` is Java's own maximum only while every place it reaches agrees on it.
+        let maxed = reach(&out, self.marked(MAXED));
+        let mut meets: Vec<(usize, usize)> = Vec::new();
+        for (a, b, link) in &self.links {
+            if *link == Link::Into {
+                meets.push((root[*a as usize], root[*b as usize]));
+            }
+        }
+        meets.extend(
+            self.pairs
+                .iter()
+                .map(|(a, b)| (root[*a as usize], root[*b as usize])),
+        );
+        meets.retain(|(a, b)| a != b && maxed[*a]);
+        loop {
+            let raw = |c: usize| if long[c] { bits[c] } else { wrapped[c] };
+            let odd: Vec<usize> = meets
+                .iter()
+                .filter(|(a, b)| {
+                    long[*a] != long[*b] && !(raw(*a) && raw(*b)) || raw(*a) != raw(*b)
+                })
+                .flat_map(|(a, b)| [*a, *b])
+                .collect();
+            if odd.is_empty() {
+                break;
+            }
+            for c in odd {
+                (bits[c], wrapped[c]) = (true, true);
+            }
+            flow(&mut bits, true);
+            flow(&mut wrapped, false);
         }
         let by_hand = self
             .ops
@@ -163,8 +222,38 @@ impl Slots {
             root,
             long,
             bits,
+            wrapped,
             by_hand,
             casts: self.casts,
+        }
+    }
+
+    fn marked(&self, mark: u32) -> Vec<bool> {
+        self.marks.iter().map(|m| m & mark != 0).collect()
+    }
+
+    // `usize::MAX` that is printed or computed with has to be the real one all the way.
+    fn limits(&mut self, root: &[usize], out: &[Vec<(usize, Link)>], into: &[Vec<(usize, Link)>]) {
+        for (mark, full) in [(MAXED, LONG | BITS), (EDGE, LONG)] {
+            let held = reach(out, self.marked(mark));
+            let mut marker = self.marked(MARKER);
+            for (a, c) in &self.named {
+                marker[root[*a as usize]] |= held[root[*c as usize]];
+            }
+            let marker = reach(out, marker);
+            let counts = |c: usize| held[c] && (mark == EDGE || !marker[c]);
+            let mut work: Vec<usize> = (0..held.len())
+                .filter(|c| self.marks[*c] & READ != 0 && counts(*c))
+                .collect();
+            let mut seen: HashSet<usize> = work.iter().copied().collect();
+            while let Some(c) = work.pop() {
+                self.marks[c] |= full;
+                let from = into[c].iter().filter(|(_, l)| *l == Link::Into);
+                work.extend(
+                    from.map(|(a, _)| *a)
+                        .filter(|a| counts(*a) && seen.insert(*a)),
+                );
+            }
         }
     }
 
@@ -390,6 +479,7 @@ pub struct Solved {
     root: Vec<usize>,
     long: Vec<bool>,
     bits: Vec<bool>,
+    wrapped: Vec<bool>,
     pub by_hand: HashSet<SyntaxNode>,
     pub casts: Vec<Cast>,
 }
@@ -402,4 +492,22 @@ impl Solved {
     pub fn is_bits(&self, s: u32) -> bool {
         self.bits[self.root[s as usize]]
     }
+
+    pub fn is_wrapped(&self, s: u32) -> bool {
+        self.wrapped[self.root[s as usize]]
+    }
+}
+
+// Everything the values of `from` get to unchanged, or as an operand.
+fn reach(out: &[Vec<(usize, Link)>], mut from: Vec<bool>) -> Vec<bool> {
+    let mut work: Vec<usize> = (0..from.len()).filter(|c| from[*c]).collect();
+    while let Some(c) = work.pop() {
+        for (to, link) in &out[c] {
+            if !from[*to] && matches!(link, Link::Into | Link::Keep) {
+                from[*to] = true;
+                work.push(*to);
+            }
+        }
+    }
+    from
 }

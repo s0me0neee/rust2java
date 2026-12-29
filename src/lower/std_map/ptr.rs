@@ -224,7 +224,7 @@ pub fn is_array(cx: &Cx, e: &ast::Expr) -> Option<Ty> {
 }
 
 // The contents' type, from the type of the cell.
-fn kept(cell: Ty) -> Ty {
+pub fn kept(cell: Ty) -> Ty {
     match cell.strip_refs() {
         Ty::CellArray(t) => (**t).clone(),
         t => t.clone(),
@@ -801,7 +801,8 @@ fn lower_atomic_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) ->
     let line = cx.line(m.syntax());
     let args = arg_asts(m);
     let t = cx.sema.type_of_expr(&recv)?.original.clone();
-    let (inner, _) = wrapper(cx, &t)?;
+    wrapper(cx, &t)?;
+    let inner = kept(cx.raw_ty(&recv));
     let simple_name = matches!(name.as_str(), "load" | "into_inner" | "get_mut" | "store");
     if !simple_name && !stable_place(&recv) {
         return Some(cx.unsupported(m.syntax(), "atomic read-modify-write on a complex receiver"));
@@ -809,7 +810,7 @@ fn lower_atomic_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) ->
     let v = expr::lower_expr(cx, &recv, out);
     let p = contents(cx, &recv, v);
     let arg = |cx: &mut Cx, i: usize, out: &mut Vec<Stmt>| -> Option<Expr> {
-        Some(expr::lower_expr_as(cx, args.get(i)?, &inner, out))
+        Some(expr::lower_expr(cx, args.get(i)?, out))
     };
     let decl = super::super::stmt::decl_type(&inner);
     let set = |out: &mut Vec<Stmt>, value: Expr| {
@@ -847,8 +848,8 @@ fn lower_atomic_op(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) ->
                 "fetch_max" => Expr::call(Expr::raw("Math"), "max", vec![o.clone(), value.clone()]),
                 _ => Expr::call(Expr::raw("Math"), "min", vec![o.clone(), value.clone()]),
             };
-            let new = match inner.java().as_str() {
-                j @ ("byte" | "short") => Expr::Cast(j.to_string(), Box::new(new)),
+            let new = match inner.strip_refs() {
+                Ty::Int(i) => super::num::fit(new, *i),
                 _ => new,
             };
             set(out, new);
@@ -970,7 +971,7 @@ fn refill_object(
     }
     let target = expr::lower_expr(cx, recv, out);
     let value = match name {
-        "set" | "replace" => expr::lower_expr_as(cx, args.first()?, &ty, out),
+        "set" | "replace" => expr::lower_expr(cx, args.first()?, out),
         "take" => default_value_cx(cx, &ty),
         _ => {
             let other = expr::lower_expr(cx, args.first()?, out);
@@ -1075,15 +1076,15 @@ fn lower_cell_op(
             Some(Expr::name(old))
         }
         "set" => {
-            let inner = inner?;
+            inner.as_ref()?;
             let p = place(cx, out);
-            let v = expr::lower_expr_as(cx, args.first()?, &inner, out);
+            let v = expr::lower_expr(cx, args.first()?, out);
             Some(Expr::Assign(Box::new(p), "=", Box::new(v)))
         }
         "replace" => {
             let inner = inner?;
             let p = place(cx, out);
-            let v = expr::lower_expr_as(cx, args.first()?, &inner, out);
+            let v = expr::lower_expr(cx, args.first()?, out);
             let value = push_local(
                 cx,
                 line,

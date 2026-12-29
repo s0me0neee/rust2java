@@ -37,7 +37,7 @@ Java 21 standard library (records, pattern-matching `switch`/`instanceof`, `Stri
   If std can't express something in one line, hoist temporaries into `out` (same line) or use a stream.
 - **Keep Rust names** (`snake_case` stays). Java keywords get `_` suffix via `escape_keyword`.
 - **Never silently mistranslate.** If something isn't supported, call `cx.unsupported(node, "what")`.
-- Types: `u8` → `int`; other unsigned → same-width signed; `usize` → `int` or `long` (DESIGN §6.1); `char` → `char`;
+- Types: `i8 i16 i32 u8 u16` → `int`; `u32 i64 u64` → `long`; `usize` → `int` or `long` (DESIGN §6.1); `char` → `char`;
   `String`/`&str` → `String`; `Vec`/arrays/slices → `List<T>` (constructed as `ArrayList`);
   `Option` → `Optional`; `Result` → generated `Result`/`Ok`/`Err`; pairs → `Map.Entry` (`Map.entry(a, b)`,
   `getKey()/getValue()`); 3+-tuples → `TupleN` records with `_0(), _1(), ...`.

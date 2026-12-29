@@ -10,7 +10,7 @@ class Main {
 
     public static void main(String[] args) {
         ListIterator<String> lines = STDIN.lines().toList().listIterator();
-        var t = Integer.parseInt(lines.next());
+        var t = Integer.parseUnsignedInt(lines.next());
         for (int i = 0; i < t; i++) {
             String l = lines.next();
             List<String> lr = new ArrayList<>(Arrays.asList(l.split(",", -1)));

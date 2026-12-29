@@ -161,7 +161,12 @@ fn lower_for_kind(
         } else {
             cx.declare(&name)
         };
-        let (s, e) = (render(&start), render(&end));
+        // `i < x & 0xFF` would compare first.
+        let bound = |e: &Expr| match e {
+            Expr::Binary(_, "&" | "|" | "^", _) => format!("({})", render(e)),
+            _ => render(e),
+        };
+        let (s, e) = (bound(&start), bound(&end));
         let cmp = if inclusive { "<=" } else { "<" };
         let big = matches!(ty.strip_refs(), Ty::Big(_));
         let header = match shape {
@@ -1446,16 +1451,9 @@ pub fn lower_range_expr(cx: &mut Cx, r: &ast::RangeExpr, out: &mut Vec<Stmt>) ->
         Ty::Iter(t) => *t,
         _ => Ty::Int(Int::I32),
     };
-    // A `u16` above 32767 is a negative `short`.
-    let bound = |v: Expr| match &v {
-        Expr::Raw(_) | Expr::Cast(..) if super::fmt::is_pure(&v) => v,
-        _ if item == Ty::Int(Int::U16) => Expr::bin(v, "&", Expr::raw("0xFFFF")),
-        _ => v,
-    };
-    let range = Expr::call(Expr::raw(class), m, vec![bound(s), bound(e)]);
+    let range = Expr::call(Expr::raw(class), m, vec![s, e]);
     let cast = match &item {
         Ty::Char => "char",
-        Ty::Int(i @ (Int::I8 | Int::I16 | Int::U16)) => i.java(),
         _ => return boxed(range),
     };
     lambda_params!(cx; c);
@@ -3018,7 +3016,13 @@ fn size_hint(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Option<(String,
     let recv = m.receiver()?;
     let arg = |cx: &mut Cx, out: &mut Vec<Stmt>| -> Option<String> {
         let a = m.arg_list()?.args().next()?;
-        Some(render(&expr::lower_expr(cx, &a, out)))
+        let k = render(&expr::lower_expr(cx, &a, out));
+        // Goes into `lo - k`.
+        Some(if k.contains(" & ") {
+            format!("({k})")
+        } else {
+            k
+        })
     };
     let rty = cx.ty(&recv);
     let collection = matches!(
@@ -3600,7 +3604,7 @@ fn lower_adaptor_core(
         }
         "fold" => {
             let init_ty = cx.ty(&args[0]);
-            let init = match expr::lower_expr_as(cx, &args[0], &init_ty, out) {
+            let init = match expr::lower_expr(cx, &args[0], out) {
                 // `fold(HashMap::new(), ..)`: `reduce` gives the diamond no target type.
                 Expr::New { ty, args } if ty.ends_with("<>") && init_ty.is_nameable() => {
                     let java = init_ty.java();

@@ -77,10 +77,10 @@ class Main {
             Function<String, String> label = s2 -> "#" + i3 + " " + s2;
             System.out.println(label.apply(name2));
         }
-        System.out.println(first_empty(stock));
+        System.out.println(Long.toUnsignedString(first_empty(stock)));
     }
 
-    static int first_empty(TreeMap<String, Integer> stock) {
+    static long first_empty(TreeMap<String, Integer> stock) {
         int index = 0;
         for (Map.Entry<String, Integer> item : stock.entrySet()) {
             int i = index++;
@@ -91,6 +91,6 @@ class Main {
                 continue;
             }
         }
-        return Integer.MAX_VALUE;
+        return -1L;
     }
 }

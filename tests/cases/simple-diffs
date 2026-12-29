@@ -33,7 +33,7 @@ text_split text_views_builders core_option_result core_iter_more core_cells_mem 
 core_char_str core_slice
 coll_order coll_retain_block coll_try_into_array items_branch_effects items_loose_ord
 items_match_or_binds items_order_effects items_order_index items_order_stmts items_self_output
-items_variant_hides_type iter_boxed_eq iter_field_next_if iter_key_effects iter_narrow_ranges
+items_variant_hides_type iter_boxed_eq iter_field_next_if iter_key_effects
 iter_two_sources iter_zip_rev_loop num_order opt_order ptr_closure_generic
 ptr_get_mut_try text_order traits_into_param
 coll_into_keys coll_option_values items_field_getter iter_collect_fallible ptr_last_mut_tuple
@@ -46,11 +46,15 @@ ptr_cell_replace ptr_shared_cell_more ptr_shared_tuples sync_lock_patterns trait
 # `parse().unwrap_or(f())` is a `try`/`catch`, so `f` runs only when it is needed (also above):
 # text_order
 
-# Unsigned values past the signed range print (and compare) as Java's signed types.
-coll_ord_keys fmt_unsigned_debug iter_custom_impls iter_pulled_rest num_conversions
-num_edge_cases num_int_methods num_unsigned prog_bitops prog_numeric short_dbg_derive
-short_err_parse short_fmtw_width std_num num_method_values num_narrow_literals num_u16_shift
-num_wide_loops
+# More of Java's toString for `{:?}`: numbers inside options, sets and maps.
+num_small_full num_u32_full num_u64_debug num_u64_full num_usize_cells num_usize_max
+num_usize_limits num_usize_mixed num_usize_wrap
+coll_ord_keys fmt_unsigned_debug iter_custom_impls iter_pulled_rest
+num_edge_cases prog_numeric short_dbg_derive
+short_err_parse std_num num_method_values num_narrow_literals num_u16_shift
+
+# `+`, `-` and `*` past the range of a type, where Rust's debug build panics, are not cut.
+num_overflow
 
 # Java's double formatting: 1.0E16, Infinity, `%.2f` rounding up at a 5.
 fmt_debug prog_fmtx fmt_float_rounding

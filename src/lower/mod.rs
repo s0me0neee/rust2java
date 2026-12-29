@@ -27,7 +27,6 @@ pub mod iter_params;
 mod lengths;
 pub mod macros;
 pub mod mutret;
-mod narrow;
 pub mod open;
 mod pads;
 pub mod pat;

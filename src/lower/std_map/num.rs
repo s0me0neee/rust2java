@@ -156,13 +156,103 @@ fn char_literal(s: &str) -> Option<char> {
     }
 }
 
-// A mask that cannot change the value: a positive literal that already fits the Java signed
-// representation, or a value that is masked already.
+// A mask that cannot change the value: a literal in range, or a value masked at least as far.
 fn mask_is_noop(v: &Expr, bits: u32) -> bool {
-    if let Some(n) = literal_value(v) {
-        return n >= 0 && n < (1i128 << (bits - 1));
+    let fits = |n: i128| n >= 0 && n < (1i128 << bits);
+    match v {
+        Expr::Binary(_, "&", m) => literal_value(m).is_some_and(fits),
+        _ => literal_value(v).is_some_and(fits),
     }
-    matches!(v, Expr::Binary(_, "&", m) if literal_value(m).is_some_and(|m| m >= (1i128 << bits) - 1))
+}
+
+// `v`, computed in Java's int or long, cut back to what an `i` holds.
+pub(crate) fn fit(v: Expr, i: Int) -> Expr {
+    match i {
+        Int::I8 | Int::I16 => {
+            let (lo, hi) = int_bounds(i);
+            if literal_value(&v).is_some_and(|n| lo <= n && n <= hi) {
+                return v;
+            }
+            let t = if i == Int::I8 { "byte" } else { "short" };
+            // The outer cast keeps it an Integer where it gets boxed.
+            int_cast(Expr::Cast(t.into(), Box::new(uncut(v, i))))
+        }
+        Int::U8 => masked(uncut(v, i), "0xFF", 8),
+        Int::U16 => masked(uncut(v, i), "0xFFFF", 16),
+        Int::U32 => masked(uncut(v, i), "0xFFFFFFFFL", 32),
+        _ => v,
+    }
+}
+
+// An operand of `+`, `-`, `*` or `<<` whose result is cut back needs no cut of its own.
+fn uncut(v: Expr, i: Int) -> Expr {
+    let ones = (1i128 << i.bits().min(64)) - 1;
+    match v {
+        Expr::Binary(x, "&", m) if literal_value(&m).is_some_and(|m| m & ones == ones) => *x,
+        Expr::Cast(t, inner)
+            if t == "int"
+                && matches!(&*inner, Expr::Cast(t, _) if t == "byte" && i.bits() == 8 || t == "short" && i.bits() <= 16) =>
+        {
+            match *inner {
+                Expr::Cast(_, x) => *x,
+                x => x,
+            }
+        }
+        v => v,
+    }
+}
+
+// `l op r` on an `i`. `cut`: a result past the type's range wraps, as in Rust.
+pub(crate) fn arith(l: Expr, op: &'static str, r: Expr, i: Int, cut: bool) -> Expr {
+    if !cut || i.bits() > 32 || !matches!(op, "+" | "-" | "*" | "<<") {
+        return Expr::bin(l, op, r);
+    }
+    let r = if op == "<<" { r } else { uncut(r, i) };
+    fit(Expr::bin(uncut(l, i), op, r), i)
+}
+
+// Simple mode leaves an overflow, a panic in Rust's debug build, uncut; `<<` drops bits by design.
+pub(crate) fn plain_cut(op: &str) -> bool {
+    op == "<<" || !crate::mode::simple()
+}
+
+// A `u32` count or exponent where Java takes an int.
+pub(crate) fn as_int(cx: &Cx, v: Expr) -> Expr {
+    match v {
+        Expr::Cast(t, x) if t == "long" && is_java_int(&x) => *x,
+        Expr::Raw(s) if literal_text(&s).is_some_and(|n| n <= i32::MAX as i128) => {
+            Expr::raw(s.trim_end_matches(['L', 'l']).to_string())
+        }
+        v if is_java_int(&v) => v,
+        // A lambda's parameter is a boxed `Long`, which only unboxes to a long.
+        Expr::Name(_) if cx.lambda_depth > 0 => int_cast(Expr::Cast("long".into(), Box::new(v))),
+        v => int_cast(v),
+    }
+}
+
+// Calls that give an int whatever they are called on.
+fn is_java_int(e: &Expr) -> bool {
+    match e {
+        Expr::Call { recv, name, .. } => {
+            let name = name.rsplit('.').next().unwrap_or(name);
+            matches!(
+                name,
+                "bitCount" | "numberOfLeadingZeros" | "numberOfTrailingZeros" | "bitLength"
+            ) || recv.is_some() && matches!(name, "length" | "size" | "digit")
+        }
+        Expr::Binary(a, "+" | "-", b) => {
+            let int =
+                |e: &Expr| is_java_int(e) || matches!(e, Expr::Raw(s) if s.parse::<i32>().is_ok());
+            int(a) && int(b)
+        }
+        Expr::Cast(t, _) => t == "int",
+        _ => false,
+    }
+}
+
+// A `u32` result that Java's method gives as an int.
+fn u32_of_int(v: Expr) -> Expr {
+    Expr::Cast("long".into(), Box::new(v))
 }
 
 // `v & mask`, unless the operand provably already fits.
@@ -192,50 +282,15 @@ pub(super) fn num_from(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
     }
 }
 
-// Java's byte/short widen with sign extension, so unsigned sources get masked first.
 fn int_convert(a: Int, b: Int, v: Expr) -> Expr {
-    let to = b.java();
-    match a {
-        // usize stays signed for readability, like its comparisons and arithmetic.
-        Int::I8
-        | Int::I16
-        | Int::I32
-        | Int::Isize
-        | Int::I64
-        | Int::I128
-        | Int::U8
-        | Int::Usize
-        | Int::Usize64 => Expr::Cast(to.into(), Box::new(v)),
-        Int::U16 => {
-            let masked = masked(v, "0xFFFF", 16);
-            Expr::Cast(to.into(), Box::new(masked))
-        }
-        Int::U32 => {
-            if b.is_long() {
-                let widened = Expr::Cast("long".into(), Box::new(v));
-                masked(widened, "0xFFFFFFFFL", 32)
-            } else {
-                Expr::Cast(to.into(), Box::new(v))
-            }
-        }
-        Int::U64 | Int::U128 => Expr::Cast(to.into(), Box::new(v)),
-    }
+    int_as(a, b, v.clone()).unwrap_or(v)
 }
 
 fn int_to_float(a: Int, to_f32: bool, v: Expr) -> Expr {
     let ty = if to_f32 { "float" } else { "double" };
     let cls = if to_f32 { "Float" } else { "Double" };
     match a {
-        Int::U16 => {
-            let masked = masked(v, "0xFFFF", 16);
-            Expr::Cast(ty.into(), Box::new(masked))
-        }
-        Int::U32 => {
-            let widened = Expr::Cast("long".into(), Box::new(v));
-            let masked = masked(widened, "0xFFFFFFFFL", 32);
-            Expr::Cast(ty.into(), Box::new(masked))
-        }
-        Int::U64 | Int::U128 => {
+        i if i.wraps() && !never_negative(&v) => {
             // Parsing the unsigned decimal form rounds the same way as Rust's cast.
             let text = Expr::call(Expr::raw("Long"), "toUnsignedString", vec![v]);
             let parse = format!("parse{}", if to_f32 { "Float" } else { "Double" });
@@ -255,11 +310,12 @@ fn try_from_num(cx: &mut Cx, from: &Ty, ret: &Ty, v: Expr) -> Option<Expr> {
     };
     cx.needs_result = true;
     let args = format!("{}, {}", t.boxed(), e.boxed());
+    let sure = e.boxed() == "Void";
     let ok = Expr::New {
         ty: format!("Ok<{args}>"),
         args: vec![int_convert(*a, *b, v.clone())],
     };
-    let Some(cond) = range_check(*a, *b, &v) else {
+    let Some(cond) = range_check(*a, *b, &v).filter(|_| !sure) else {
         return Some(ok);
     };
     // An unsigned value can only be too large; a signed one is too small when negative.
@@ -293,7 +349,7 @@ pub(crate) fn int_bounds(i: Int) -> (i128, i128) {
         Int::U16 => (0, 65535),
         Int::U32 => (0, u32::MAX as i128),
         Int::Usize | Int::Usize64 => (0, i64::MAX as i128),
-        Int::U64 | Int::U128 => (0, u64::MAX as i128),
+        Int::U64 | Int::U128 | Int::UsizeWrap => (0, u64::MAX as i128),
     }
 }
 
@@ -313,50 +369,29 @@ fn bound_lit(n: i128) -> String {
 fn range_check(a: Int, b: Int, v: &Expr) -> Option<Expr> {
     let (slo, shi) = int_bounds(a);
     let (tlo, thi) = int_bounds(b);
-    if tlo <= slo && shi <= thi {
-        return None;
-    }
-    let unsigned_wide = matches!(a, Int::U32 | Int::Usize);
-    let unsigned_long = matches!(a, Int::U64 | Int::U128);
-    let mut conds = Vec::new();
-    if unsigned_wide || unsigned_long {
-        let cls = if unsigned_long { "Long" } else { "Integer" };
-        if tlo > 0 {
-            conds.push(Expr::bin(
-                Expr::call(
-                    Expr::raw(cls),
-                    "compareUnsigned",
-                    vec![v.clone(), Expr::raw(bound_lit(tlo))],
-                ),
-                ">=",
-                Expr::raw("0"),
-            ));
-        }
-        if thi < shi {
-            conds.push(Expr::bin(
-                Expr::call(
-                    Expr::raw(cls),
-                    "compareUnsigned",
-                    vec![v.clone(), Expr::raw(bound_lit(thi))],
-                ),
-                "<=",
-                Expr::raw("0"),
-            ));
-        }
-    } else {
-        let base = if a == Int::U16 {
-            Expr::bin(v.clone(), "&", Expr::raw("0xFFFF"))
+    // An unsigned long past `i64::MAX` is a negative number.
+    let bits = a.wraps() && a.is_long() && !never_negative(v);
+    if bits && thi < shi {
+        let thi = thi.min(i64::MAX as i128);
+        return Some(if thi == i64::MAX as i128 {
+            Expr::bin(v.clone(), ">=", Expr::raw("0"))
         } else {
-            v.clone()
-        };
-        if tlo > slo {
-            conds.push(Expr::bin(base.clone(), ">=", Expr::raw(bound_lit(tlo))));
-        }
-        if thi < shi {
-            conds.push(Expr::bin(base, "<=", Expr::raw(bound_lit(thi))));
-        }
+            let cmp = unsigned_compare(a, v.clone(), Expr::raw(bound_lit(thi)));
+            Expr::bin(cmp, "<=", Expr::raw("0"))
+        });
     }
-    conds.into_iter().reduce(|a, b| Expr::bin(a, "&&", b))
+    // Java's own type already keeps the bound (`usize` is an int here).
+    let java_max = if a.is_long() {
+        i64::MAX
+    } else {
+        i32::MAX as i64
+    } as i128;
+    let lo = (tlo > slo).then(|| Expr::bin(v.clone(), ">=", Expr::raw(bound_lit(tlo))));
+    let hi =
+        (thi < shi.min(java_max)).then(|| Expr::bin(v.clone(), "<=", Expr::raw(bound_lit(thi))));
+    lo.into_iter()
+        .chain(hi)
+        .reduce(|a, b| Expr::bin(a, "&&", b))
 }
 
 // `as` casts: truncation/extension for integers, saturation for float to integer.
@@ -380,43 +415,42 @@ pub(crate) fn num_cast(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
 }
 
 fn int_as(a: Int, b: Int, v: Expr) -> Option<Expr> {
-    if a.java() == b.java() {
-        // Same Java type: only `as u8` still has to drop the upper bits.
-        return match b {
-            Int::U8 if a != Int::U8 => Some(masked(v, "0xFF", 8)),
-            _ => None,
-        };
+    if a == b {
+        return None;
     }
-    Some(match b {
-        Int::U8 => {
-            let masked = masked(v, "0xFF", 8);
-            if a.is_long() {
-                Expr::Cast("int".into(), Box::new(masked))
+    let ((alo, ahi), (blo, bhi)) = (int_bounds(a), int_bounds(b));
+    let fits = blo <= alo && ahi <= bhi;
+    let v = match v {
+        // `count_ones() as usize`: the int it was.
+        Expr::Cast(t, x) if t == "long" && !b.is_long() && is_java_int(&x) => {
+            return Some(if fits || b.bits() >= 32 {
+                *x
             } else {
-                char_code(masked)
-            }
+                fit(*x, b)
+            });
         }
-        Int::I8 => Expr::Cast("byte".into(), Box::new(v)),
-        Int::I16 | Int::U16 => Expr::Cast(b.java().into(), Box::new(v)),
-        Int::I32 | Int::U32 | Int::Isize | Int::Usize => {
-            if a == Int::U16 {
-                char_code(masked(v, "0xFFFF", 16))
-            } else {
-                Expr::Cast("int".into(), Box::new(v))
+        v => v,
+    };
+    let v = if fits || b.bits() > 32 || b == Int::I32 {
+        v
+    } else {
+        fit(v, b)
+    };
+    Some(match (a.is_long(), b.is_long()) {
+        // `(int) (byte) x` and `x & 0xFFFFFFFFL` have the width already.
+        (true, false) if !matches!(&v, Expr::Cast(t, _) if t == "int") => int_cast(char_code(v)),
+        (false, true) if !(b == Int::U32 && !fits) => match v {
+            // `stream.count()` is a `long` already.
+            Expr::Cast(t, c)
+                if t == "int"
+                    && matches!(&*c, Expr::Call { name, args, .. } if name == "count" && args.is_empty()) =>
+            {
+                *c
             }
-        }
-        Int::I64 | Int::U64 | Int::I128 | Int::U128 | Int::Usize64 => match a {
-            Int::U16 => Expr::Cast("long".into(), Box::new(masked(v, "0xFFFF", 16))),
-            // Simple mode: no unsigned values, so a plain widening (of the uncast value).
-            Int::U32 | Int::Usize if crate::mode::simple() => match v {
-                Expr::Cast(t, inner) if t == "int" => Expr::Cast("long".into(), inner),
-                v => Expr::Cast("long".into(), Box::new(v)),
-            },
-            Int::U32 | Int::Usize => {
-                masked(Expr::Cast("long".into(), Box::new(v)), "0xFFFFFFFFL", 32)
-            }
-            _ => Expr::Cast("long".into(), Box::new(v)),
+            v => Expr::Cast("long".into(), Box::new(v)),
         },
+        (false, false) => char_code(v),
+        _ => v,
     })
 }
 
@@ -434,13 +468,7 @@ fn int_to_char(a: Int, v: Expr) -> Expr {
     if a == Int::U8 && matches!(&v, Expr::Raw(_)) {
         return Expr::Cast("char".into(), Box::new(v));
     }
-    let code = masked(v, "0xFF", 8);
-    let code = if a.is_long() {
-        Expr::Cast("int".into(), Box::new(code))
-    } else {
-        code
-    };
-    Expr::Cast("char".into(), Box::new(code))
+    Expr::Cast("char".into(), Box::new(masked(v, "0xFF", 8)))
 }
 
 // `as` from a float saturates (NaN becomes 0); Java only saturates to the signed bounds.
@@ -459,16 +487,17 @@ fn float_as(b: Int, v: Expr) -> Expr {
         Int::I32 | Int::Isize => Expr::Cast("int".into(), Box::new(v)),
         Int::I64 | Int::I128 => Expr::Cast("long".into(), Box::new(v)),
         Int::U8 => Expr::Cast("int".into(), Box::new(clamp("0.0", "255.0"))),
-        Int::U16 => Expr::Cast("short".into(), Box::new(clamp("0.0", "65535.0"))),
-        Int::I8 => Expr::Cast("byte".into(), Box::new(clamp("-128.0", "127.0"))),
-        Int::I16 => Expr::Cast("short".into(), Box::new(clamp("-32768.0", "32767.0"))),
-        Int::U32 | Int::Usize => Expr::Cast(
-            "int".into(),
-            Box::new(Expr::Cast(
-                "long".into(),
-                Box::new(clamp("0.0", "4294967295.0")),
-            )),
-        ),
+        Int::U16 => Expr::Cast("int".into(), Box::new(clamp("0.0", "65535.0"))),
+        Int::I8 => Expr::Cast("int".into(), Box::new(clamp("-128.0", "127.0"))),
+        Int::I16 => Expr::Cast("int".into(), Box::new(clamp("-32768.0", "32767.0"))),
+        Int::U32 => Expr::Cast("long".into(), Box::new(clamp("0.0", "4294967295.0"))),
+        // Java's cast stops at the largest int itself.
+        Int::Usize | Int::UsizeWrap => int_cast(Expr::call(
+            Expr::raw("Math"),
+            "max",
+            vec![Expr::raw("0.0"), v],
+        )),
+        // From 2^63 up this gives `i64::MAX`.
         Int::U64 | Int::U128 => Expr::Cast(
             "long".into(),
             Box::new(clamp("0.0", "1.8446744073709552E19")),
@@ -490,9 +519,7 @@ pub(crate) fn unsigned_arith(ty: &Ty, op: ast::ArithOp, a: Expr, b: Expr) -> Opt
     let Ty::Int(i) = ty.strip_refs() else {
         return None;
     };
-    // `usize`/`u8` are Java ints that never exceed the signed range in practice: keep `/` and `%`.
-    if !i.is_unsigned() || matches!(i, Int::Usize | Int::Usize64 | Int::U8) || crate::mode::simple()
-    {
+    if !i.wraps() {
         return None;
     }
     match op {
@@ -504,11 +531,10 @@ pub(crate) fn unsigned_arith(ty: &Ty, op: ast::ArithOp, a: Expr, b: Expr) -> Opt
 
 // Whether Display/Debug of this integer type differs from Java's signed rendering.
 pub(crate) fn unsigned_display(i: Int) -> bool {
-    // `usize` is a Java `int`, so its value is already what Rust prints.
-    matches!(i, Int::U16 | Int::U32 | Int::U64 | Int::U128) && !crate::mode::simple()
+    i.wraps()
 }
 
-// Unsigned literals above the signed range need a cast (u32) or two's-complement digits (u64).
+// A `u64` literal above the signed range needs its two's-complement digits.
 pub(crate) fn unsigned_literal(i: Int, digits: &str) -> Option<String> {
     let (radix, body) = if let Some(h) = digits.strip_prefix("0x") {
         (16, h)
@@ -521,9 +547,7 @@ pub(crate) fn unsigned_literal(i: Int, digits: &str) -> Option<String> {
     };
     let value = u128::from_str_radix(&body.replace('_', ""), radix).ok()?;
     match i {
-        // u16 lives in a Java `short`, where only 0..=32767 is a constant expression.
-        Int::U16 if value > i16::MAX as u128 => Some(format!("(short) {digits}")),
-        Int::U32 | Int::Usize if value > i32::MAX as u128 => Some(format!("(int) {digits}L")),
+        Int::Usize if value > i32::MAX as u128 => Some(format!("(int) {digits}L")),
         Int::U64 | Int::U128 if value > i64::MAX as u128 => Some(format!("{}L", value as i64)),
         _ => None,
     }
@@ -531,22 +555,32 @@ pub(crate) fn unsigned_literal(i: Int, digits: &str) -> Option<String> {
 
 // Rust formats unsigned types as such; Java's own `toString` prints them signed.
 pub(crate) fn unsigned_string(i: Int, v: Expr) -> Option<Expr> {
-    // Simple mode: unsigned values are plain Java ints and longs throughout (DESIGN §22.3).
-    if crate::mode::simple() {
+    if !unsigned_display(i) {
         return None;
     }
-    match i {
-        Int::U16 => {
-            let masked = Expr::bin(v, "&", Expr::raw("0xFFFF"));
-            Some(Expr::call(Expr::raw("String"), "valueOf", vec![masked]))
+    Some(if never_negative(&v) {
+        Expr::call(Expr::raw("String"), "valueOf", vec![v])
+    } else {
+        Expr::call(Expr::raw("Long"), "toUnsignedString", vec![v])
+    })
+}
+
+// A `u64` whose top bit is clear reads the same signed.
+fn never_negative(v: &Expr) -> bool {
+    let small = |e: &Expr| literal_value(e).is_some_and(|n| 0 <= n && n <= i64::MAX as i128);
+    match v {
+        Expr::Binary(_, "&", m) => small(m),
+        Expr::Binary(_, ">>>", n) => literal_value(n).is_some_and(|n| 0 < n && n < 64),
+        Expr::Binary(a, "%" | "/", b) => never_negative(a) && small(b),
+        Expr::Call { name, args, .. } => {
+            let name = name.rsplit('.').next().unwrap_or(name);
+            name == "remainderUnsigned" && args.get(1).is_some_and(small)
+                || name == "divideUnsigned"
+                    && args
+                        .get(1)
+                        .is_some_and(|b| small(b) && literal_value(b) > Some(1))
         }
-        Int::U32 => Some(Expr::call(
-            Expr::raw("Integer"),
-            "toUnsignedString",
-            vec![v],
-        )),
-        Int::U64 | Int::U128 => Some(Expr::call(Expr::raw("Long"), "toUnsignedString", vec![v])),
-        _ => None,
+        v => small(v),
     }
 }
 
@@ -559,12 +593,7 @@ pub(crate) fn compare_expr(ty: &Ty, a: Expr, b: Expr) -> Option<Expr> {
             "compare",
             vec![signum(a), signum(b)],
         )),
-        // `usize` stays signed like its Display, so `i < v.len()` reads naturally.
-        Ty::Int(i)
-            if i.is_unsigned()
-                && !matches!(i, Int::U8 | Int::Usize | Int::Usize64)
-                && !crate::mode::simple() =>
-        {
+        Ty::Int(i) if i.wraps() && !(never_negative(&a) && never_negative(&b)) => {
             Some(unsigned_compare(*i, a, b))
         }
         _ => None,
@@ -603,19 +632,10 @@ fn is_compare_class(s: &str) -> bool {
 }
 
 fn unsigned_compare(i: Int, a: Expr, b: Expr) -> Expr {
-    if crate::mode::simple() {
-        let cls = if i.is_long() { "Long" } else { "Integer" };
-        return Expr::call(Expr::raw(cls), "compare", vec![a, b]);
-    }
-    match i {
-        Int::U16 => Expr::call(
-            Expr::raw("Integer"),
-            "compare",
-            vec![masked(a, "0xFFFF", 16), masked(b, "0xFFFF", 16)],
-        ),
-        Int::U32 | Int::Usize => Expr::call(Expr::raw("Integer"), "compareUnsigned", vec![a, b]),
-        _ => Expr::call(Expr::raw("Long"), "compareUnsigned", vec![a, b]),
-    }
+    let cls = if i.is_long() { "Long" } else { "Integer" };
+    let bits = i.wraps() && !(never_negative(&a) && never_negative(&b));
+    let f = if bits { "compareUnsigned" } else { "compare" };
+    Expr::call(Expr::raw(cls), f, vec![a, b])
 }
 
 // ---- integers --------------------------------------------------------------------------------
@@ -634,6 +654,15 @@ pub(super) fn lower_int_method(
     if i == Int::Usize64 {
         let b0 = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
         return match name {
+            "checked_add_signed" => {
+                let recv = simple(cx, recv, &Ty::Int(i), line, out);
+                let sum = Expr::bin(recv, "+", simple(cx, b0, &Ty::Int(i), line, out));
+                Some(conditional(
+                    Expr::bin(sum.clone(), ">=", Expr::raw("0")),
+                    opt_of(sum),
+                    opt_empty(opt_inner(ret).as_ref()),
+                ))
+            }
             "checked_sub" => Some(conditional(
                 Expr::bin(recv.clone(), ">=", b0.clone()),
                 opt_of(Expr::bin(recv, "-", b0)),
@@ -649,12 +678,36 @@ pub(super) fn lower_int_method(
     }
     let long = i.is_long();
     let unsigned = i.is_unsigned();
+    let mut args = args;
+    // `pow`, shifts and rotations take a `u32`, which Java wants as an int.
+    if ["pow", "shl", "shr", "rotate_left", "rotate_right"]
+        .iter()
+        .any(|n| name.ends_with(n))
+        && let Some(n) = args.first_mut()
+    {
+        *n = as_int(cx, n.clone());
+    }
     let b0 = args.first().cloned().unwrap_or_else(|| Expr::raw("0"));
     let b1 = args.get(1).cloned().unwrap_or_else(|| Expr::raw("0"));
     let math = |f: &str, a: Vec<Expr>| Expr::call(Expr::raw("Math"), f, a);
-    let bits =
-        |f: &str, a: Vec<Expr>| Expr::call(Expr::raw(if long { "Long" } else { "Integer" }), f, a);
     let width = bit_width(i);
+    // Java's bit methods work on 32 or 64 bits; a `u32` is the low half of a long.
+    let half = i == Int::U32;
+    let bits = |f: &str, a: Vec<Expr>| {
+        Expr::call(
+            Expr::raw(if long || width == 64 {
+                "Long"
+            } else {
+                "Integer"
+            }),
+            f,
+            a,
+        )
+    };
+    let count = |v: Expr| match ret.strip_refs() {
+        Ty::Int(r) if r.is_long() => u32_of_int(v),
+        _ => v,
+    };
     match name {
         "abs" => {
             if unsigned {
@@ -692,18 +745,18 @@ pub(super) fn lower_int_method(
             _ => narrow(big_pow(cx, recv, b0, i.is_long()), i),
         }),
         "checked_pow" => {
-            let width = if matches!(i, Int::I8 | Int::U8) {
-                8
-            } else if matches!(i, Int::I16 | Int::U16) {
-                16
-            } else if i.is_long() {
-                64
-            } else {
-                32
-            };
+            let width = storage_bits(i);
             let bits = if i.is_unsigned() { width } else { width - 1 };
             let r = big_pow(cx, recv.clone(), b0.clone(), i.is_long());
-            let big = Expr::call(Expr::raw("BigInteger"), "valueOf", vec![recv]);
+            let big = if i.wraps() && !never_negative(&recv) {
+                let text = Expr::call(Expr::raw("Long"), "toUnsignedString", vec![recv]);
+                Expr::New {
+                    ty: "BigInteger".into(),
+                    args: vec![text],
+                }
+            } else {
+                Expr::call(Expr::raw("BigInteger"), "valueOf", vec![recv])
+            };
             let pow = Expr::call(big, "pow", vec![b0]);
             let in_bits = Expr::bin(
                 Expr::call(pow.clone(), "bitLength", vec![]),
@@ -727,11 +780,7 @@ pub(super) fn lower_int_method(
         }
         "min" | "max" => Some(min_max(cx, recv, b0, i, name == "max", line, out)),
         "is_multiple_of" => {
-            let rem = if matches!(i, Int::U32 | Int::U64 | Int::U128) {
-                unsigned_div_rem(i, recv.clone(), b0.clone(), true)
-            } else {
-                Expr::bin(recv.clone(), "%", b0.clone())
-            };
+            let rem = unsigned_div_rem(i, recv.clone(), b0.clone(), true);
             let test = Expr::bin(rem, "==", Expr::raw("0"));
             let nonzero_lit = matches!(&b0, Expr::Raw(t) if t.parse::<u64>().is_ok_and(|v| v != 0));
             Some(if nonzero_lit {
@@ -747,13 +796,17 @@ pub(super) fn lower_int_method(
         }
         "clamp" => Some(clamp(cx, recv, b0, b1, i, line, out)),
         "rem_euclid" => Some(if unsigned {
-            let rem = unsigned_div_rem(i, recv, b0, true);
-            narrow(rem, i)
+            unsigned_div_rem(i, recv, b0, true)
+        } else if literal_int(&b0).is_some_and(|n| n > 0) {
+            math("floorMod", vec![recv, b0])
         } else {
-            narrow(math("floorMod", vec![recv, math("abs", vec![b0])]), i)
+            // Wrong only for a divisor of `MIN`, which has no `Math.abs`.
+            math("floorMod", vec![recv, math("abs", vec![b0])])
         }),
         "div_euclid" => Some(if unsigned {
-            narrow(unsigned_div_rem(i, recv, b0, false), i)
+            unsigned_div_rem(i, recv, b0, false)
+        } else if literal_int(&b0).is_some_and(|n| n > 0) {
+            math("floorDiv", vec![recv, b0])
         } else {
             // Rust rounds by the remainder, so a negative divisor differs from `Math.floorDiv`.
             let (a, b) = (
@@ -761,12 +814,9 @@ pub(super) fn lower_int_method(
                 simple(cx, b0, &Ty::Int(i), line, out),
             );
             let (ar, br) = (render(&a), render(&b));
-            narrow(
-                Expr::raw(format!(
-                    "(({ar} - Math.floorMod({ar}, Math.abs({br}))) / {br})"
-                )),
-                i,
-            )
+            Expr::raw(format!(
+                "({ar} % {br} < 0 ? ({br} > 0 ? {ar} / {br} - 1 : {ar} / {br} + 1) : {ar} / {br})"
+            ))
         }),
         "div_ceil" => Some(narrow(
             Expr::bin(
@@ -776,25 +826,26 @@ pub(super) fn lower_int_method(
             ),
             i,
         )),
-        "count_ones" => Some(bits("bitCount", vec![mask_width(i, recv)])),
-        "count_zeros" => Some(Expr::bin(
+        "count_ones" => Some(count(bits("bitCount", vec![mask_width(i, recv)]))),
+        "count_zeros" => Some(count(Expr::bin(
             Expr::raw(width.to_string()),
             "-",
             bits("bitCount", vec![mask_width(i, recv)]),
-        )),
+        ))),
         "leading_zeros" => {
             let zeros = bits("numberOfLeadingZeros", vec![mask_width(i, recv)]);
-            Some(if width == 32 || width == 64 {
+            Some(count(if !half && (width == 32 || width == 64) {
                 zeros
             } else {
-                Expr::bin(zeros, "-", Expr::raw((32 - width).to_string()))
-            })
+                let spare = if half { 32 } else { 32 - width };
+                Expr::bin(zeros, "-", Expr::raw(spare.to_string()))
+            }))
         }
-        "ilog2" => Some(Expr::bin(
-            Expr::raw((if width == 64 { 63 } else { 31 }).to_string()),
+        "ilog2" => Some(count(Expr::bin(
+            Expr::raw((if long || width == 64 { 63 } else { 31 }).to_string()),
             "-",
             bits("numberOfLeadingZeros", vec![mask_width(i, recv)]),
-        )),
+        ))),
         // Digit count, exact where `Math.log10` rounds up just below a power of ten.
         "ilog10" => {
             let text = if i.is_unsigned() && width == 64 {
@@ -802,33 +853,44 @@ pub(super) fn lower_int_method(
             } else {
                 Expr::call(Expr::raw("String"), "valueOf", vec![recv])
             };
-            Some(Expr::bin(
+            Some(count(Expr::bin(
                 Expr::call(text, "length", vec![]),
                 "-",
                 Expr::raw("1"),
-            ))
+            )))
         }
         "trailing_zeros" => {
             let zeros = bits("numberOfTrailingZeros", vec![mask_width(i, recv)]);
-            Some(if width == 32 || width == 64 {
+            Some(count(if !half && (width == 32 || width == 64) {
                 zeros
             } else {
                 math("min", vec![zeros, Expr::raw(width.to_string())])
-            })
+            }))
         }
         "swap_bytes" => Some(match width {
-            8 => narrow(recv, i),
-            16 => Expr::call(
-                Expr::raw("Short"),
-                "reverseBytes",
-                vec![Expr::Cast("short".into(), Box::new(recv))],
-            ),
+            8 => recv,
+            16 => {
+                let v = Expr::Cast("short".into(), Box::new(recv));
+                let swapped = Expr::call(Expr::raw("Short"), "reverseBytes", vec![v]);
+                match i {
+                    Int::I16 => int_cast(swapped),
+                    _ => narrow(swapped, i),
+                }
+            }
+            _ if half => Expr::bin(bits("reverseBytes", vec![recv]), ">>>", Expr::raw("32")),
             _ => bits("reverseBytes", vec![recv]),
         }),
         "reverse_bits" => Some(narrow(
             match width {
                 8 => Expr::bin(bits("reverse", vec![recv]), ">>>", Expr::raw("24")),
                 16 => Expr::bin(bits("reverse", vec![recv]), ">>>", Expr::raw("16")),
+                _ if half => {
+                    return Some(Expr::bin(
+                        bits("reverse", vec![recv]),
+                        ">>>",
+                        Expr::raw("32"),
+                    ));
+                }
                 _ => bits("reverse", vec![recv]),
             },
             i,
@@ -917,6 +979,13 @@ pub(super) fn lower_int_method(
                 .unwrap_or_else(|| Expr::call(Expr::raw("String"), "valueOf", vec![recv])),
         ),
         "clone" | "to_owned" => Some(recv),
+        "abs_diff" if i.bits() <= 32 || matches!(i, Int::Usize | Int::Usize64) => {
+            let recv = match i {
+                Int::I32 => Expr::Cast("long".into(), Box::new(recv)),
+                _ => recv,
+            };
+            Some(math("abs", vec![Expr::bin(recv, "-", b0)]))
+        }
         "abs_diff" => {
             let (a, b) = (
                 simple(cx, recv, &Ty::Int(i), line, out),
@@ -936,15 +1005,16 @@ pub(super) fn lower_int_method(
                 Box::new(Expr::bin(a.clone(), "-", b.clone())),
                 Box::new(Expr::bin(b, "-", a)),
             );
-            // abs_diff returns the same-width unsigned type, which is `short` only at 16 bits.
-            Some(if matches!(i, Int::I16 | Int::U16) {
-                Expr::Cast("short".into(), Box::new(diff))
-            } else {
-                diff
-            })
+            Some(diff)
         }
         // `|x|` always fits the unsigned type: Java's `Math.abs(MIN)` is MIN, i.e. 2^(n-1) unsigned.
-        "unsigned_abs" => Some(Expr::call(Expr::raw("Math"), "abs", vec![recv])),
+        "unsigned_abs" => Some(math(
+            "abs",
+            vec![match i {
+                Int::I32 => Expr::Cast("long".into(), Box::new(recv)),
+                _ => recv,
+            }],
+        )),
         // `(wrapped, overflowed)`: the wrapping result, and whether the checked one is None.
         "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
             let op = &name["overflowing_".len()..];
@@ -959,6 +1029,31 @@ pub(super) fn lower_int_method(
                 Expr::raw("Map"),
                 "entry",
                 vec![wrapped, Expr::call(checked, "isEmpty", vec![])],
+            ))
+        }
+        "wrapping_add_signed" => Some(arith(recv, "+", b0, i, true)),
+        "checked_add_signed" | "saturating_add_signed"
+            if i.bits() <= 32 || matches!(i, Int::Usize) =>
+        {
+            let recv = simple(cx, recv, &Ty::Int(i), line, out);
+            let b0 = simple(cx, b0, &Ty::Int(i), line, out);
+            let sum = Expr::bin(recv, "+", b0);
+            let (zero, max) = (Expr::raw("0"), Expr::raw(int_max(i)));
+            if name == "saturating_add_signed" {
+                let low = math("max", vec![sum, zero]);
+                return Some(match i {
+                    Int::Usize => low,
+                    _ => math("min", vec![low, max]),
+                });
+            }
+            let mut ok = Expr::bin(sum.clone(), ">=", zero);
+            if i != Int::Usize {
+                ok = Expr::bin(ok, "&&", Expr::bin(sum.clone(), "<=", max));
+            }
+            Some(conditional(
+                ok,
+                opt_of(sum),
+                opt_empty(opt_inner(ret).as_ref()),
             ))
         }
         // Only the variants these helpers implement; anything else is reported, not guessed.
@@ -996,7 +1091,7 @@ fn storage_bits(i: Int) -> u32 {
     match i {
         Int::I8 | Int::U8 => 8,
         Int::I16 | Int::U16 => 16,
-        Int::I32 | Int::U32 | Int::Isize | Int::Usize => 32,
+        Int::I32 | Int::U32 | Int::Isize | Int::Usize | Int::UsizeWrap => 32,
         _ => 64,
     }
 }
@@ -1111,6 +1206,8 @@ fn int_family(
     let opt_u32 = Ty::Int(Int::U32);
     let ternary = |c: String, y: String, n: String| Expr::raw(format!("({c} ? {y} : {n})"));
     let some = |e: String| format!("Optional.of({e})");
+    // These helpers count in ints; a Rust count is a `u32`.
+    let some_count = |e: String| format!("Optional.of((long) {e})");
     let local = |cx: &mut Cx, out: &mut Vec<Stmt>, e: String| {
         let r = cx.fresh("r");
         push_raw(out, line, format!("BigInteger {r} = {e};"));
@@ -1126,7 +1223,11 @@ fn int_family(
             let v = val(&a, signed);
             let log = format!("int_ilog({v}, {base})");
             return Some(if name.starts_with("checked_") {
-                ternary(format!("{v}.signum() <= 0"), empty(&opt_u32), some(log))
+                ternary(
+                    format!("{v}.signum() <= 0"),
+                    empty(&opt_u32),
+                    some_count(log),
+                )
             } else {
                 Expr::raw(log)
             });
@@ -1185,7 +1286,11 @@ fn int_family(
             } else {
                 format!("Long.numberOfTrailingZeros({a})")
             };
-            return Some(ternary(format!("{a} == 0"), empty(&opt_u32), some(at)));
+            return Some(ternary(
+                format!("{a} == 0"),
+                empty(&opt_u32),
+                some_count(format!("({at})")),
+            ));
         }
         "isolate_highest_one" => {
             let top = format!(
@@ -1388,7 +1493,11 @@ pub(super) fn from_bytes(cx: &mut Cx, key: &str, bytes: Expr) -> Option<Expr> {
         }
         "f32" => {
             let bits = from_bytes(cx, &format!("u32::{name}"), bytes)?;
-            return Some(Expr::call(Expr::raw("Float"), "intBitsToFloat", vec![bits]));
+            return Some(Expr::call(
+                Expr::raw("Float"),
+                "intBitsToFloat",
+                vec![int_cast(bits)],
+            ));
         }
         _ => {}
     }
@@ -1416,28 +1525,20 @@ pub(super) fn from_bytes(cx: &mut Cx, key: &str, bytes: Expr) -> Option<Expr> {
 fn mask_width(i: Int, v: Expr) -> Expr {
     match i {
         Int::I8 => masked(v, "0xFF", 8),
-        Int::I16 | Int::U16 => masked(v, "0xFFFF", 16),
+        Int::I16 => masked(v, "0xFFFF", 16),
         _ => v,
     }
 }
 
 fn mask_for(i: Int) -> &'static str {
     match i {
-        Int::I8 => "0xFF",
-        Int::I16 | Int::U16 => "0xFFFF",
-        _ => "",
+        Int::I8 | Int::U8 => "0xFF",
+        _ => "0xFFFF",
     }
 }
 
 fn compare_int(a: Expr, b: Expr, i: Int) -> Expr {
-    if i.is_unsigned() && !matches!(i, Int::U8 | Int::Usize64) {
-        return unsigned_compare(i, a, b);
-    }
-    Expr::call(
-        Expr::raw(if i.is_long() { "Long" } else { "Integer" }),
-        "compare",
-        vec![a, b],
-    )
+    unsigned_compare(i, a, b)
 }
 
 pub(super) fn min_max(
@@ -1449,7 +1550,7 @@ pub(super) fn min_max(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if i.is_unsigned() && !matches!(i, Int::U8 | Int::Usize64) && !crate::mode::simple() {
+    if i.wraps() && !(never_negative(&a) && never_negative(&b)) {
         let (a, b) = (
             simple(cx, a, &Ty::Int(i), line, out),
             simple(cx, b, &Ty::Int(i), line, out),
@@ -1481,7 +1582,7 @@ fn clamp(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if i.is_unsigned() && !matches!(i, Int::U8) {
+    if i.wraps() {
         let (lo, hi) = (
             simple(cx, lo, &Ty::Int(i), line, out),
             simple(cx, hi, &Ty::Int(i), line, out),
@@ -1516,34 +1617,26 @@ fn clamp(
     narrow(math("max", vec![lo, math("min", vec![hi, recv])]), i)
 }
 
-// `/` and `%` for unsigned types, where the Java value is the same bit pattern.
+// `/` and `%` for unsigned types: a `u64` is its bit pattern in a Java long.
 fn unsigned_div_rem(i: Int, a: Expr, b: Expr, rem: bool) -> Expr {
-    match i {
-        Int::U32 | Int::Usize => Expr::call(
-            Expr::raw("Integer"),
-            if rem {
-                "remainderUnsigned"
-            } else {
-                "divideUnsigned"
-            },
-            vec![a, b],
-        ),
-        Int::U64 | Int::U128 => Expr::call(
-            Expr::raw("Long"),
-            if rem {
-                "remainderUnsigned"
-            } else {
-                "divideUnsigned"
-            },
-            vec![a, b],
-        ),
-        // u8 values are plain Java ints in 0..255, so they need no reinterpretation.
-        Int::U8 => Expr::bin(a, if rem { "%" } else { "/" }, b),
-        _ => {
-            let (a, b) = (masked(a, "0xFFFF", 16), masked(b, "0xFFFF", 16));
-            Expr::bin(a, if rem { "%" } else { "/" }, b)
-        }
+    if !i.wraps() || never_negative(&a) && never_negative(&b) {
+        return Expr::bin(a, if rem { "%" } else { "/" }, b);
     }
+    // `n % 8` is `n & 7`, `n / 8` is `n >>> 3`, whatever the top bit.
+    if let Some(d) = literal_value(&b).filter(|d| *d > 0 && *d & (*d - 1) == 0 && i.is_long()) {
+        return if rem {
+            Expr::bin(a, "&", Expr::raw(format!("{}L", d - 1)))
+        } else {
+            Expr::bin(a, ">>>", Expr::raw(d.trailing_zeros().to_string()))
+        };
+    }
+    let f = if rem {
+        "remainderUnsigned"
+    } else {
+        "divideUnsigned"
+    };
+    let v = Expr::call(Expr::raw("Long"), f, vec![a, b]);
+    if i.is_long() { v } else { int_cast(v) }
 }
 
 // Rotation is defined on the type's own width; Java's rotates use the Java width.
@@ -1557,16 +1650,31 @@ fn rotate(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    if width == 32 || width == 64 {
-        let cls = if i.is_long() { "Long" } else { "Integer" };
-        return Expr::call(
-            Expr::raw(cls),
-            if left { "rotateLeft" } else { "rotateRight" },
-            vec![recv, b],
-        );
+    if i != Int::U32 && (width == 32 || width == 64) {
+        let cls = if width == 64 { "Long" } else { "Integer" };
+        let f = if left { "rotateLeft" } else { "rotateRight" };
+        return Expr::call(Expr::raw(cls), f, vec![recv, b]);
     }
     let v = simple(cx, recv, &Ty::Int(i), line, out);
-    let k = simple(cx, b, &Ty::Int(Int::U32), line, out);
+    let k = simple(cx, b, &Ty::Int(Int::I32), line, out);
+    // `h.rotate_left(5)`: `(h << 5 | h >>> 27) & 0xFFFFFFFFL`.
+    if i.is_unsigned() {
+        let (k, rest) = match literal_int(&k) {
+            Some(n) if 0 <= n && n < width as i128 => (
+                Expr::raw(n.to_string()),
+                Expr::raw((width as i128 - n).to_string()),
+            ),
+            _ => {
+                let k = Expr::bin(k, "&", Expr::raw((width - 1).to_string()));
+                (k.clone(), Expr::bin(Expr::raw(width.to_string()), "-", k))
+            }
+        };
+        let (l, r) = if left { (k, rest) } else { (rest, k) };
+        return fit(
+            Expr::bin(Expr::bin(v.clone(), "<<", l), "|", Expr::bin(v, ">>>", r)),
+            i,
+        );
+    }
     let mask = mask_for(i);
     let shift = width - 1;
     let vr = render(&v);
@@ -1618,53 +1726,71 @@ pub(super) fn checked_int(
         );
         Expr::name(n)
     };
-    // Unsigned values are signed Java numbers; widen them without sign extension.
-    let wide = |e: Expr| unsigned_wide(i, e);
+    // Up to 32 bits the exact result fits Java's type, so it only needs a range test.
+    let small = |op: &'static str| {
+        let l = match i {
+            // `65535 * 65535` is past an int.
+            Int::U16 | Int::Usize if op == "*" => Expr::Cast("long".into(), Box::new(recv.clone())),
+            Int::Usize if op == "+" => Expr::Cast("long".into(), Box::new(recv.clone())),
+            _ => recv.clone(),
+        };
+        let v = Expr::bin(l, op, b0.clone());
+        let max = Expr::raw(int_max(i));
+        let ok = match i {
+            _ if op == "-" => Expr::bin(recv.clone(), ">=", b0.clone()),
+            // The product may pass `i64::MAX`, but not 64 bits.
+            Int::U32 if op == "*" => {
+                let cmp = Expr::call(Expr::raw("Long"), "compareUnsigned", vec![v.clone(), max]);
+                Expr::bin(cmp, "<=", Expr::raw("0"))
+            }
+            _ => Expr::bin(v.clone(), "<=", max),
+        };
+        let v = if matches!(i, Int::U16 | Int::Usize) && op != "-" {
+            Expr::bin(recv.clone(), op, b0.clone())
+        } else {
+            v
+        };
+        conditional(ok, opt_of(v), empty.clone())
+    };
+    let signed = |op: &'static str| {
+        let (lo, hi) = int_bounds(i);
+        range_checked(
+            recv.clone(),
+            b0.clone(),
+            op,
+            lo as i64,
+            hi as i64,
+            inner.as_ref(),
+        )
+    };
     match name {
+        "checked_add" | "checked_sub" | "checked_mul"
+            if matches!(i, Int::U8 | Int::U16 | Int::U32 | Int::Usize) =>
+        {
+            small(match name {
+                "checked_add" => "+",
+                "checked_sub" => "-",
+                _ => "*",
+            })
+        }
+        "checked_add" | "checked_sub" | "checked_mul" if matches!(i, Int::I8 | Int::I16) => {
+            signed(match name {
+                "checked_add" => "+",
+                "checked_sub" => "-",
+                _ => "*",
+            })
+        }
         "checked_add" => match i {
-            Int::U8 => conditional(
-                Expr::bin(
-                    Expr::bin(recv.clone(), "+", b0.clone()),
-                    "<=",
-                    Expr::raw("255"),
-                ),
-                yes(Expr::bin(recv, "+", b0)),
-                empty,
-            ),
-            Int::U16 => conditional(
-                Expr::bin(
-                    Expr::bin(wide(recv.clone()), "+", wide(b0.clone())),
-                    "<=",
-                    Expr::raw("65535L"),
-                ),
-                yes(Expr::bin(recv, "+", b0)),
-                empty,
-            ),
-            Int::U32 | Int::Usize => conditional(
-                Expr::bin(
-                    Expr::bin(wide(recv.clone()), "+", wide(b0.clone())),
-                    "<=",
-                    Expr::raw("4294967295L"),
-                ),
-                yes(Expr::bin(recv, "+", b0)),
-                empty,
-            ),
             // Unsigned overflow wraps the sum below either operand.
-            Int::U64 | Int::U128 => conditional(
+            _ if i.wraps() => conditional(
                 Expr::bin(
-                    Expr::call(
-                        Expr::raw("Long"),
-                        "compareUnsigned",
-                        vec![Expr::bin(recv.clone(), "+", b0.clone()), recv.clone()],
-                    ),
+                    unsigned_compare(i, Expr::bin(recv.clone(), "+", b0.clone()), recv.clone()),
                     ">=",
                     Expr::raw("0"),
                 ),
                 yes(Expr::bin(recv, "+", b0)),
                 empty,
             ),
-            Int::I8 => range_checked(recv, b0, i, "+", -128, 127, inner.as_ref()),
-            Int::I16 => range_checked(recv, b0, i, "+", -32768, 32767, inner.as_ref()),
             _ => try_opt(
                 cx,
                 out,
@@ -1673,7 +1799,7 @@ pub(super) fn checked_int(
             ),
         },
         "checked_sub" => match i {
-            Int::U8 | Int::U16 | Int::U32 | Int::Usize => conditional(
+            _ if i.wraps() => conditional(
                 Expr::bin(
                     unsigned_compare(i, recv.clone(), b0.clone()),
                     ">=",
@@ -1682,21 +1808,6 @@ pub(super) fn checked_int(
                 yes(Expr::bin(recv, "-", b0)),
                 empty,
             ),
-            Int::U64 | Int::U128 => conditional(
-                Expr::bin(
-                    Expr::call(
-                        Expr::raw("Long"),
-                        "compareUnsigned",
-                        vec![recv.clone(), b0.clone()],
-                    ),
-                    ">=",
-                    Expr::raw("0"),
-                ),
-                yes(Expr::bin(recv, "-", b0)),
-                empty,
-            ),
-            Int::I8 => range_checked(recv, b0, i, "-", -128, 127, inner.as_ref()),
-            Int::I16 => range_checked(recv, b0, i, "-", -32768, 32767, inner.as_ref()),
             _ => try_opt(
                 cx,
                 out,
@@ -1705,41 +1816,8 @@ pub(super) fn checked_int(
             ),
         },
         "checked_mul" => match i {
-            Int::U8 => conditional(
-                Expr::bin(
-                    Expr::bin(recv.clone(), "*", b0.clone()),
-                    "<=",
-                    Expr::raw("255"),
-                ),
-                yes(Expr::bin(recv, "*", b0)),
-                empty,
-            ),
-            Int::U16 => conditional(
-                Expr::bin(
-                    Expr::bin(wide(recv.clone()), "*", wide(b0.clone())),
-                    "<=",
-                    Expr::raw("65535L"),
-                ),
-                yes(Expr::Cast(
-                    "int".into(),
-                    Box::new(Expr::bin(wide(recv), "*", wide(b0))),
-                )),
-                empty,
-            ),
-            Int::U32 | Int::Usize => conditional(
-                Expr::bin(
-                    Expr::bin(wide(recv.clone()), "*", wide(b0.clone())),
-                    "<=",
-                    Expr::raw("4294967295L"),
-                ),
-                yes(Expr::Cast(
-                    "int".into(),
-                    Box::new(Expr::bin(wide(recv), "*", wide(b0))),
-                )),
-                empty,
-            ),
             // The unsigned product fits when its high 64 bits are zero.
-            Int::U64 | Int::U128 => conditional(
+            _ if i.wraps() => conditional(
                 Expr::bin(
                     Expr::call(
                         Expr::raw("Math"),
@@ -1752,8 +1830,6 @@ pub(super) fn checked_int(
                 yes(Expr::bin(recv, "*", b0)),
                 empty,
             ),
-            Int::I8 => range_checked(recv, b0, i, "*", -128, 127, inner.as_ref()),
-            Int::I16 => range_checked(recv, b0, i, "*", -32768, 32767, inner.as_ref()),
             _ => try_opt(
                 cx,
                 out,
@@ -1761,7 +1837,7 @@ pub(super) fn checked_int(
                 "ArithmeticException",
             ),
         },
-        "checked_div" => {
+        "checked_div" | "checked_rem" => {
             let minv = int_min(i);
             let cond = if uint {
                 Expr::bin(b0.clone(), "!=", Expr::raw("0"))
@@ -1779,20 +1855,8 @@ pub(super) fn checked_int(
                     ),
                 )
             };
-            let value = if uint {
-                unsigned_div_rem(i, recv, b0, false)
-            } else {
-                Expr::bin(recv, "/", b0)
-            };
+            let value = unsigned_div_rem(i, recv, b0, name == "checked_rem");
             conditional(cond, yes(value), empty)
-        }
-        "checked_rem" => {
-            let value = if uint {
-                unsigned_div_rem(i, recv, b0.clone(), true)
-            } else {
-                Expr::bin(recv, "%", b0.clone())
-            };
-            conditional(Expr::bin(b0, "!=", Expr::raw("0")), yes(value), empty)
         }
         "checked_neg" => {
             let minv = int_min(i);
@@ -1818,16 +1882,6 @@ fn int_cast(v: Expr) -> Expr {
     Expr::Cast("int".into(), Box::new(v))
 }
 
-// Widening of an unsigned 32-bit value to long without sign extension.
-fn unsigned_wide(i: Int, e: Expr) -> Expr {
-    let mask = match i {
-        Int::U32 | Int::Usize => "0xFFFFFFFFL",
-        Int::U16 => "0xFFFFL",
-        _ => return Expr::Cast("long".into(), Box::new(e)),
-    };
-    Expr::bin(Expr::Cast("long".into(), Box::new(e)), "&", Expr::raw(mask))
-}
-
 pub(super) fn conditional(cond: Expr, a: Expr, b: Expr) -> Expr {
     Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b))
 }
@@ -1835,7 +1889,6 @@ pub(super) fn conditional(cond: Expr, a: Expr, b: Expr) -> Expr {
 pub(super) fn range_checked(
     recv: Expr,
     b: Expr,
-    i: Int,
     op: &'static str,
     lo: i64,
     hi: i64,
@@ -1849,7 +1902,7 @@ pub(super) fn range_checked(
     );
     Expr::Ternary(
         Box::new(cond),
-        Box::new(opt_of(narrow(val, i))),
+        Box::new(opt_of(val)),
         Box::new(Expr::raw("Optional.empty()")),
     )
 }
@@ -1865,151 +1918,55 @@ pub(super) fn int_min(i: Int) -> &'static str {
 
 pub(super) fn saturating_int(recv: Expr, b: Expr, i: Int, name: &str) -> Expr {
     let math = |f: &str, a: Vec<Expr>| Expr::call(Expr::raw("Math"), f, a);
-    match name {
-        "saturating_add" => match i {
-            Int::U8 => narrow(
-                math("min", vec![Expr::bin(recv, "+", b), Expr::raw("255")]),
-                i,
-            ),
-            Int::U16 => narrow(
-                math(
-                    "min",
-                    vec![
-                        Expr::bin(unsigned_wide(i, recv), "+", unsigned_wide(i, b)),
-                        Expr::raw("65535L"),
-                    ],
-                ),
-                i,
-            ),
-            Int::U32 | Int::Usize => narrow(
-                int_cast(math(
-                    "min",
-                    vec![
-                        Expr::bin(unsigned_wide(i, recv), "+", unsigned_wide(i, b)),
-                        Expr::raw("4294967295L"),
-                    ],
-                )),
-                i,
-            ),
-            Int::I8 | Int::I16 => narrow(
-                math("min", vec![Expr::raw(int_max(i)), Expr::bin(recv, "+", b)]),
-                i,
-            ),
-            Int::I32 => narrow(
-                math(
-                    "clamp",
-                    vec![
-                        Expr::bin(Expr::Cast("long".into(), Box::new(recv)), "+", b),
-                        Expr::raw("Integer.MIN_VALUE"),
-                        Expr::raw("Integer.MAX_VALUE"),
-                    ],
-                ),
-                i,
-            ),
-            _ => saturating_wide(recv, b, i, "add"),
-        },
-        "saturating_sub" => match i {
-            Int::U8 | Int::U16 | Int::U32 | Int::Usize => {
-                if matches!(i, Int::U32 | Int::Usize) {
-                    int_cast(conditional(
-                        Expr::bin(
-                            unsigned_compare(i, recv.clone(), b.clone()),
-                            ">=",
-                            Expr::raw("0"),
-                        ),
-                        Expr::bin(recv, "-", b),
-                        Expr::raw("0"),
-                    ))
-                } else if i == Int::U16 {
-                    // A u16 is a signed Java `short`: compare the unsigned values.
-                    narrow(
-                        math(
-                            "max",
-                            vec![
-                                Expr::bin(unsigned_wide(i, recv), "-", unsigned_wide(i, b)),
-                                Expr::raw("0L"),
-                            ],
-                        ),
-                        i,
-                    )
-                } else {
-                    narrow(
-                        math("max", vec![Expr::bin(recv, "-", b), Expr::raw("0")]),
-                        i,
-                    )
-                }
-            }
-            Int::I8 | Int::I16 => narrow(
-                math("max", vec![Expr::raw(int_min(i)), Expr::bin(recv, "-", b)]),
-                i,
-            ),
-            Int::I32 => narrow(
-                int_cast(math(
-                    "max",
-                    vec![
-                        Expr::bin(Expr::Cast("long".into(), Box::new(recv)), "-", b),
-                        Expr::raw("Integer.MIN_VALUE"),
-                    ],
-                )),
-                i,
-            ),
-            _ => saturating_wide(recv, b, i, "sub"),
-        },
-        "saturating_mul" => match i {
-            Int::U8 => narrow(
-                math("min", vec![Expr::bin(recv, "*", b), Expr::raw("255")]),
-                i,
-            ),
-            Int::U16 => narrow(
-                math(
-                    "min",
-                    vec![
-                        Expr::bin(unsigned_wide(i, recv), "*", unsigned_wide(i, b)),
-                        Expr::raw("65535L"),
-                    ],
-                ),
-                i,
-            ),
-            Int::U32 | Int::Usize => narrow(
-                int_cast(math(
-                    "min",
-                    vec![
-                        Expr::bin(unsigned_wide(i, recv), "*", unsigned_wide(i, b)),
-                        Expr::raw("4294967295L"),
-                    ],
-                )),
-                i,
-            ),
-            Int::I32 => narrow(
-                math(
-                    "clamp",
-                    vec![
-                        Expr::bin(Expr::Cast("long".into(), Box::new(recv)), "*", b),
-                        Expr::raw("Integer.MIN_VALUE"),
-                        Expr::raw("Integer.MAX_VALUE"),
-                    ],
-                ),
-                i,
-            ),
-            _ => saturating_wide(recv, b, i, "mul"),
-        },
-        "saturating_abs" => {
-            let m = int_min(i);
+    let long = |v: Expr| Expr::Cast("long".into(), Box::new(v));
+    let (min, max) = (Expr::raw(int_min(i)), Expr::raw(int_max(i)));
+    let op = match name {
+        "saturating_add" => "+",
+        "saturating_sub" => "-",
+        "saturating_mul" => "*",
+        _ => {
+            let v = if name == "saturating_abs" {
+                math("abs", vec![recv.clone()])
+            } else {
+                Expr::Unary("-", Box::new(recv.clone()))
+            };
+            return conditional(Expr::bin(recv, "==", min), max, v);
+        }
+    };
+    match i {
+        Int::U8 | Int::U16 | Int::U32 if op == "-" => {
+            math("max", vec![Expr::bin(recv, op, b), Expr::raw("0")])
+        }
+        // The product may pass `i64::MAX`, but not 64 bits.
+        Int::U32 if op == "*" => {
+            let v = Expr::bin(recv, op, b);
+            let cmp = Expr::call(
+                Expr::raw("Long"),
+                "compareUnsigned",
+                vec![v.clone(), max.clone()],
+            );
+            conditional(Expr::bin(cmp, "<=", Expr::raw("0")), v, max)
+        }
+        Int::U16 if op == "*" => int_cast(math("min", vec![Expr::bin(long(recv), op, b), max])),
+        Int::U8 | Int::U16 | Int::U32 => math("min", vec![Expr::bin(recv, op, b), max]),
+        Int::I8 | Int::I16 => math("clamp", vec![Expr::bin(recv, op, b), min, max]),
+        Int::I32 | Int::Isize => math("clamp", vec![Expr::bin(long(recv), op, b), min, max]),
+        Int::Usize if op == "-" => math("max", vec![Expr::bin(recv, op, b), Expr::raw("0")]),
+        Int::UsizeWrap if op == "+" => {
+            let v = Expr::bin(recv.clone(), op, b);
+            let over = unsigned_compare(i, v.clone(), recv);
+            conditional(Expr::bin(over, "<", Expr::raw("0")), max, v)
+        }
+        Int::UsizeWrap if op == "-" => {
+            let more = unsigned_compare(i, recv.clone(), b.clone());
             conditional(
-                Expr::bin(recv.clone(), "==", Expr::raw(m)),
-                narrow(Expr::raw(int_max(i)), i),
-                narrow(math("abs", vec![recv]), i),
+                Expr::bin(more, ">", Expr::raw("0")),
+                Expr::bin(recv, op, b),
+                Expr::raw("0"),
             )
         }
-        "saturating_neg" => {
-            let m = int_min(i);
-            conditional(
-                Expr::bin(recv.clone(), "==", Expr::raw(m)),
-                narrow(Expr::raw(int_max(i)), i),
-                narrow(Expr::Unary("-", Box::new(recv)), i),
-            )
-        }
-        _ => Expr::bin(recv, "*", b),
+        Int::Usize => int_cast(math("min", vec![Expr::bin(long(recv), op, b), max])),
+        _ => saturating_wide(recv, b, i, &name["saturating_".len()..]),
     }
 }
 
@@ -2021,26 +1978,23 @@ pub(super) fn int_max(i: Int) -> &'static str {
         Int::I64 | Int::I128 | Int::Usize64 => "Long.MAX_VALUE",
         Int::U8 => "255",
         Int::U16 => "65535",
-        Int::U32 | Int::Usize => "4294967295L",
+        Int::U32 => "4294967295L",
+        Int::Usize => "Integer.MAX_VALUE",
         Int::U64 | Int::U128 => "-1L",
+        Int::UsizeWrap => "-1",
     }
 }
 
 pub(super) fn wrapping_int(recv: Expr, b: Expr, i: Int, name: &str) -> Expr {
-    let wrap = |v: Expr| -> Expr {
-        if matches!(i, Int::U8) {
-            Expr::bin(v, "&", Expr::raw("0xFF"))
-        } else {
-            narrow(v, i)
-        }
-    };
     match name {
-        "wrapping_add" => wrap(Expr::bin(recv, "+", b)),
-        "wrapping_sub" => wrap(Expr::bin(recv, "-", b)),
-        "wrapping_mul" => wrap(Expr::bin(recv, "*", b)),
-        "wrapping_div" => narrow(Expr::bin(recv, "/", b), i),
-        "wrapping_rem" => narrow(Expr::bin(recv, "%", b), i),
-        "wrapping_neg" => narrow(Expr::Unary("-", Box::new(recv)), i),
+        "wrapping_add" => arith(recv, "+", b, i, true),
+        "wrapping_sub" => arith(recv, "-", b, i, true),
+        "wrapping_mul" => arith(recv, "*", b, i, true),
+        // Only `MIN / -1` leaves the range.
+        "wrapping_div" if i.is_unsigned() => unsigned_div_rem(i, recv, b, false),
+        "wrapping_div" => fit(Expr::bin(recv, "/", b), i),
+        "wrapping_rem" => unsigned_div_rem(i, recv, b, true),
+        "wrapping_neg" => fit(Expr::Unary("-", Box::new(recv)), i),
         // Rust masks the amount to the type's width; Java masks to 31 / 63.
         "wrapping_shl" | "wrapping_shr" => {
             let width = storage_bits(i);
@@ -2048,21 +2002,13 @@ pub(super) fn wrapping_int(recv: Expr, b: Expr, i: Int, name: &str) -> Expr {
                 Some(n) if n >= 0 && n < width as i128 => b,
                 _ => Expr::bin(b, "&", Expr::raw((width - 1).to_string())),
             };
-            if name == "wrapping_shl" {
-                wrap(Expr::bin(recv, "<<", b))
-            } else if i.is_unsigned() {
-                // A `u16` is a sign-extended Java short: shift its unsigned value.
-                let v = if matches!(i, Int::U16) {
-                    Expr::bin(recv, "&", Expr::raw("0xFFFF"))
-                } else {
-                    recv
-                };
-                narrow(Expr::bin(v, ">>>", b), i)
-            } else {
-                narrow(Expr::bin(recv, ">>", b), i)
+            match name {
+                "wrapping_shl" => arith(recv, "<<", b, i, true),
+                _ if i.is_unsigned() => Expr::bin(recv, ">>>", b),
+                _ => Expr::bin(recv, ">>", b),
             }
         }
-        "wrapping_abs" => narrow(Expr::call(Expr::raw("Math"), "abs", vec![recv]), i),
+        "wrapping_abs" => fit(Expr::call(Expr::raw("Math"), "abs", vec![recv]), i),
         _ => recv,
     }
 }
@@ -2188,15 +2134,12 @@ pub(super) fn lower_float_method(
             );
             super::super::expr::tuple_expr(cx, ret, vec![s, c])
         }
-        "to_bits" => Expr::call(
-            Expr::raw(cls),
-            if f32 {
-                "floatToRawIntBits"
-            } else {
-                "doubleToRawLongBits"
-            },
-            vec![recv],
+        // The sign bit makes Java's int negative, where Rust has a large `u32`.
+        "to_bits" if f32 => fit(
+            Expr::call(Expr::raw(cls), "floatToRawIntBits", vec![recv]),
+            Int::U32,
         ),
+        "to_bits" => Expr::call(Expr::raw(cls), "doubleToRawLongBits", vec![recv]),
         "to_be_bytes" | "to_le_bytes" | "to_ne_bytes" => {
             let bits = Expr::call(
                 Expr::raw(cls),
@@ -2346,15 +2289,11 @@ fn fold_pow(a: i128, e: u32, i: Int) -> String {
     for _ in 0..e {
         r = r.wrapping_mul(a as u128);
     }
-    // The bits of the Java representation: `u8` is a 0..=255 int, the rest are two's complement.
-    let width = match i {
-        Int::I8 | Int::U8 => 8,
-        Int::I16 | Int::U16 => 16,
-        _ if i.is_long() => 64,
-        _ => 32,
-    };
+    // Java holds the value itself, except for a `u64`, which is two's complement.
+    let width = storage_bits(i);
     let bits = (r & ((1u128 << width) - 1)) as i128;
-    let v = if i != Int::U8 && bits >= 1i128 << (width - 1) {
+    let own = i.is_unsigned() && width <= 32 && i != Int::Usize;
+    let v = if !own && bits >= 1i128 << (width - 1) {
         bits - (1i128 << width)
     } else {
         bits
@@ -2377,19 +2316,9 @@ fn big_pow(cx: &mut Cx, a: Expr, e: Expr, long: bool) -> Expr {
     )
 }
 
-// 64-bit saturation from the wrapped result's overflow bits (`isize` is a Java int: 32-bit rules).
+// 64-bit saturation from the wrapped result's overflow bits.
 fn saturating_wide(a: Expr, b: Expr, i: Int, op: &str) -> Expr {
     let (sa, sb) = (render(&a), render(&b));
-    if i == Int::Isize {
-        let sym = match op {
-            "add" => "+",
-            "sub" => "-",
-            _ => "*",
-        };
-        return Expr::raw(format!(
-            "(int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, (long) {sa} {sym} {sb}))"
-        ));
-    }
     let text = match (op, i.is_unsigned()) {
         ("add", false) => format!(
             "(({sa} ^ ({sa} + {sb})) & ({sb} ^ ({sa} + {sb}))) < 0 ? ({sa} < 0 ? Long.MIN_VALUE : Long.MAX_VALUE) : {sa} + {sb}"

@@ -277,7 +277,7 @@ fn lower_tuple_literal_let(
             continue;
         };
         let ty = cx.pat_ty(p);
-        let v = expr::lower_expr_as(cx, e, &ty, out);
+        let v = expr::lower_expr(cx, e, out);
         let v = if matches!(ty.strip_refs(), Ty::Option(_)) {
             expr::unwitness_empty(v)
         } else {
@@ -415,7 +415,7 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
     }
     if l.initializer().is_some_and(|i| !is_control_flow(&i)) && cx.binding_is_builder(ip) {
         let line = cx.line(l.syntax());
-        let init = expr::lower_expr_as(cx, &l.initializer().unwrap(), &ty, out);
+        let init = expr::lower_expr(cx, &l.initializer().unwrap(), out);
         let name = cx.declare(&rust_name);
         if let Some(local) = cx.sema.to_def(ip) {
             cx.builders.insert(local);
@@ -483,7 +483,7 @@ pub fn lower_let(cx: &mut Cx, l: &ast::LetStmt, out: &mut Vec<Stmt>) {
             };
             cx.try_let = Some((target.syntax().clone(), rust_name.clone()));
             // The initializer is lowered before declaring so `let x = x + 1` sees the old `x`.
-            let e = expr::lower_expr_as(cx, &init, &ty, out);
+            let e = expr::lower_expr(cx, &init, out);
             cx.try_let = None;
             if let Some(java) = cx.try_let_declared.take()
                 && matches!(&e, Expr::Name(n) if *n == java)
@@ -546,7 +546,7 @@ fn lower_cell_let(
     let raw_elem = elem.split('<').next().unwrap_or(&elem).to_string();
     match l.initializer() {
         Some(init) if !is_control_flow(&init) => {
-            let e = expr::lower_expr_as(cx, &init, ty, out);
+            let e = expr::lower_expr(cx, &init, out);
             let name = cx.declare(rust_name);
             cx.mark_cell(ip);
             let init = if raw_elem == elem {
@@ -838,7 +838,7 @@ pub(super) fn slot_source(
     let ensure = match fill {
         Some("or_insert") => {
             let Some(v) = arg else { return None };
-            let v = expr::lower_expr_as(cx, &v, inner, out);
+            let v = expr::lower_expr(cx, &v, out);
             Some(Expr::call(map.clone(), "putIfAbsent", vec![key.clone(), v]))
         }
         Some("or_default") => {
@@ -1326,7 +1326,7 @@ fn lower_value_to_dest(
                         }
                     } else {
                         let ret = cx.ret_ty.clone().unwrap();
-                        let v = expr::lower_expr_as(cx, e, &ret, out);
+                        let v = expr::lower_expr(cx, e, out);
                         // A lambda's return type comes from its returns; a bare empty is Object.
                         let v = match (&v, ret.strip_refs()) {
                             (Expr::Raw(s), Ty::Option(t))

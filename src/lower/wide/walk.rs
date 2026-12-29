@@ -44,10 +44,10 @@ pub struct Walk<'a, 'db> {
     assocs: HashMap<(String, String), Ty>,
 }
 
-const PLACES: u16 = solve::PLACE | solve::BOXED;
+const PLACES: u32 = solve::PLACE | solve::BOXED;
 
 // Below this an `int` holds the value, and its sum with another one.
-const LARGE: u128 = 1 << 30;
+pub const LARGE: u128 = 1 << 30;
 
 const FORMATS: &[&str] = &[
     "println",
@@ -62,6 +62,10 @@ const FORMATS: &[&str] = &[
     "todo",
     "unimplemented",
     "unreachable",
+];
+
+const OPERATORS: &[&str] = &[
+    "add", "sub", "mul", "div", "rem", "neg", "not", "bitand", "bitor", "bitxor", "shl", "shr",
 ];
 
 pub fn analyze<'db>(sema: &Semantics<'db, RootDatabase>, units: &[Unit]) -> Wide<'db> {
@@ -173,14 +177,20 @@ impl<'db> Walk<'_, 'db> {
         if let Ty::Slot(s) = t.strip_refs() {
             self.slots.mark(*s, solve::PLACE);
         }
-        if self.is_cell(rust) {
-            self.pin(&t);
-        }
         t
     }
 
-    // A number inside a `Cell`, `Mutex`, atomic, ..: Java's own classes hold it as an `int`.
-    fn is_cell(&self, t: &Type<'db>) -> bool {
+    fn is_guard(&self, t: &Type<'db>) -> bool {
+        let Some(adt) = t.strip_references().as_adt() else {
+            return false;
+        };
+        let name = adt.name(self.db).as_str().to_string();
+        !is_local(self.db, adt.module(self.db))
+            && (name.ends_with("Guard") || matches!(name.as_str(), "Ref" | "RefMut"))
+    }
+
+    // A `Cell`, `Mutex`, atomic, ..: in Java the value itself.
+    pub fn is_cell(&self, t: &Type<'db>) -> bool {
         let t = t.strip_references();
         let Some(adt) = t.as_adt() else { return false };
         if is_local(self.db, adt.module(self.db)) {
@@ -192,29 +202,16 @@ impl<'db> Walk<'_, 'db> {
                 .type_arguments()
                 .next()
                 .is_some_and(|inner| self.is_cell(&inner)),
-            "Cell" | "RefCell" | "Mutex" | "RwLock" | "OnceCell" | "Weak" | "Wrapping" | "Ref"
-            | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => t
-                .type_arguments()
-                .next()
-                .is_some_and(|i| is_word(self.convert(&i).strip_refs()) || self.is_cell(&i)),
+            "Cell" | "RefCell" | "Mutex" | "RwLock" => true,
             n => n.starts_with("Atomic"),
         }
     }
 
     pub fn shape_of(&mut self, e: &ast::Expr) -> Ty {
-        let t = self.shape(&self.raw(e));
-        if has_slots(&t)
-            && self
-                .sema
-                .type_of_expr(e)
-                .is_some_and(|i| self.is_cell(&i.original))
-        {
-            self.pin(&t);
-        }
-        t
+        self.shape(&self.raw(e))
     }
 
-    pub fn mark(&mut self, t: &Ty, marks: u16) {
+    pub fn mark(&mut self, t: &Ty, marks: u32) {
         for s in slots_of(t) {
             self.slots.mark(s, marks);
         }
@@ -346,8 +343,8 @@ impl<'db> Walk<'_, 'db> {
             Some(Err(name))
                 if !matches!(
                     name.as_str(),
-                    "next" | "next_back" | "from" | "index" | "index_mut"
-                ) =>
+                    "next" | "next_back" | "from" | "index" | "index_mut" | "default" | "from_str"
+                ) && !OPERATORS.contains(&name.trim_end_matches("_assign")) =>
             {
                 all.iter().for_each(|t| self.pin(t))
             }
@@ -416,16 +413,24 @@ impl<'db> Walk<'_, 'db> {
             _ => return Ty::Unit,
         };
         let t = self.place(&rust);
-        // A trait's const is read through whichever type stands for `Self`.
-        let shared = match assoc.map(|a| a.container(self.db)) {
-            Some(AssocItemContainer::Trait(_)) => true,
-            Some(AssocItemContainer::Impl(i)) => i.trait_(self.db).is_some(),
-            None => false,
-        };
-        if shared {
-            self.pin(&t);
-        }
         self.items.insert(def, t.clone());
+        // A trait's const is read through whichever type stands for `Self`: one Java type for all.
+        if let (ModuleDef::Const(c), Some(AssocItemContainer::Impl(i))) =
+            (def, assoc.map(|a| a.container(self.db)))
+            && let Some(tr) = i.trait_(self.db)
+        {
+            let decl = tr.items(self.db).into_iter().find_map(|x| match x {
+                AssocItem::Const(d) if d.name(self.db) == c.name(self.db) => Some(d),
+                _ => None,
+            });
+            match decl {
+                Some(d) if is_local(self.db, tr.module(self.db)) => {
+                    let whole = self.item(ModuleDef::Const(d));
+                    self.same(&whole, &t);
+                }
+                _ => self.pin(&t),
+            }
+        }
         t
     }
 
@@ -660,6 +665,18 @@ impl<'db> Walk<'_, 'db> {
                 }
             }
             ast::Pat::MacroPat(_) => self.lose_pat(p),
+            // `usize::MAX => ..`
+            ast::Pat::PathPat(q) => {
+                let def = q.path().and_then(|p| self.sema.resolve_path(&p));
+                if let Some(PathResolution::Def(def @ ModuleDef::Const(_))) = def {
+                    let own = def.module(self.db).is_some_and(|m| is_local(self.db, m));
+                    match (own.then(|| self.item(def)), t.strip_refs()) {
+                        (Some(Ty::Slot(c)), Ty::Slot(s)) => self.slots.named.push((*s, c)),
+                        (None, _) => self.mark(&t, solve::MARKER),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -777,6 +794,159 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
+    // Whether `usize::MAX` at `e` is computed with or shown, not just compared or stored.
+    fn computes_with(&self, e: &ast::Expr) -> bool {
+        let mut at = e.syntax().parent();
+        while let Some(p) = at.clone().and_then(ast::Expr::cast) {
+            let same = match &p {
+                ast::Expr::ParenExpr(_) | ast::Expr::RefExpr(_) => true,
+                ast::Expr::PrefixExpr(x) => x.op_kind() == Some(ast::UnaryOp::Deref),
+                _ => false,
+            };
+            if !same {
+                break;
+            }
+            at = p.syntax().parent();
+        }
+        let Some(mut at) = at else { return false };
+        if ast::ArgList::can_cast(at.kind()) {
+            match at.parent() {
+                Some(p) => at = p,
+                None => return false,
+            }
+        }
+        match ast::Expr::cast(at) {
+            Some(ast::Expr::CastExpr(_) | ast::Expr::PrefixExpr(_)) => true,
+            Some(ast::Expr::BinExpr(b)) => matches!(
+                b.op_kind(),
+                Some(ast::BinaryOp::ArithOp(_) | ast::BinaryOp::Assignment { op: Some(_) })
+            ),
+            Some(ast::Expr::MethodCallExpr(m)) => {
+                let number =
+                    (m.receiver()).is_some_and(|r| matches!(self.raw(&r).strip_refs(), Ty::Int(_)));
+                // These work the same on Java's own maximum.
+                let name = m
+                    .name_ref()
+                    .map(|n| n.text().to_string())
+                    .unwrap_or_default();
+                number
+                    && !name.starts_with("saturating_")
+                    && !matches!(
+                        name.as_str(),
+                        "min"
+                            | "max"
+                            | "clamp"
+                            | "cmp"
+                            | "partial_cmp"
+                            | "eq"
+                            | "ne"
+                            | "lt"
+                            | "le"
+                            | "gt"
+                            | "ge"
+                            | "clone"
+                            | "to_owned"
+                            | "into"
+                            | "borrow"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    // The numbers a `{}` or `{:?}` shows, with those in the fields of the program's own types.
+    fn printed(&mut self, t: &Ty, rust: &ra_ap_hir::Type<'db>, seen: &mut Vec<Adt>) {
+        self.mark(t, solve::READ);
+        let rust = rust.strip_references();
+        let inner: Vec<_> = rust.type_arguments().collect();
+        for x in inner {
+            self.printed(&Ty::Unit, &x, seen);
+        }
+        let Some(Adt::Struct(s)) = rust.as_adt() else {
+            return;
+        };
+        let own = is_local(self.db, s.module(self.db));
+        if own && !seen.contains(&Adt::Struct(s)) {
+            seen.push(Adt::Struct(s));
+            for f in s.fields(self.db) {
+                let ft = self.field(f);
+                self.printed(&ft, &f.ty(self.db), seen);
+            }
+        }
+    }
+
+    // A `u64` that may have its top bit set: not `h % n`, `h >> 1` or `h & 0xFF`.
+    fn fills_u64(&self, t: &Ty, e: &ast::Expr) -> bool {
+        use ast::ArithOp::*;
+        matches!(t, Ty::Int(Int::U64))
+            && match strip(e) {
+                ast::Expr::BinExpr(b) => !matches!(
+                    b.op_kind(),
+                    Some(ast::BinaryOp::ArithOp(Rem | Shr | BitAnd | Div))
+                ),
+                _ => true,
+            }
+    }
+
+    // A signed number that may be below zero, as far as its source shows.
+    fn maybe_negative(&self, e: &ast::Expr, depth: u32) -> bool {
+        use ast::ArithOp::*;
+        let or = |x: Option<ast::Expr>| x.is_some_and(|x| self.maybe_negative(&x, depth));
+        match strip(e) {
+            ast::Expr::Literal(_) => false,
+            // `v.len() as i32`
+            ast::Expr::CastExpr(c) => c.expr().is_some_and(|i| match self.raw(&i).strip_refs() {
+                Ty::Int(t) => !t.is_unsigned() && self.maybe_negative(&i, depth),
+                Ty::F32 | Ty::F64 => true,
+                _ => false,
+            }),
+            ast::Expr::MethodCallExpr(m) => {
+                let name = m
+                    .name_ref()
+                    .map(|n| n.text().to_string())
+                    .unwrap_or_default();
+                match name.as_str() {
+                    "min" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "clone" => true,
+                    "signum" | "wrapping_neg" => true,
+                    _ => false,
+                }
+            }
+            ast::Expr::CallExpr(_) | ast::Expr::TryExpr(_) | ast::Expr::MacroExpr(_) => false,
+            ast::Expr::BinExpr(b) => match b.op_kind() {
+                Some(ast::BinaryOp::ArithOp(Sub)) => true,
+                Some(ast::BinaryOp::ArithOp(Add | Mul | BitOr | BitXor)) => {
+                    or(b.lhs()) || or(b.rhs())
+                }
+                Some(ast::BinaryOp::ArithOp(BitAnd)) => or(b.lhs()) && or(b.rhs()),
+                _ => or(b.lhs()),
+            },
+            ast::Expr::PathExpr(p) => {
+                let Some(PathResolution::Local(l)) =
+                    p.path().and_then(|p| self.sema.resolve_path(&p))
+                else {
+                    return false;
+                };
+                let Some(ip) = l.primary_source(self.db).into_ident_pat() else {
+                    return true;
+                };
+                match ip.syntax().parent() {
+                    Some(n) if ast::LetStmt::can_cast(n.kind()) => {
+                        let init = ast::LetStmt::cast(n).and_then(|l| l.initializer());
+                        ip.mut_token().is_some()
+                            || depth > 0 && init.is_none_or(|i| self.maybe_negative(&i, depth - 1))
+                    }
+                    // `for i in 0..n`
+                    Some(n) if let Some(f) = ast::ForExpr::cast(n.clone()) => {
+                        !matches!(f.iterable(), Some(ast::Expr::RangeExpr(r))
+                            if r.start().is_some_and(|s| !self.maybe_negative(&s, depth)))
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
     // `usize::MAX`, `x as usize` from 64 bits, a parsed number: as wide as the place wants it.
     fn is_elastic(&self, e: &ast::Expr) -> bool {
         match e {
@@ -813,12 +983,17 @@ impl<'db> Walk<'_, 'db> {
 
     // `from`, the type of `e`, lands in a place of type `to`.
     pub fn flow(&mut self, e: &ast::Expr, from: &Ty, to: &Ty, boxed: bool) {
-        let shared = from.is_mut_reference() && to.is_mut_reference();
+        // A cell or its guard is one Java array, whatever name it goes by.
+        let held = self.sema.type_of_expr(e);
+        let shared = from.is_mut_reference() && to.is_mut_reference()
+            || held.is_some_and(|t| self.is_cell(&t.original) || self.is_guard(&t.original));
         match (from.strip_refs(), to.strip_refs()) {
             (Ty::Slot(a), Ty::Slot(b)) if shared || self.is_elastic(e) => self.slots.union(*a, *b),
             (Ty::Slot(a), Ty::Slot(b)) => {
-                if self.most(e).is_some_and(|v| v >= LARGE) {
-                    self.slots.mark(*b, solve::GROWS);
+                match self.most(e) {
+                    Some(v) if v > i32::MAX as u128 => self.slots.mark(*b, solve::LONG),
+                    Some(v) if v >= LARGE => self.slots.mark(*b, solve::GROWS),
+                    _ => {}
                 }
                 self.link(*a, *b, Link::Into);
                 self.slots.casts.push(Cast {
@@ -893,6 +1068,9 @@ impl<'db> Walk<'_, 'db> {
 
     pub fn expr(&mut self, e: &ast::Expr) -> Ty {
         let t = self.typed(e);
+        if has_slots(&t) && self.computes_with(e) {
+            self.mark(&t, solve::READ);
+        }
         self.note(e, t)
     }
 
@@ -900,8 +1078,10 @@ impl<'db> Walk<'_, 'db> {
         match e {
             ast::Expr::Literal(_) => {
                 let t = self.shape_of(e);
-                if self.most(e).is_some_and(|v| v > i32::MAX as u128) {
-                    self.mark(&t, solve::LONG);
+                match self.most(e) {
+                    Some(v) if v > i64::MAX as u128 => self.mark(&t, solve::LONG | solve::BITS),
+                    Some(v) if v > i32::MAX as u128 => self.mark(&t, solve::LONG),
+                    _ => {}
                 }
                 t
             }
@@ -941,7 +1121,7 @@ impl<'db> Walk<'_, 'db> {
                     (Some(ast::UnaryOp::Deref), t) => t.clone(),
                     (Some(op), Ty::Slot(s)) => {
                         let bits = if op == ast::UnaryOp::Not {
-                            solve::BITS
+                            solve::BITS | solve::SOURCE
                         } else {
                             0
                         };
@@ -1338,7 +1518,16 @@ impl<'db> Walk<'_, 'db> {
             Some(PathResolution::Def(def @ (ModuleDef::Const(_) | ModuleDef::Static(_)))) => {
                 match def.module(self.db) {
                     Some(m) if is_local(self.db, m) => self.item(def),
-                    _ => self.shape_of(e),
+                    _ => {
+                        let t = self.shape_of(e);
+                        let text = e.syntax().text().to_string();
+                        if text.ends_with("usize::MAX") {
+                            self.mark(&t, solve::MAXED);
+                        } else if text.ends_with("isize::MAX") || text.ends_with("isize::MIN") {
+                            self.mark(&t, solve::EDGE);
+                        }
+                        t
+                    }
                 }
             }
             Some(PathResolution::Def(ModuleDef::Function(f))) => {
@@ -1458,17 +1647,39 @@ impl<'db> Walk<'_, 'db> {
         let from = self.expr(&inner);
         let to = self.shape_of(e);
         match (from.strip_refs(), &to) {
-            (Ty::Slot(a), Ty::Slot(b)) => self.link(*a, *b, Link::Keep),
+            (Ty::Slot(a), Ty::Slot(b)) => {
+                self.link(*a, *b, Link::Keep);
+                let signed =
+                    |w: &Self, e: &ast::Expr| matches!(w.raw(e).strip_refs(), Ty::Int(Int::Isize));
+                if signed(self, &inner) && !signed(self, e) && self.maybe_negative(&inner, 3) {
+                    self.slots.mark(*b, solve::BITS);
+                }
+            }
             // The low bits of a product are the same either way.
             (Ty::Slot(a), Ty::Int(i)) if !i.is_long() && only_low_bits(&inner) => {
                 self.slots.mark(*a, solve::LOOSE)
             }
+            (Ty::Int(i), Ty::Slot(b)) if !i.is_unsigned() && self.maybe_negative(&inner, 3) => {
+                let long = if i.is_long() {
+                    solve::PARSED | solve::SOURCE
+                } else {
+                    0
+                };
+                self.slots.mark(*b, solve::BITS | long);
+                if i.is_long() {
+                    self.slots.elastic.insert(*b);
+                }
+            }
             (from, Ty::Slot(b)) if self.is_elastic(e) => {
                 // Java has a `long` already: only an index needs the cast.
                 let large = self.most(&inner).is_none_or(|v| v >= LARGE);
-                let long = matches!(from, Ty::Int(_)) && large;
-                let grows = if long { solve::SOURCE } else { 0 };
-                self.slots.mark(*b, solve::PARSED | grows);
+                let long = !matches!(from, Ty::Slot(_)) && large;
+                let mut marks = if long { solve::SOURCE } else { 0 };
+                // Past `i64::MAX`: a hash, or a negative `i128`.
+                if long && (matches!(from, Ty::Big(_)) || self.fills_u64(from, &inner)) {
+                    marks |= solve::BITS;
+                }
+                self.slots.mark(*b, solve::PARSED | marks);
                 self.slots.elastic.insert(*b);
             }
             _ => {}
@@ -1537,6 +1748,14 @@ impl<'db> Walk<'_, 'db> {
             ast::BinaryOp::CmpOp(_) => {
                 let (lt, rt) = (self.expr(&l), self.expr(&r));
                 self.compared(&l, &lt, &r, &rt);
+                if let (Ty::Slot(a), Ty::Slot(b)) = (lt.strip_refs(), rt.strip_refs()) {
+                    if self.is_constant(&r) {
+                        self.slots.named.push((*a, *b));
+                    }
+                    if self.is_constant(&l) {
+                        self.slots.named.push((*b, *a));
+                    }
+                }
                 Ty::Bool
             }
             ast::BinaryOp::Assignment { op } => {
@@ -1558,7 +1777,7 @@ impl<'db> Walk<'_, 'db> {
                         self.same(&lt, &rt);
                         self.same(&lt, &shape);
                     }
-                    // An operator of the program's own: its signature is all `int`.
+                    _ if let Some(f) = self.own_operator(b) => return self.call_own(e, f, &[l, r]),
                     _ => {
                         if let Ty::Slot(_) = lt.strip_refs() {
                             let to = Ty::Slot(self.slots.add(solve::INT));
@@ -1576,16 +1795,38 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
+    fn is_constant(&self, e: &ast::Expr) -> bool {
+        let ast::Expr::PathExpr(p) = strip(e) else {
+            return false;
+        };
+        let def = p.path().and_then(|p| self.sema.resolve_path(&p));
+        matches!(def, Some(PathResolution::Def(ModuleDef::Const(_))))
+    }
+
+    fn own_operator(&self, b: &ast::BinExpr) -> Option<Function> {
+        let f = self.sema.resolve_bin_expr(b)?;
+        is_local(self.db, f.module(self.db)).then_some(f)
+    }
+
     pub fn compared(&mut self, l: &ast::Expr, lt: &Ty, r: &ast::Expr, rt: &Ty) {
         match (lt.strip_refs(), rt.strip_refs()) {
             (Ty::Slot(a), Ty::Slot(b)) => {
                 // `d == usize::MAX`: the same maximum as `d` starts with.
-                if self.is_elastic(l) || self.is_elastic(r) {
+                let fixed = |w: &Self, e: &ast::Expr| {
+                    matches!(strip(e), ast::Expr::PathExpr(_)) && w.is_elastic(e)
+                };
+                if fixed(self, l) || fixed(self, r) {
                     self.slots.union(*a, *b);
                 }
+                self.slots.pairs.extend([(*a, *b), (*b, *a)]);
                 // `cells.len() == rows * cols`: a length as well.
                 for (one, other) in [(*a, *b), (*b, *a)] {
-                    if self.slots.has(one, solve::LENGTH) && !self.slots.has(other, PLACES) {
+                    // `(x as usize) < v.len()` compares the `long` as it is.
+                    let cast = if other == *a { l } else { r };
+                    let cast =
+                        matches!(strip(cast), ast::Expr::CastExpr(_)) && self.is_elastic(cast);
+                    if self.slots.has(one, solve::LENGTH) && !self.slots.has(other, PLACES) && !cast
+                    {
                         self.slots.mark(other, solve::LOOSE);
                     }
                 }
@@ -1668,6 +1909,9 @@ impl<'db> Walk<'_, 'db> {
         if length && self.most(e).is_none() {
             self.slots.mark(o, solve::LENGTH);
         }
+        if self.most(e).is_some_and(|v| v > i32::MAX as u128) {
+            self.slots.mark(o, solve::LONG);
+        }
         self.slots.ops.push(Op {
             node: e.syntax().clone(),
             result: o,
@@ -1708,10 +1952,24 @@ impl<'db> Walk<'_, 'db> {
             _ => false,
         };
         let Some(op) = op else {
+            // `best = x`: it started as `usize::MAX` for "none yet".
+            let fresh = !r
+                .syntax()
+                .text()
+                .to_string()
+                .contains(&l.syntax().text().to_string());
+            if fresh && !self.is_constant(r) {
+                self.mark(&t, solve::MARKER);
+            }
             return self.into(r, &t, !plain);
         };
         let Ty::Slot(s) = t.strip_refs() else {
             // `money += n` calls the program's own operator.
+            let whole = l.syntax().parent().and_then(ast::BinExpr::cast);
+            if let Some((f, e)) = whole.and_then(|b| Some((self.own_operator(&b)?, b))) {
+                self.call_own(&ast::Expr::BinExpr(e), f, &[l.clone(), r.clone()]);
+                return;
+            }
             return match t.strip_refs() {
                 Ty::Adt { .. } => self.lose(r),
                 _ => {
@@ -2047,28 +2305,44 @@ impl<'db> Walk<'_, 'db> {
         let Some(fa) = crate::lower::fmt::find_format_args(self.sema, mc) else {
             return;
         };
-        let (counts, captured) = crate::lower::fmt::counts_of(&fa);
+        let (counts, captured, values) = crate::lower::fmt::counts_of(&fa);
+        // Messages of a panic go to stderr.
+        let shown = matches!(
+            macro_name(mc).as_str(),
+            "print" | "println" | "format" | "write" | "writeln" | "format_args"
+        );
         for (i, a) in fa.args().enumerate() {
             match a.expr() {
                 Some(e) if counts.contains(&i) => self.index(&e),
-                e => self.each([e]),
+                Some(e) => {
+                    let t = self.expr(&e);
+                    if shown && let Some(rust) = self.sema.type_of_expr(&e) {
+                        self.printed(&t, &rust.original, &mut Vec::new());
+                    }
+                }
+                None => {}
             }
         }
         let mut found = HashMap::new();
-        if !captured.is_empty()
+        if !(captured.is_empty() && values.is_empty())
             && let Some(scope) = self.sema.scope(fa.syntax())
         {
             scope.process_all_names(&mut |name, def| {
                 if let ScopeDef::Local(l) = def
-                    && captured.iter().any(|c| *c == name.as_str())
+                    && captured.iter().chain(&values).any(|c| *c == name.as_str())
                 {
                     found.entry(name.as_str().to_string()).or_insert(l);
                 }
             });
         }
-        for l in found.into_values() {
+        for (name, l) in found {
             let t = self.local(l);
-            self.mark(&t, solve::INDEX);
+            if captured.contains(&name) {
+                self.mark(&t, solve::INDEX);
+            }
+            if shown && values.contains(&name) {
+                self.printed(&t, &l.ty(self.db), &mut Vec::new());
+            }
         }
     }
 
@@ -2078,6 +2352,7 @@ impl<'db> Walk<'_, 'db> {
         let slots = std::mem::take(&mut self.slots);
         let s = slots.solve();
         let width = |slot: u32| match (s.is_long(slot), s.is_bits(slot)) {
+            (false, _) if s.is_wrapped(slot) => Width::Wrapped,
             (false, _) => Width::Int,
             (true, false) => Width::Long,
             (true, true) => Width::Bits,

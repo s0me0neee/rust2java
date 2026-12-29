@@ -1,0 +1,105 @@
+wrapping_add: 0 1 2 7 100 32768 65535 1 2 3 8 101 32769 0 2 3 4 9 102 32770 1 7 8 9 14 107 32775 6 100 101 102 107 200 32868 99 32768 32769 32770 32775 32868 0 32767 65535 0 1 6 99 32767 65534
+saturating_add: 0 1 2 7 100 32768 65535 1 2 3 8 101 32769 65535 2 3 4 9 102 32770 65535 7 8 9 14 107 32775 65535 100 101 102 107 200 32868 65535 32768 32769 32770 32775 32868 65535 65535 65535 65535 65535 65535 65535 65535 65535
+wrapping_sub: 0 65535 65534 65529 65436 32768 1 1 0 65535 65530 65437 32769 2 2 1 0 65531 65438 32770 3 7 6 5 0 65443 32775 8 100 99 98 93 0 32868 101 32768 32767 32766 32761 32668 0 32769 65535 65534 65533 65528 65435 32767 0
+saturating_sub: 0 0 0 0 0 0 0 1 0 0 0 0 0 0 2 1 0 0 0 0 0 7 6 5 0 0 0 0 100 99 98 93 0 0 0 32768 32767 32766 32761 32668 0 0 65535 65534 65533 65528 65435 32767 0
+wrapping_mul: 0 0 0 0 0 0 0 0 1 2 7 100 32768 65535 0 2 4 14 200 0 65534 0 7 14 49 700 32768 65529 0 100 200 700 10000 0 65436 0 32768 0 32768 0 0 32768 0 65535 65534 65529 65436 32768 1
+saturating_mul: 0 0 0 0 0 0 0 0 1 2 7 100 32768 65535 0 2 4 14 200 65535 65535 0 7 14 49 700 65535 65535 0 100 200 700 10000 65535 65535 0 32768 65535 65535 65535 65535 65535 0 65535 65535 65535 65535 65535 65535
+checked_add: 0 1 2 7 100 32768 65535 1 2 3 8 101 32769 None 2 3 4 9 102 32770 None 7 8 9 14 107 32775 None 100 101 102 107 200 32868 None 32768 32769 32770 32775 32868 None None 65535 None None None None None None
+checked_sub: 0 None None None None None None 1 0 None None None None None 2 1 0 None None None None 7 6 5 0 None None None 100 99 98 93 0 None None 32768 32767 32766 32761 32668 0 None 65535 65534 65533 65528 65435 32767 0
+checked_mul: 0 0 0 0 0 0 0 0 1 2 7 100 32768 65535 0 2 4 14 200 None None 0 7 14 49 700 None None 0 100 200 700 10000 None None 0 32768 None None None None None 0 65535 None None None None None
+checked_div: None 0 0 0 0 0 0 None 1 0 0 0 0 0 None 2 1 0 0 0 0 None 7 3 1 0 0 0 None 100 50 14 1 0 0 None 32768 16384 4681 327 1 0 None 65535 32767 9362 655 1 1
+checked_rem: None 0 0 0 0 0 0 None 0 1 1 1 1 1 None 0 0 2 2 2 2 None 0 1 0 7 7 7 None 0 0 2 0 100 100 None 0 0 1 68 0 32768 None 0 1 1 35 32767 0
+overflowing_add: 0/false 1/false 2/false 7/false 100/false 32768/false 65535/false 1/false 2/false 3/false 8/false 101/false 32769/false 0/true 2/false 3/false 4/false 9/false 102/false 32770/false 1/true 7/false 8/false 9/false 14/false 107/false 32775/false 6/true 100/false 101/false 102/false 107/false 200/false 32868/false 99/true 32768/false 32769/false 32770/false 32775/false 32868/false 0/true 32767/true 65535/false 0/true 1/true 6/true 99/true 32767/true 65534/true
+overflowing_sub: 0/false 65535/true 65534/true 65529/true 65436/true 32768/true 1/true 1/false 0/false 65535/true 65530/true 65437/true 32769/true 2/true 2/false 1/false 0/false 65531/true 65438/true 32770/true 3/true 7/false 6/false 5/false 0/false 65443/true 32775/true 8/true 100/false 99/false 98/false 93/false 0/false 32868/true 101/true 32768/false 32767/false 32766/false 32761/false 32668/false 0/false 32769/true 65535/false 65534/false 65533/false 65528/false 65435/false 32767/false 0/false
+overflowing_mul: 0/false 0/false 0/false 0/false 0/false 0/false 0/false 0/false 1/false 2/false 7/false 100/false 32768/false 65535/false 0/false 2/false 4/false 14/false 200/false 0/true 65534/true 0/false 7/false 14/false 49/false 700/false 32768/true 65529/true 0/false 100/false 200/false 700/false 10000/false 0/true 65436/true 0/false 32768/false 0/true 32768/true 0/true 0/true 32768/true 0/false 65535/false 65534/true 65529/true 65436/true 32768/true 1/true
+a + b: 0 1 2 7 100 32768 65535 1 2 3 8 101 32769 2 3 4 9 102 32770 7 8 9 14 107 32775 100 101 102 107 200 32868 32768 32769 32770 32775 32868 65535
+a += b: 0 1 2 7 100 32768 65535 1 2 3 8 101 32769 2 3 4 9 102 32770 7 8 9 14 107 32775 100 101 102 107 200 32868 32768 32769 32770 32775 32868 65535
+a - b: 0 1 0 2 1 0 7 6 5 0 100 99 98 93 0 32768 32767 32766 32761 32668 0 65535 65534 65533 65528 65435 32767 0
+a -= b: 0 1 0 2 1 0 7 6 5 0 100 99 98 93 0 32768 32767 32766 32761 32668 0 65535 65534 65533 65528 65435 32767 0
+a * b: 0 0 0 0 0 0 0 0 1 2 7 100 32768 65535 0 2 4 14 200 0 7 14 49 700 0 100 200 700 10000 0 32768 0 65535
+a *= b: 0 0 0 0 0 0 0 0 1 2 7 100 32768 65535 0 2 4 14 200 0 7 14 49 700 0 100 200 700 10000 0 32768 0 65535
+a / b: 0 0 0 0 0 0 1 0 0 0 0 0 2 1 0 0 0 0 7 3 1 0 0 0 100 50 14 1 0 0 32768 16384 4681 327 1 0 65535 32767 9362 655 1 1
+a % b: 0 0 0 0 0 0 0 1 1 1 1 1 0 0 2 2 2 2 0 1 0 7 7 7 0 0 2 0 100 100 0 0 1 68 0 32768 0 1 1 35 32767 0
+div_euclid: 0 0 0 0 0 0 1 0 0 0 0 0 2 1 0 0 0 0 7 3 1 0 0 0 100 50 14 1 0 0 32768 16384 4681 327 1 0 65535 32767 9362 655 1 1
+rem_euclid: 0 0 0 0 0 0 0 1 1 1 1 1 0 0 2 2 2 2 0 1 0 7 7 7 0 0 2 0 100 100 0 0 1 68 0 32768 0 1 1 35 32767 0
+a & b: 0 0 0 0 0 0 0 0 1 0 1 0 0 1 0 0 2 2 0 0 2 0 1 2 7 4 0 7 0 0 0 4 100 0 100 0 0 0 0 0 32768 32768 0 1 2 7 100 32768 65535
+a | b: 0 1 2 7 100 32768 65535 1 1 3 7 101 32769 65535 2 3 2 7 102 32770 65535 7 7 7 7 103 32775 65535 100 101 102 103 100 32868 65535 32768 32769 32770 32775 32868 32768 65535 65535 65535 65535 65535 65535 65535 65535
+a ^ b: 0 1 2 7 100 32768 65535 1 0 3 6 101 32769 65534 2 3 0 5 102 32770 65533 7 6 5 0 99 32775 65528 100 101 102 99 0 32868 65435 32768 32769 32770 32775 32868 0 32767 65535 65534 65533 65528 65435 32767 0
+a < b: false true true true true true true false false true true true true true false false false true true true true false false false false true true true false false false false false true true false false false false false false true false false false false false false false
+a <= b: true true true true true true true false true true true true true true false false true true true true true false false false true true true true false false false false true true true false false false false false true true false false false false false false true
+a > b: false false false false false false false true false false false false false false true true false false false false false true true true false false false false true true true true false false false true true true true true false false true true true true true true false
+a >= b: true false false false false false false true true false false false false false true true true false false false false true true true true false false false true true true true true false false true true true true true true false true true true true true true true
+a == b: true false false false false false false false true false false false false false false false true false false false false false false false true false false false false false false false true false false false false false false false true false false false false false false false true
+a != b: false true true true true true true true false true true true true true true true false true true true true true true true false true true true true true true true false true true true true true true true false true true true true true true true false
+min: 0 0 0 0 0 0 0 0 1 1 1 1 1 1 0 1 2 2 2 2 2 0 1 2 7 7 7 7 0 1 2 7 100 100 100 0 1 2 7 100 32768 32768 0 1 2 7 100 32768 65535
+max: 0 1 2 7 100 32768 65535 1 1 2 7 100 32768 65535 2 2 2 7 100 32768 65535 7 7 7 7 100 32768 65535 100 100 100 100 100 32768 65535 32768 32768 32768 32768 32768 32768 65535 65535 65535 65535 65535 65535 65535 65535
+abs_diff: 0 1 2 7 100 32768 65535 1 0 1 6 99 32767 65534 2 1 0 5 98 32766 65533 7 6 5 0 93 32761 65528 100 99 98 93 0 32668 65435 32768 32767 32766 32761 32668 0 32767 65535 65534 65533 65528 65435 32767 0
+cmp: 0 -1 -1 -1 -1 -1 -1 1 0 -1 -1 -1 -1 -1 1 1 0 -1 -1 -1 -1 1 1 1 0 -1 -1 -1 1 1 1 1 0 -1 -1 1 1 1 1 1 0 -1 1 1 1 1 1 1 0
+a << 0: 0 1 2 7 100 32768 65535
+rotate_left 0: 0 1 2 7 100 32768 65535
+a >> 0: 0 1 2 7 100 32768 65535
+a << 1: 0 2 4 14 200 0 65534
+rotate_left 1: 0 2 4 14 200 1 65535
+a >> 1: 0 0 1 3 50 16384 32767
+a << 3: 0 8 16 56 800 0 65528
+rotate_left 3: 0 8 16 56 800 4 65535
+a >> 3: 0 0 0 0 12 4096 8191
+a << 15: 0 32768 0 32768 0 0 32768
+rotate_left 15: 0 32768 1 32771 50 16384 65535
+a >> 15: 0 0 0 0 0 1 1
+!a: 65535 65534 65533 65528 65435 32767 0
+wrapping_neg: 0 65535 65534 65529 65436 32768 1
+as i8: 0 1 2 7 100 0 -1
+try i8: true true true true true false false
+as i16: 0 1 2 7 100 -32768 -1
+try i16: true true true true true false false
+as i32: 0 1 2 7 100 32768 65535
+try i32: true true true true true true true
+as i64: 0 1 2 7 100 32768 65535
+try i64: true true true true true true true
+as i128: 0 1 2 7 100 32768 65535
+try i128: true true true true true true true
+as isize: 0 1 2 7 100 32768 65535
+try isize: true true true true true true true
+as u8: 0 1 2 7 100 0 255
+try u8: true true true true true false false
+as u16: 0 1 2 7 100 32768 65535
+try u16: true true true true true true true
+as u32: 0 1 2 7 100 32768 65535
+try u32: true true true true true true true
+as u64: 0 1 2 7 100 32768 65535
+try u64: true true true true true true true
+as u128: 0 1 2 7 100 32768 65535
+try u128: true true true true true true true
+as usize: 0 1 2 7 100 32768 65535
+try usize: true true true true true true true
+as f64: 0 1 2 7 100 32768 65535
+as f32: 0 1 2 7 100 32768 65535
+from f64: 0 1 0 255 65535 65535 65535 0 0
+{:x}: 0 1 2 7 64 8000 ffff
+{:#X}: 0x0 0x1 0x2 0x7 0x64 0x8000 0xFFFF
+{:b}: 0 1 10 111 1100100 1000000000000000 1111111111111111
+{:o}: 0 1 2 7 144 100000 177777
+{:>42}:                                          0                                          1                                          2                                          7                                        100                                      32768                                      65535
+{:042}: 000000000000000000000000000000000000000000 000000000000000000000000000000000000000001 000000000000000000000000000000000000000002 000000000000000000000000000000000000000007 000000000000000000000000000000000000000100 000000000000000000000000000000000000032768 000000000000000000000000000000000000065535
+{:+}: +0 +1 +2 +7 +100 +32768 +65535
+{:#036x}: 0x0000000000000000000000000000000000 0x0000000000000000000000000000000001 0x0000000000000000000000000000000002 0x0000000000000000000000000000000007 0x0000000000000000000000000000000064 0x0000000000000000000000000000008000 0x000000000000000000000000000000ffff
+count_ones: 0 1 1 3 3 1 16
+count_zeros: 16 15 15 13 13 15 0
+leading_zeros: 16 15 14 13 9 0 0
+trailing_zeros: 16 0 1 0 2 15 0
+swap_bytes: 0 256 512 1792 25600 128 65535
+reverse_bits: 0 32768 16384 57344 9728 1 65535
+to_string: 0 1 2 7 100 32768 65535
+is_power_of_two: false true true false false true false
+wrapping_pow: 0 1 4 49 10000 0 1
+checked_pow: 0 1 8 343 None None None
+parse: 0 1 2 7 100 32768 65535
+clamp: 2 2 2 7 100 100 100
+counts: 25 16
+assign: 42
+0 1 2 7 100 32768 65535 65535 0
+0=0 1=1 2=2 7=3 100=4 32768=5 65535=6 1
+search: true true
+fold: 11677 4
+field: 65535 32767 true 65535

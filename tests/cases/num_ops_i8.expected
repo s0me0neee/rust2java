@@ -1,0 +1,109 @@
+wrapping_add: 0 121 127 -128 -127 -126 -121 -64 -28 -1 121 -14 -8 -7 -6 -5 0 57 93 120 127 -8 -2 -1 0 1 6 63 99 126 -128 -7 -1 0 1 2 7 64 100 127 -127 -6 0 1 2 3 8 65 101 -128 -126 -5 1 2 3 4 9 66 102 -127 -121 0 6 7 8 9 14 71 107 -122 -64 57 63 64 65 66 71 -128 -92 -65 -28 93 99 100 101 102 107 -92 -56 -29 -1 120 126 127 -128 -127 -122 -65 -29 -2
+saturating_add: -128 -128 -128 -128 -127 -126 -121 -64 -28 -1 -128 -14 -8 -7 -6 -5 0 57 93 120 -128 -8 -2 -1 0 1 6 63 99 126 -128 -7 -1 0 1 2 7 64 100 127 -127 -6 0 1 2 3 8 65 101 127 -126 -5 1 2 3 4 9 66 102 127 -121 0 6 7 8 9 14 71 107 127 -64 57 63 64 65 66 71 127 127 127 -28 93 99 100 101 102 107 127 127 127 -1 120 126 127 127 127 127 127 127 127
+wrapping_sub: 0 -121 -127 -128 127 126 121 64 28 1 121 0 -6 -7 -8 -9 -14 -71 -107 122 127 6 0 -1 -2 -3 -8 -65 -101 -128 -128 7 1 0 -1 -2 -7 -64 -100 -127 -127 8 2 1 0 -1 -6 -63 -99 -126 -126 9 3 2 1 0 -5 -62 -98 -125 -121 14 8 7 6 5 0 -57 -93 -120 -64 71 65 64 63 62 57 0 -36 -63 -28 107 101 100 99 98 93 36 0 -27 -1 -122 -128 127 126 125 120 63 27 0
+saturating_sub: 0 -121 -127 -128 -128 -128 -128 -128 -128 -128 121 0 -6 -7 -8 -9 -14 -71 -107 -128 127 6 0 -1 -2 -3 -8 -65 -101 -128 127 7 1 0 -1 -2 -7 -64 -100 -127 127 8 2 1 0 -1 -6 -63 -99 -126 127 9 3 2 1 0 -5 -62 -98 -125 127 14 8 7 6 5 0 -57 -93 -120 127 71 65 64 63 62 57 0 -36 -63 127 107 101 100 99 98 93 36 0 -27 127 127 127 127 126 125 120 63 27 0
+wrapping_mul: 0 -128 -128 0 -128 0 -128 0 0 -128 -128 49 7 0 -7 -14 -49 64 68 -121 -128 7 1 0 -1 -2 -7 -64 -100 -127 0 0 0 0 0 0 0 0 0 0 -128 -7 -1 0 1 2 7 64 100 127 0 -14 -2 0 2 4 14 -128 -56 -2 -128 -49 -7 0 7 14 49 -64 -68 121 0 64 -64 0 64 -128 -64 0 0 -64 0 68 -100 0 100 -56 -68 0 16 -100 -128 -121 -127 0 127 -2 121 -64 -100 1
+saturating_mul: 127 127 127 0 -128 -128 -128 -128 -128 -128 127 49 7 0 -7 -14 -49 -128 -128 -128 127 7 1 0 -1 -2 -7 -64 -100 -127 0 0 0 0 0 0 0 0 0 0 -128 -7 -1 0 1 2 7 64 100 127 -128 -14 -2 0 2 4 14 127 127 127 -128 -49 -7 0 7 14 49 127 127 127 -128 -128 -64 0 64 127 127 127 127 127 -128 -128 -100 0 100 127 127 127 127 127 -128 -128 -127 0 127 127 127 127 127 127
+checked_add: None None None -128 -127 -126 -121 -64 -28 -1 None -14 -8 -7 -6 -5 0 57 93 120 None -8 -2 -1 0 1 6 63 99 126 -128 -7 -1 0 1 2 7 64 100 127 -127 -6 0 1 2 3 8 65 101 None -126 -5 1 2 3 4 9 66 102 None -121 0 6 7 8 9 14 71 107 None -64 57 63 64 65 66 71 None None None -28 93 99 100 101 102 107 None None None -1 120 126 127 None None None None None None
+checked_sub: 0 -121 -127 -128 None None None None None None 121 0 -6 -7 -8 -9 -14 -71 -107 None 127 6 0 -1 -2 -3 -8 -65 -101 -128 None 7 1 0 -1 -2 -7 -64 -100 -127 None 8 2 1 0 -1 -6 -63 -99 -126 None 9 3 2 1 0 -5 -62 -98 -125 None 14 8 7 6 5 0 -57 -93 -120 None 71 65 64 63 62 57 0 -36 -63 None 107 101 100 99 98 93 36 0 -27 None None None 127 126 125 120 63 27 0
+checked_mul: None None None 0 -128 None None None None None None 49 7 0 -7 -14 -49 None None None None 7 1 0 -1 -2 -7 -64 -100 -127 0 0 0 0 0 0 0 0 0 0 -128 -7 -1 0 1 2 7 64 100 127 None -14 -2 0 2 4 14 None None None None -49 -7 0 7 14 49 None None None None None -64 0 64 None None None None None None None -100 0 100 None None None None None None None -127 0 127 None None None None None
+checked_div: 1 18 None None -128 -64 -18 -2 -1 -1 0 1 7 None -7 -3 -1 0 0 0 0 0 1 None -1 0 0 0 0 0 0 0 0 None 0 0 0 0 0 0 0 0 -1 None 1 0 0 0 0 0 0 0 -2 None 2 1 0 0 0 0 0 -1 -7 None 7 3 1 0 0 0 0 -9 -64 None 64 32 9 1 0 0 0 -14 -100 None 100 50 14 1 1 0 0 -18 -127 None 127 63 18 1 1 1
+checked_rem: 0 -2 None None 0 0 -2 0 -28 -1 -7 0 0 None 0 -1 0 -7 -7 -7 -1 -1 0 None 0 -1 -1 -1 -1 -1 0 0 0 None 0 0 0 0 0 0 1 1 0 None 0 1 1 1 1 1 2 2 0 None 0 0 2 2 2 2 7 0 0 None 0 1 0 7 7 7 64 1 0 None 0 0 1 0 64 64 100 2 0 None 0 0 2 36 0 100 127 1 0 None 0 1 1 63 27 0
+overflowing_add: 0/true 121/true 127/true -128/false -127/false -126/false -121/false -64/false -28/false -1/false 121/true -14/false -8/false -7/false -6/false -5/false 0/false 57/false 93/false 120/false 127/true -8/false -2/false -1/false 0/false 1/false 6/false 63/false 99/false 126/false -128/false -7/false -1/false 0/false 1/false 2/false 7/false 64/false 100/false 127/false -127/false -6/false 0/false 1/false 2/false 3/false 8/false 65/false 101/false -128/true -126/false -5/false 1/false 2/false 3/false 4/false 9/false 66/false 102/false -127/true -121/false 0/false 6/false 7/false 8/false 9/false 14/false 71/false 107/false -122/true -64/false 57/false 63/false 64/false 65/false 66/false 71/false -128/true -92/true -65/true -28/false 93/false 99/false 100/false 101/false 102/false 107/false -92/true -56/true -29/true -1/false 120/false 126/false 127/false -128/true -127/true -122/true -65/true -29/true -2/true
+overflowing_sub: 0/false -121/false -127/false -128/false 127/true 126/true 121/true 64/true 28/true 1/true 121/false 0/false -6/false -7/false -8/false -9/false -14/false -71/false -107/false 122/true 127/false 6/false 0/false -1/false -2/false -3/false -8/false -65/false -101/false -128/false -128/true 7/false 1/false 0/false -1/false -2/false -7/false -64/false -100/false -127/false -127/true 8/false 2/false 1/false 0/false -1/false -6/false -63/false -99/false -126/false -126/true 9/false 3/false 2/false 1/false 0/false -5/false -62/false -98/false -125/false -121/true 14/false 8/false 7/false 6/false 5/false 0/false -57/false -93/false -120/false -64/true 71/false 65/false 64/false 63/false 62/false 57/false 0/false -36/false -63/false -28/true 107/false 101/false 100/false 99/false 98/false 93/false 36/false 0/false -27/false -1/true -122/true -128/true 127/false 126/false 125/false 120/false 63/false 27/false 0/false
+overflowing_mul: 0/true -128/true -128/true 0/false -128/false 0/true -128/true 0/true 0/true -128/true -128/true 49/false 7/false 0/false -7/false -14/false -49/false 64/true 68/true -121/true -128/true 7/false 1/false 0/false -1/false -2/false -7/false -64/false -100/false -127/false 0/false 0/false 0/false 0/false 0/false 0/false 0/false 0/false 0/false 0/false -128/false -7/false -1/false 0/false 1/false 2/false 7/false 64/false 100/false 127/false 0/true -14/false -2/false 0/false 2/false 4/false 14/false -128/true -56/true -2/true -128/true -49/false -7/false 0/false 7/false 14/false 49/false -64/true -68/true 121/true 0/true 64/true -64/false 0/false 64/false -128/true -64/true 0/true 0/true -64/true 0/true 68/true -100/false 0/false 100/false -56/true -68/true 0/true 16/true -100/true -128/true -121/true -127/false 0/false 127/false -2/true 121/true -64/true -100/true 1/true
+a + b: -128 -127 -126 -121 -64 -28 -1 -14 -8 -7 -6 -5 0 57 93 120 -8 -2 -1 0 1 6 63 99 126 -128 -7 -1 0 1 2 7 64 100 127 -127 -6 0 1 2 3 8 65 101 -126 -5 1 2 3 4 9 66 102 -121 0 6 7 8 9 14 71 107 -64 57 63 64 65 66 71 -28 93 99 100 101 102 107 -1 120 126 127
+a += b: -128 -127 -126 -121 -64 -28 -1 -14 -8 -7 -6 -5 0 57 93 120 -8 -2 -1 0 1 6 63 99 126 -128 -7 -1 0 1 2 7 64 100 127 -127 -6 0 1 2 3 8 65 101 -126 -5 1 2 3 4 9 66 102 -121 0 6 7 8 9 14 71 107 -64 57 63 64 65 66 71 -28 93 99 100 101 102 107 -1 120 126 127
+a - b: 0 -121 -127 -128 121 0 -6 -7 -8 -9 -14 -71 -107 127 6 0 -1 -2 -3 -8 -65 -101 -128 7 1 0 -1 -2 -7 -64 -100 -127 8 2 1 0 -1 -6 -63 -99 -126 9 3 2 1 0 -5 -62 -98 -125 14 8 7 6 5 0 -57 -93 -120 71 65 64 63 62 57 0 -36 -63 107 101 100 99 98 93 36 0 -27 127 126 125 120 63 27 0
+a -= b: 0 -121 -127 -128 121 0 -6 -7 -8 -9 -14 -71 -107 127 6 0 -1 -2 -3 -8 -65 -101 -128 7 1 0 -1 -2 -7 -64 -100 -127 8 2 1 0 -1 -6 -63 -99 -126 9 3 2 1 0 -5 -62 -98 -125 14 8 7 6 5 0 -57 -93 -120 71 65 64 63 62 57 0 -36 -63 107 101 100 99 98 93 36 0 -27 127 126 125 120 63 27 0
+a * b: 0 -128 49 7 0 -7 -14 -49 7 1 0 -1 -2 -7 -64 -100 -127 0 0 0 0 0 0 0 0 0 0 -128 -7 -1 0 1 2 7 64 100 127 -14 -2 0 2 4 14 -49 -7 0 7 14 49 -64 0 64 -100 0 100 -127 0 127
+a *= b: 0 -128 49 7 0 -7 -14 -49 7 1 0 -1 -2 -7 -64 -100 -127 0 0 0 0 0 0 0 0 0 0 -128 -7 -1 0 1 2 7 64 100 127 -14 -2 0 2 4 14 -49 -7 0 7 14 49 -64 0 64 -100 0 100 -127 0 127
+a / b: 1 18 -128 -64 -18 -2 -1 -1 0 1 7 -7 -3 -1 0 0 0 0 0 1 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1 1 0 0 0 0 0 0 0 -2 2 1 0 0 0 0 0 -1 -7 7 3 1 0 0 0 0 -9 -64 64 32 9 1 0 0 0 -14 -100 100 50 14 1 1 0 0 -18 -127 127 63 18 1 1 1
+a % b: 0 -2 0 0 -2 0 -28 -1 -7 0 0 0 -1 0 -7 -7 -7 -1 -1 0 0 -1 -1 -1 -1 -1 0 0 0 0 0 0 0 0 0 1 1 0 0 1 1 1 1 1 2 2 0 0 0 2 2 2 2 7 0 0 0 1 0 7 7 7 64 1 0 0 0 1 0 64 64 100 2 0 0 0 2 36 0 100 127 1 0 0 1 1 63 27 0
+div_euclid: 1 19 -128 -64 -19 -2 -2 -2 1 1 7 -7 -4 -1 -1 -1 -1 1 1 1 -1 -1 -1 -1 -1 -1 0 0 0 0 0 0 0 0 0 0 0 -1 1 0 0 0 0 0 0 0 -2 2 1 0 0 0 0 0 -1 -7 7 3 1 0 0 0 0 -9 -64 64 32 9 1 0 0 0 -14 -100 100 50 14 1 1 0 0 -18 -127 127 63 18 1 1 1
+rem_euclid: 5 0 0 5 0 72 126 0 0 0 1 0 57 93 120 6 0 0 1 6 63 99 126 0 0 0 0 0 0 0 0 1 0 0 1 1 1 1 1 2 0 0 0 2 2 2 2 0 0 0 1 0 7 7 7 1 0 0 0 1 0 64 64 2 0 0 0 2 36 0 100 1 0 0 1 1 63 27 0
+a & b: -128 -128 -128 0 0 0 0 0 0 0 -128 -7 -7 0 1 0 1 64 96 121 -128 -7 -1 0 1 2 7 64 100 127 0 0 0 0 0 0 0 0 0 0 0 1 1 0 1 0 1 0 0 1 0 0 2 0 0 2 2 0 0 2 0 1 7 0 1 2 7 0 4 7 0 64 64 0 0 0 0 64 64 64 0 96 100 0 0 0 4 64 100 100 0 121 127 0 1 2 7 64 100 127
+a | b: -128 -7 -1 -128 -127 -126 -121 -64 -28 -1 -7 -7 -1 -7 -7 -5 -1 -7 -3 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -128 -7 -1 0 1 2 7 64 100 127 -127 -7 -1 1 1 3 7 65 101 127 -126 -5 -1 2 3 2 7 66 102 127 -121 -1 -1 7 7 7 7 71 103 127 -64 -7 -1 64 65 66 71 64 100 127 -28 -3 -1 100 101 102 103 100 100 127 -1 -1 -1 127 127 127 127 127 127 127
+a ^ b: 0 121 127 -128 -127 -126 -121 -64 -28 -1 121 0 6 -7 -8 -5 -2 -71 -99 -122 127 6 0 -1 -2 -3 -8 -65 -101 -128 -128 -7 -1 0 1 2 7 64 100 127 -127 -8 -2 1 0 3 6 65 101 126 -126 -5 -3 2 3 0 5 66 102 125 -121 -2 -8 7 6 5 0 71 99 120 -64 -71 -65 64 65 66 71 0 36 63 -28 -99 -101 100 101 102 99 36 0 27 -1 -122 -128 127 126 125 120 63 27 0
+a < b: false true true true true true true true true true false false true true true true true true true true false false false true true true true true true true false false false false true true true true true true false false false false false true true true true true false false false false false false true true true true false false false false false false false true true true false false false false false false false false true true false false false false false false false false false true false false false false false false false false false false
+a <= b: true true true true true true true true true true false true true true true true true true true true false false true true true true true true true true false false false true true true true true true true false false false false true true true true true true false false false false false true true true true true false false false false false false true true true true false false false false false false false true true true false false false false false false false false true true false false false false false false false false false true
+a > b: false false false false false false false false false false true false false false false false false false false false true true false false false false false false false false true true true false false false false false false false true true true true false false false false false false true true true true true false false false false false true true true true true true false false false false true true true true true true true false false false true true true true true true true true false false true true true true true true true true true false
+a >= b: true false false false false false false false false false true true false false false false false false false false true true true false false false false false false false true true true true false false false false false false true true true true true false false false false false true true true true true true false false false false true true true true true true true false false false true true true true true true true true false false true true true true true true true true true false true true true true true true true true true true
+a == b: true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true false false false false false false false false false false true
+a != b: false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false true true true true true true true true true true false
+min: -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -7 -7 -7 -7 -7 -7 -7 -7 -7 -128 -7 -1 -1 -1 -1 -1 -1 -1 -1 -128 -7 -1 0 0 0 0 0 0 0 -128 -7 -1 0 1 1 1 1 1 1 -128 -7 -1 0 1 2 2 2 2 2 -128 -7 -1 0 1 2 7 7 7 7 -128 -7 -1 0 1 2 7 64 64 64 -128 -7 -1 0 1 2 7 64 100 100 -128 -7 -1 0 1 2 7 64 100 127
+max: -128 -7 -1 0 1 2 7 64 100 127 -7 -7 -1 0 1 2 7 64 100 127 -1 -1 -1 0 1 2 7 64 100 127 0 0 0 0 1 2 7 64 100 127 1 1 1 1 1 2 7 64 100 127 2 2 2 2 2 2 7 64 100 127 7 7 7 7 7 7 7 64 100 127 64 64 64 64 64 64 64 64 100 127 100 100 100 100 100 100 100 100 100 127 127 127 127 127 127 127 127 127 127 127
+abs_diff: 0 121 127 128 129 130 135 192 228 255 121 0 6 7 8 9 14 71 107 134 127 6 0 1 2 3 8 65 101 128 128 7 1 0 1 2 7 64 100 127 129 8 2 1 0 1 6 63 99 126 130 9 3 2 1 0 5 62 98 125 135 14 8 7 6 5 0 57 93 120 192 71 65 64 63 62 57 0 36 63 228 107 101 100 99 98 93 36 0 27 255 134 128 127 126 125 120 63 27 0
+cmp: 0 -1 -1 -1 -1 -1 -1 -1 -1 -1 1 0 -1 -1 -1 -1 -1 -1 -1 -1 1 1 0 -1 -1 -1 -1 -1 -1 -1 1 1 1 0 -1 -1 -1 -1 -1 -1 1 1 1 1 0 -1 -1 -1 -1 -1 1 1 1 1 1 0 -1 -1 -1 -1 1 1 1 1 1 1 0 -1 -1 -1 1 1 1 1 1 1 1 0 -1 -1 1 1 1 1 1 1 1 1 0 -1 1 1 1 1 1 1 1 1 1 0
+a << 0: -128 -7 -1 0 1 2 7 64 100 127
+rotate_left 0: -128 -7 -1 0 1 2 7 64 100 127
+a >> 0: -128 -7 -1 0 1 2 7 64 100 127
+a << 1: 0 -14 -2 0 2 4 14 -128 -56 -2
+rotate_left 1: 1 -13 -1 0 2 4 14 -128 -56 -2
+a >> 1: -64 -4 -1 0 0 1 3 32 50 63
+a << 3: 0 -56 -8 0 8 16 56 0 32 -8
+rotate_left 3: 4 -49 -1 0 8 16 56 2 35 -5
+a >> 3: -16 -1 -1 0 0 0 0 8 12 15
+a << 7: 0 -128 -128 0 -128 0 -128 0 0 -128
+rotate_left 7: 64 -4 -1 0 -128 1 -125 32 50 -65
+a >> 7: -1 -1 -1 0 0 0 0 0 0 0
+!a: 127 6 0 -1 -2 -3 -8 -65 -101 -128
+wrapping_neg: -128 7 1 0 -1 -2 -7 -64 -100 -127
+as i8: -128 -7 -1 0 1 2 7 64 100 127
+try i8: true true true true true true true true true true
+as i16: -128 -7 -1 0 1 2 7 64 100 127
+try i16: true true true true true true true true true true
+as i32: -128 -7 -1 0 1 2 7 64 100 127
+try i32: true true true true true true true true true true
+as i64: -128 -7 -1 0 1 2 7 64 100 127
+try i64: true true true true true true true true true true
+as i128: -128 -7 -1 0 1 2 7 64 100 127
+try i128: true true true true true true true true true true
+as isize: -128 -7 -1 0 1 2 7 64 100 127
+try isize: true true true true true true true true true true
+as u8: 128 249 255 0 1 2 7 64 100 127
+try u8: false false false true true true true true true true
+as u16: 65408 65529 65535 0 1 2 7 64 100 127
+try u16: false false false true true true true true true true
+as u32: 4294967168 4294967289 4294967295 0 1 2 7 64 100 127
+try u32: false false false true true true true true true true
+as u64: 18446744073709551488 18446744073709551609 18446744073709551615 0 1 2 7 64 100 127
+try u64: false false false true true true true true true true
+as u128: 340282366920938463463374607431768211328 340282366920938463463374607431768211449 340282366920938463463374607431768211455 0 1 2 7 64 100 127
+try u128: false false false true true true true true true true
+as usize: 18446744073709551488 18446744073709551609 18446744073709551615 0 1 2 7 64 100 127
+try usize: false false false true true true true true true true
+as f64: -128 -7 -1 0 1 2 7 64 100 127
+as f32: -128 -7 -1 0 1 2 7 64 100 127
+from f64: 0 1 -1 127 127 127 127 -128 0
+{:x}: 80 f9 ff 0 1 2 7 40 64 7f
+{:#X}: 0x80 0xF9 0xFF 0x0 0x1 0x2 0x7 0x40 0x64 0x7F
+{:b}: 10000000 11111001 11111111 0 1 10 111 1000000 1100100 1111111
+{:o}: 200 371 377 0 1 2 7 100 144 177
+{:>42}:                                       -128                                         -7                                         -1                                          0                                          1                                          2                                          7                                         64                                        100                                        127
+{:042}: -00000000000000000000000000000000000000128 -00000000000000000000000000000000000000007 -00000000000000000000000000000000000000001 000000000000000000000000000000000000000000 000000000000000000000000000000000000000001 000000000000000000000000000000000000000002 000000000000000000000000000000000000000007 000000000000000000000000000000000000000064 000000000000000000000000000000000000000100 000000000000000000000000000000000000000127
+{:+}: -128 -7 -1 +0 +1 +2 +7 +64 +100 +127
+{:#036x}: 0x0000000000000000000000000000000080 0x00000000000000000000000000000000f9 0x00000000000000000000000000000000ff 0x0000000000000000000000000000000000 0x0000000000000000000000000000000001 0x0000000000000000000000000000000002 0x0000000000000000000000000000000007 0x0000000000000000000000000000000040 0x0000000000000000000000000000000064 0x000000000000000000000000000000007f
+count_ones: 1 6 8 0 1 1 3 1 3 7
+count_zeros: 7 2 0 8 7 7 5 7 5 1
+leading_zeros: 0 0 0 8 7 6 5 1 1 1
+trailing_zeros: 7 0 0 8 0 1 0 6 2 0
+swap_bytes: -128 -7 -1 0 1 2 7 64 100 127
+reverse_bits: 1 -97 -1 0 -128 64 -32 2 38 -2
+to_string: -128 -7 -1 0 1 2 7 64 100 127
+is_positive: false false false false true true true true true true
+wrapping_abs: -128 7 1 0 1 2 7 64 100 127
+unsigned_abs: 128 7 1 0 1 2 7 64 100 127
+signum: -1 -1 -1 0 1 1 1 1 1 1
+-a: 7 1 0 -1 -2 -7 -64 -100 -127
+wrapping_pow: 0 49 1 0 1 4 49 0 16 1
+checked_pow: None None -1 0 1 8 None None None None
+parse: -128 -7 -1 0 1 2 7 64 100 127
+clamp: 2 2 2 2 2 2 7 64 100 100
+counts: 31 8
+assign: 40
+-128 -7 -1 0 1 2 7 64 100 127 127 -128
+-128=0 -7=1 -1=2 0=3 1=4 2=5 7=6 64=7 100=8 127=9 1
+search: true true
+fold: -81 8
+field: 127 63 true 127

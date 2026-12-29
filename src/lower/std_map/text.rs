@@ -431,7 +431,10 @@ pub(super) fn method(
     let line = cx.line(m.syntax());
     let c = expr::lower_expr(cx, &inner.receiver()?, out);
     let radix = match inner.arg_list().and_then(|al| al.args().next()) {
-        Some(a) => expr::lower_expr(cx, &a, out),
+        Some(a) => {
+            let r = expr::lower_expr(cx, &a, out);
+            num::as_int(cx, r)
+        }
         None => Expr::raw("10"),
     };
     if name == "expect"
@@ -448,7 +451,7 @@ pub(super) fn method(
         out,
         line,
         format!(
-            "int {d} = Character.digit({}, {}); if ({d} < 0) throw new NumberFormatException();",
+            "long {d} = Character.digit({}, {}); if ({d} < 0) throw new NumberFormatException();",
             render(&c),
             render(&radix)
         ),
@@ -699,21 +702,26 @@ pub(super) fn lower_small_method(
         // Only ASCII digits and letters count (Java's `digit` accepts any Unicode digit).
         "is_digit" => Expr::bin(
             if exact {
-                Expr::static_call("ascii_digit", vec![recv, b0])
+                Expr::static_call("ascii_digit", vec![recv, num::as_int(cx, b0)])
             } else {
-                Expr::call(Expr::raw("Character"), "digit", vec![recv, b0])
+                Expr::call(
+                    Expr::raw("Character"),
+                    "digit",
+                    vec![recv, num::as_int(cx, b0)],
+                )
             },
             ">=",
             Expr::raw("0"),
         ),
         "to_digit" => {
+            let b0 = num::as_int(cx, b0);
             let d = if exact {
                 Expr::static_call("ascii_digit", vec![recv, b0])
             } else {
                 Expr::call(Expr::raw("Character"), "digit", vec![recv, b0])
             };
             let n = cx.fresh("digit");
-            push_raw(out, line, format!("int {n} = {};", render(&d)));
+            push_raw(out, line, format!("long {n} = {};", render(&d)));
             conditional(
                 Expr::bin(Expr::name(n.clone()), ">=", Expr::raw("0")),
                 opt_of(Expr::name(n.clone())),
@@ -984,10 +992,11 @@ pub(super) fn lower_str_method(
             let p = expr::lower_expr(cx, recv_ast, out);
             let n = simple(cx, b0, &Ty::Int(Int::Usize), line, out);
             let (ps, ns) = (render(&p), render(&n));
+            let over = render(&Expr::bin(Expr::call(p, "length", vec![]), ">", n));
             push_raw(
                 out,
                 line,
-                format!("if ({ps}.length() > {ns}) {ps} = {ps}.substring(0, {ns});"),
+                format!("if ({over}) {ps} = {ps}.substring(0, {ns});"),
             );
             return Some(Expr::raw("null"));
         }
@@ -1623,6 +1632,8 @@ pub(super) enum DirectParse {
     // `parse::<String>()` can't fail.
     Identity,
     Call(&'static str),
+    // The same for an integer: its parser may give another Java type.
+    Int(Int),
     // u8/u16: no exact Java parser, so parse as int and reject what's out of range.
     Bounded(u32),
     // Into a type parameter: the parser the function was handed (simple mode).
@@ -1653,7 +1664,7 @@ pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
     match t.strip_refs() {
         Ty::Int(Int::U8) => Some(DirectParse::Bounded(255)),
         Ty::Int(Int::U16) => Some(DirectParse::Bounded(65535)),
-        Ty::Int(i) => int_parser(*i).map(DirectParse::Call),
+        Ty::Int(i) => int_parse(*i, "").map(|_| DirectParse::Int(*i)),
         Ty::Str => Some(DirectParse::Identity),
         _ => None,
     }
@@ -1662,12 +1673,12 @@ pub(super) fn direct_parse(cx: &Cx, e: &ast::Expr) -> Option<DirectParse> {
 // Simple mode's throwing parser for a concrete type.
 fn simple_parser(t: &Ty) -> Option<DirectParse> {
     match t.strip_refs() {
-        // Simple mode has no unsigned types, so the signed parsers read as intended.
-        Ty::Int(Int::U64 | Int::Usize64) => Some(DirectParse::Call("Long.parseLong")),
-        Ty::Int(i) if i.is_long() => Some(DirectParse::Call(int_parser(*i)?)),
-        Ty::Int(Int::U32 | Int::Usize) => Some(DirectParse::Call("Integer.parseInt")),
-        Ty::Int(i @ (Int::I8 | Int::I16)) => Some(DirectParse::Call(int_parser(*i)?)),
-        Ty::Int(Int::U16) => Some(DirectParse::Bounded(65535)),
+        // The ranges are not checked, but `"-1"` is no unsigned number.
+        Ty::Int(i) if i.is_unsigned() => Some(DirectParse::Call(match i.is_long() {
+            true => "Long.parseUnsignedLong",
+            false => "Integer.parseUnsignedInt",
+        })),
+        Ty::Int(i) if i.is_long() => Some(DirectParse::Call("Long.parseLong")),
         Ty::Int(_) => Some(DirectParse::Call("Integer.parseInt")),
         Ty::F64 => Some(DirectParse::Call("Double.parseDouble")),
         Ty::F32 => Some(DirectParse::Call("Float.parseFloat")),
@@ -1687,15 +1698,14 @@ pub(super) fn lower_direct_parse(
     match d {
         DirectParse::Identity => args.remove(0),
         DirectParse::Call(f) => Expr::static_call(f, args),
+        DirectParse::Int(i) => {
+            let args: Vec<String> = args.iter().map(render).collect();
+            Expr::raw(int_parse(i, &args.join(", ")).expect("an integer with a parser"))
+        }
         DirectParse::Apply(f) => Expr::call(Expr::name(f), "apply", args),
         // Simple mode skips the range check, like the other integer widths.
-        DirectParse::Bounded(max) if crate::mode::simple() => {
-            let n = Expr::static_call("Integer.parseInt", args);
-            if max == 65535 {
-                Expr::Cast("short".into(), Box::new(n))
-            } else {
-                n
-            }
+        DirectParse::Bounded(_) if crate::mode::simple() => {
+            Expr::static_call("Integer.parseUnsignedInt", args)
         }
         DirectParse::Bounded(max) => {
             let v = cx.fresh("num");
@@ -1707,25 +1717,21 @@ pub(super) fn lower_direct_parse(
                     "int {v} = {call}; if ({v} > {max}) throw new NumberFormatException(\"number too large to fit in target type\");"
                 ),
             );
-            // u16 is a Java short; the range check above makes the narrowing exact.
-            if max == 65535 {
-                Expr::Cast("short".into(), Box::new(Expr::name(v)))
-            } else {
-                Expr::name(v)
-            }
+            Expr::name(v)
         }
     }
 }
 
-// Java parsers whose accepted inputs and range match Rust's `parse` for that type.
-pub(super) fn int_parser(i: Int) -> Option<&'static str> {
+// Java's parser with the inputs and range of Rust's `parse` for that type.
+pub(super) fn int_parse(i: Int, args: &str) -> Option<String> {
     Some(match i {
-        Int::I8 => "Byte.parseByte",
-        Int::I16 => "Short.parseShort",
-        Int::I32 => "Integer.parseInt",
-        Int::I64 => "Long.parseLong",
-        Int::U32 | Int::Usize => "Integer.parseUnsignedInt",
-        Int::U64 | Int::Usize64 => "Long.parseUnsignedLong",
+        Int::I8 => format!("(int) Byte.parseByte({args})"),
+        Int::I16 => format!("(int) Short.parseShort({args})"),
+        Int::I32 => format!("Integer.parseInt({args})"),
+        Int::I64 => format!("Long.parseLong({args})"),
+        Int::U32 => format!("Integer.toUnsignedLong(Integer.parseUnsignedInt({args}))"),
+        Int::Usize => format!("Integer.parseUnsignedInt({args})"),
+        Int::U64 | Int::Usize64 => format!("Long.parseUnsignedLong({args})"),
         _ => return None,
     })
 }

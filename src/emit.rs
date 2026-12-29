@@ -97,6 +97,18 @@ pub fn render_member_flat(m: &Member) -> String {
 // Simple mode: `var` where the initializer names the type (`var m = new HashMap<String, Integer>()`,
 // `var n = Integer.parseInt(s)`). Only when the declared and constructed classes are the same, so
 // later assignments keep compiling.
+// `var r = new Ok<..>(5)` would be an `Ok`, which never matches `Err`.
+fn result_type(ty: &str, init: &Expr) -> String {
+    let args = match init {
+        Expr::New { ty, .. } => ty.strip_prefix("Ok<").or_else(|| ty.strip_prefix("Err<")),
+        _ => None,
+    };
+    match args {
+        Some(args) if ty == "var" && args != ">" => format!("Result<{args}"),
+        _ => ty.to_string(),
+    }
+}
+
 fn var_local(ty: &str, init: &Expr) -> Option<(String, Expr)> {
     match init {
         Expr::New { ty: new_ty, args } => {
@@ -270,7 +282,7 @@ impl Printer {
                             ty.clone(),
                             self.expr_str(&crate::lower::expr::unwitness_empty(e.clone()), 0),
                         ),
-                        None => (ty.clone(), self.expr_str(e, 0)),
+                        None => (result_type(ty, e), self.expr_str(e, 0)),
                     };
                     self.word(&format!("{ty} {name} = {e};"));
                 }
@@ -440,9 +452,15 @@ impl Printer {
             }
             Expr::Binary(l, op, r) => {
                 let bp = binop_prec(op);
-                self.expr(l, bp);
+                // `(a + b) & 0xFF`: right without the parentheses, but easy to misread.
+                let bits = |e: &Expr| {
+                    matches!(*op, "&" | "|" | "^") && matches!(e, Expr::Binary(_, o, _) if o != op)
+                };
+                self.expr(l, if bits(l) { 13 } else { bp });
                 self.out.push_str(&format!(" {op} "));
-                self.expr(r, bp + 1);
+                let chain =
+                    matches!(*op, "&&" | "||") && matches!(&**r, Expr::Binary(_, o, _) if o == op);
+                self.expr(r, if bits(r) { 13 } else { bp + u8::from(!chain) });
             }
             Expr::Assign(l, op, r) => {
                 self.expr(l, 15);

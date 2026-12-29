@@ -31,9 +31,9 @@ class Main {
     public static void main(String[] args) {
         var grid = List.of("..#", "...", "#..");
         Pos start = new Pos(0, 0);
-        var dist = new HashMap<Pos, Integer>();
+        var dist = new HashMap<Pos, Long>();
         var q = new ArrayDeque<Pos>();
-        dist.put(start, 0);
+        dist.put(start, 0L);
         q.addLast(start);
         while (!q.isEmpty()) {
             Pos cur = q.pollFirst();
@@ -43,7 +43,7 @@ class Main {
                 if ((int) grid.get(r).charAt(c) == (int) '#' || dist.containsKey(n)) {
                     continue;
                 }
-                dist.put(n, dist.get(cur) + 1);
+                dist.put(n, dist.get(cur) + 1L);
                 q.addLast(n);
             }
         }

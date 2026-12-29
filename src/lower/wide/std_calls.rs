@@ -6,8 +6,8 @@ use ra_ap_syntax::{AstNode, ast, ast::RangeItem};
 
 use super::is_word;
 use super::solve::{self, Link, Op};
-use super::walk::{Walk, has_slots, item_of, slots_of, strip};
-use crate::ty::Ty;
+use super::walk::{LARGE, Walk, has_slots, item_of, slots_of, strip};
+use crate::ty::{Int, Ty};
 
 // Give back the value itself, whatever it is.
 const SAME: &[&str] = &[
@@ -129,6 +129,15 @@ impl<'db> Walk<'_, 'db> {
         }
         let r = t.strip_refs().clone();
         let out = self.shape_of(e);
+        let cell = self.sema.type_of_expr(recv);
+        if cell.is_some_and(|t| self.is_cell(&t.original)) && self.cell_method(name, &r, args, &out)
+        {
+            return out;
+        }
+        if name == "try_into" && r.is_primitive() {
+            self.mark(&out, solve::PARSED | solve::SOURCE);
+            return out;
+        }
         if let Ty::Slot(s) = r {
             return self.int_method(name, recv, s, args, out);
         }
@@ -200,7 +209,7 @@ impl<'db> Walk<'_, 'db> {
                 _ => false,
             },
             Ty::Str if name == "parse" => {
-                self.mark(&out, solve::PARSED);
+                self.mark(&out, solve::PARSED | solve::SOURCE);
                 true
             }
             _ => match args {
@@ -223,6 +232,59 @@ impl<'db> Walk<'_, 'db> {
             self.unknown(name, &r, args, f, &out);
         }
         out
+    }
+
+    // `r` is what the cell holds.
+    fn cell_method(&mut self, name: &str, r: &Ty, args: &[ast::Expr], out: &Ty) -> bool {
+        // `Ok(value)`: `lock()`, `try_borrow()`.
+        let inner = match out {
+            Ty::Result(x, _) => (**x).clone(),
+            t => t.clone(),
+        };
+        match (name, args) {
+            (
+                "get" | "load" | "borrow" | "borrow_mut" | "lock" | "read" | "write" | "get_mut"
+                | "into_inner" | "take" | "as_ptr" | "try_lock" | "try_read" | "try_write"
+                | "try_borrow" | "try_borrow_mut",
+                _,
+            ) => {
+                for a in args {
+                    self.expr(a);
+                }
+                self.same(r, &inner);
+            }
+            ("set" | "store", [v, ..]) => self.into(v, r, false),
+            ("replace" | "swap", [v, ..]) => {
+                self.into(v, r, false);
+                if has_slots(out) {
+                    self.same(r, out);
+                }
+            }
+            ("update" | "replace_with", [f]) => {
+                let t = self.callback(f, std::slice::from_ref(r));
+                self.same(&t, r);
+                if has_slots(out) {
+                    self.same(r, out);
+                }
+            }
+            (n, [v, ..]) if n.starts_with("fetch_") && n != "fetch_update" => {
+                self.into(v, r, false);
+                self.same(r, out);
+                if n == "fetch_add" && self.most(v).is_none_or(|v| v >= LARGE) {
+                    self.mark(r, solve::GROWS);
+                }
+            }
+            ("compare_exchange" | "compare_exchange_weak", [a, b, ..]) => {
+                self.into(a, r, false);
+                self.into(b, r, false);
+                if let Ty::Result(x, y) = out {
+                    self.same(r, x);
+                    self.same(r, y);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     // Nothing here says what the method does with the numbers: they stay as they are.
@@ -350,7 +412,7 @@ impl<'db> Walk<'_, 'db> {
             _ if SAME.contains(&name) && args.is_empty() => return own,
             "to_string" | "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros"
             | "ilog2" | "ilog10" | "is_power_of_two" | "is_multiple_of" | "try_into" | "eq"
-            | "ne" | "lt" | "le" | "gt" | "ge" => {
+            | "ne" | "lt" | "le" | "gt" | "ge" | "is_positive" | "is_negative" => {
                 for a in args {
                     self.expr(a);
                 }
@@ -359,8 +421,12 @@ impl<'db> Walk<'_, 'db> {
             // `a.max(b)` is `Math.max(a, b)`, which takes either width.
             "min" | "max" | "clamp" if let Some(o) = first => {
                 self.link(s, o, Link::Keep);
+                // `best = best.min(x)`: the largest value only stands for "none yet".
+                let marker = if name == "min" { solve::MARKER } else { 0 };
+                self.slots.mark(s, marker);
                 for a in args {
                     let t = self.expr(a);
+                    self.mark(&t, marker);
                     if let Ty::Slot(x) = t.strip_refs() {
                         self.link(*x, o, Link::Keep);
                     }
@@ -373,14 +439,50 @@ impl<'db> Walk<'_, 'db> {
                 self.into_width(args, &both);
             }
             // The receiver's type picks the Java method, so it has the width of the result.
-            "pow" | "isqrt" | "abs" | "signum" | "abs_diff" | "div_ceil" | "div_euclid"
-            | "rem_euclid" | "midpoint" | "next_multiple_of" | "next_power_of_two"
-            | "unsigned_abs" | "checked_add" | "checked_sub" | "checked_mul" | "checked_pow"
-            | "checked_div" | "checked_rem" | "saturating_add" | "saturating_sub"
-            | "saturating_mul" | "saturating_pow" | "wrapping_add" | "wrapping_sub"
-            | "wrapping_mul" | "wrapping_pow" | "wrapping_neg" | "wrapping_shl"
-            | "wrapping_shr" | "overflowing_add" | "overflowing_sub" | "overflowing_mul"
-            | "rotate_left" | "rotate_right" | "swap_bytes" | "reverse_bits"
+            "pow"
+            | "isqrt"
+            | "abs"
+            | "signum"
+            | "abs_diff"
+            | "div_ceil"
+            | "div_euclid"
+            | "rem_euclid"
+            | "midpoint"
+            | "next_multiple_of"
+            | "next_power_of_two"
+            | "unsigned_abs"
+            | "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+            | "checked_pow"
+            | "checked_div"
+            | "checked_rem"
+            | "saturating_add"
+            | "saturating_sub"
+            | "saturating_mul"
+            | "saturating_pow"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "wrapping_pow"
+            | "wrapping_neg"
+            | "wrapping_shl"
+            | "wrapping_shr"
+            | "overflowing_add"
+            | "overflowing_sub"
+            | "overflowing_mul"
+            | "rotate_left"
+            | "rotate_right"
+            | "swap_bytes"
+            | "reverse_bits"
+            | "wrapping_abs"
+            | "saturating_abs"
+            | "saturating_neg"
+            | "checked_abs"
+            | "checked_neg"
+            | "wrapping_add_signed"
+            | "checked_add_signed"
+            | "saturating_add_signed"
                 if let Some(o) = first =>
             {
                 let to = Ty::Slot(o);
@@ -401,6 +503,10 @@ impl<'db> Walk<'_, 'db> {
                     || matches!(name, "swap_bytes" | "reverse_bits")
                 {
                     self.slots.mark(o, solve::BITS);
+                }
+                // The upper half of all 64 bits.
+                if name.starts_with("rotate_") || matches!(name, "swap_bytes" | "reverse_bits") {
+                    self.slots.mark(o, solve::LONG);
                 }
                 let given = self.into_width(args, &to);
                 if self.slots.has(o, solve::GROWS) {
@@ -1044,6 +1150,9 @@ impl<'db> Walk<'_, 'db> {
             }
             ("try_from", [a]) => {
                 self.expr(a);
+                let full = matches!(self.raw(a).strip_refs(), Ty::Int(Int::U64));
+                let bits = if full { solve::BITS } else { 0 };
+                self.mark(&out, solve::PARSED | solve::SOURCE | bits);
             }
             ("once" | "repeat", [a]) => match &out {
                 Ty::Iter(x) => self.into(a, x, true),

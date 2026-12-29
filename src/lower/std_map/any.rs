@@ -195,9 +195,7 @@ fn tested(cx: &mut Cx, m: &ast::MethodCallExpr, out: &mut Vec<Stmt>) -> Option<(
     };
     let ty = cx.convert(&target);
     let boxed = ty.boxed();
-    // Java boxes the literals of these as `Integer`.
-    let narrow = matches!(boxed.as_str(), "Byte" | "Short");
-    if narrow || !ty.is_nameable() || matches!(ty.strip_refs(), Ty::Param(_) | Ty::Fn { .. }) {
+    if !ty.is_nameable() || matches!(ty.strip_refs(), Ty::Param(_) | Ty::Fn { .. }) {
         return bad(cx, "downcast to this type");
     }
     let name = rust_name(cx, &target);
