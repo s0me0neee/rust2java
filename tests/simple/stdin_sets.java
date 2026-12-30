@@ -12,7 +12,10 @@ class Main {
         ListIterator<String> lines = STDIN.lines().toList().listIterator();
         var t = Integer.parseUnsignedInt(lines.next());
         for (int i = 0; i < t; i++) {
-            List<Long> cs = Arrays.stream(lines.next().split(" ", -1)).map(Long::parseUnsignedLong).toList();
+            List<Long> cs =
+                    Arrays.stream(lines.next().split(" ", -1))
+                            .map(Long::parseUnsignedLong)
+                            .toList();
             var hash = new HashSet<String>();
             for (long j = 0L; j < cs.get(0); j++) {
                 hash.add(lines.next());

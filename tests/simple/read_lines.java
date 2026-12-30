@@ -18,7 +18,11 @@ class Main {
 
     static Pair read_pair() throws IOException {
         String s = STDIN.readLine();
-        List<Long> v = Arrays.stream(s.strip().split("\\s+")).filter(w -> !w.isEmpty()).map(Long::parseLong).toList();
+        List<Long> v =
+                Arrays.stream(s.strip().split("\\s+"))
+                        .filter(w -> !w.isEmpty())
+                        .map(Long::parseLong)
+                        .toList();
         return new Pair(v.get(0), v.get(1));
     }
 

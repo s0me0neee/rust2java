@@ -1,3 +1,4 @@
+mod comments;
 mod emit;
 mod frontend;
 mod javafmt;
@@ -254,15 +255,24 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
                 java = javafmt::drop_unused(&java, &elsewhere);
             }
             match javafmt::relayout(&java, &blank, &lowered.hints) {
-                Some(j) => java = javafmt::explicit_imports(&j, &own_classes),
-                None if lowered.diags.is_empty() => {
-                    let (l, c) = javafmt::first_error(&java).unwrap_or_default();
-                    eprintln!(
-                        "warning: {}: generated Java doesn't parse at Java {l}:{c}; left in exact layout",
-                        unit.path.display()
-                    );
+                Some(j) => {
+                    java = javafmt::explicit_imports(&j, &own_classes);
+                    java = javafmt::wrapped(&java).unwrap_or(java);
                 }
-                None => {}
+                None => {
+                    java = comments::plain(&java);
+                    match javafmt::wrapped(&java) {
+                        Some(j) => java = j,
+                        None if lowered.diags.is_empty() => {
+                            let (l, c) = javafmt::first_error(&java).unwrap_or_default();
+                            eprintln!(
+                                "warning: {}: generated Java doesn't parse at Java {l}:{c}; left in exact layout",
+                                unit.path.display()
+                            );
+                        }
+                        None => {}
+                    }
+                }
             }
         }
         // Prefixed on line 1 so the incomplete file can't compile, and line numbers still match.

@@ -61,7 +61,8 @@ class Main {
         try {
             int n = parse("5");
             System.out.println("five " + n);
-        } catch (AppErrorException e2) {}
+        } catch (AppErrorException e2) {
+        }
         System.out.println(v);
     }
 

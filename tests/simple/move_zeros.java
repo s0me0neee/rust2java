@@ -5,7 +5,8 @@ import java.util.stream.Collectors;
 class Main {
     // `Vec::resize` as grow/shrink loops.
     static List<Integer> move_zeros(List<Integer> arr) {
-        List<Integer> out = arr.stream().filter(e -> e != 0).collect(Collectors.toCollection(ArrayList::new));
+        List<Integer> out =
+                arr.stream().filter(e -> e != 0).collect(Collectors.toCollection(ArrayList::new));
         while (out.size() < arr.size()) {
             out.add(0);
         }

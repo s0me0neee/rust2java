@@ -46,12 +46,13 @@ mod warnings;
 pub mod wide;
 pub mod writers;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ra_ap_hir::{Module, Semantics};
 use ra_ap_ide_db::{FileId, RootDatabase};
 use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, ast};
 
+use crate::comments::{self, Comment, Comments};
 use crate::frontend::{self, Unit};
 use crate::jir::{self, Expr, JavaFile};
 use crate::report::Diag;
@@ -301,7 +302,7 @@ pub struct MethodState {
 
 pub struct Lowered {
     pub file: JavaFile,
-    pub comments: BTreeMap<u32, Vec<String>>,
+    pub comments: Comments,
     pub trailer: String,
     pub last_line: u32,
     pub diags: Vec<Diag>,
@@ -690,18 +691,54 @@ pub fn lower_unit<'db>(
     }
 }
 
-fn collect_comments(cx: &Cx, root: &SyntaxNode) -> BTreeMap<u32, Vec<String>> {
-    let mut map: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for tok in root
+fn collect_comments(cx: &Cx, root: &SyntaxNode) -> Comments {
+    let mut found = Comments::default();
+    let tokens = root
         .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-    {
-        if tok.kind() == SyntaxKind::COMMENT {
-            let line = cx.line_of_offset(tok.text_range().start().into());
-            map.entry(line).or_default().push(tok.text().to_string());
-        }
+        .filter_map(|e| e.into_token());
+    for tok in tokens.filter(|t| t.kind() == SyntaxKind::COMMENT || is_doc(t.kind())) {
+        let line = cx.line_of_offset(tok.text_range().start().into());
+        let comment = Comment {
+            text: comments::to_java(tok.text(), is_doc(tok.kind())),
+            alone: tok
+                .prev_token()
+                .is_none_or(|p| p.kind() == SyntaxKind::WHITESPACE && p.text().contains('\n')),
+        };
+        found.lines.entry(line).or_default().push(comment);
     }
-    map
+    if crate::mode::simple() {
+        let items = root
+            .descendants()
+            .filter(|n| ast::Item::can_cast(n.kind()) || ast::Variant::can_cast(n.kind()));
+        found.items = items
+            .map(|n| {
+                let range = n.text_range();
+                comments::Item {
+                    start: cx.line_of_offset(range.start().into()),
+                    own: cx.line(&n),
+                    end: cx.line_of_offset(u32::from(range.end()).saturating_sub(1)),
+                }
+            })
+            .collect();
+    }
+    found
+}
+
+fn is_doc(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(kind, INNER_DOC_COMMENT | OUTER_DOC_COMMENT)
+}
+
+// The first token of `node` itself, after its doc comments and attributes.
+fn first_token(node: &SyntaxNode) -> Option<ra_ap_syntax::SyntaxToken> {
+    let above = |p: SyntaxNode| matches!(p.kind(), SyntaxKind::ATTR | SyntaxKind::DOC_COMMENT);
+    node.descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia() && !is_doc(t.kind()))
+        .find(|t| {
+            let mut inside = t.parent_ancestors().take_while(|p| p != node);
+            !inside.any(above)
+        })
 }
 
 impl<'a, 'db> Cx<'a, 'db> {
@@ -712,7 +749,7 @@ impl<'a, 'db> Cx<'a, 'db> {
         }
     }
 
-    // 1-based line where `node` starts, ignoring leading comments/attributes-trivia
+    // 1-based line where `node` starts, after its comments and attributes
     // (macro-expanded nodes map to their call site).
     pub fn line(&self, node: &SyntaxNode) -> u32 {
         if let Some(l) = self.fixed_line {
@@ -721,12 +758,8 @@ impl<'a, 'db> Cx<'a, 'db> {
         if let Some(l) = self.macro_line(node, false) {
             return l;
         }
-        let first = node
-            .descendants_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| !t.kind().is_trivia());
         let range = self.sema.original_range(node).range;
-        let start: u32 = match first {
+        let start: u32 = match first_token(node) {
             Some(t) if range == node.text_range() => t.text_range().start().into(),
             _ => range.start().into(),
         };
@@ -764,16 +797,7 @@ impl<'a, 'db> Cx<'a, 'db> {
     pub fn span(&self, node: &SyntaxNode) -> (FileId, std::ops::Range<usize>) {
         let at = self.sema.original_range(node);
         let mut range: std::ops::Range<usize> = at.range.into();
-        let first = node
-            .descendants_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| {
-                use SyntaxKind::*;
-                let doc = matches!(t.kind(), INNER_DOC_COMMENT | OUTER_DOC_COMMENT);
-                let above = |p: SyntaxNode| matches!(p.kind(), ATTR | DOC_COMMENT);
-                !doc && !t.kind().is_trivia() && !t.parent_ancestors().any(above)
-            });
-        if let Some(t) = first
+        if let Some(t) = first_token(node)
             && at.range == node.text_range()
         {
             range.start = t.text_range().start().into();

@@ -1966,10 +1966,7 @@ fn debug_mapper(cx: &mut Cx, ty: &Ty) -> Expr {
 
 // Rust's `{:?}` escaping for str/char, emitted once per file as `debug_str` on the trailer line.
 fn debug_quote(cx: &mut Cx, value: Expr, quote: char) -> Expr {
-    let helper = "static String debug_str(String s, char q) { StringBuilder b = new StringBuilder().append(q); \
-                  s.codePoints().forEach(c -> b.append(c == q ? \"\\\\\" + q : c == '\\\\' ? \"\\\\\\\\\" : c == '\\n' ? \"\\\\n\" : c == '\\r' ? \"\\\\r\" : c == '\\t' ? \"\\\\t\" : c == 0 ? \"\\\\0\" \
-                  : Character.isISOControl(c) ? \"\\\\u{\" + Integer.toHexString(c) + \"}\" : Character.toString(c))); return b.append(q).toString(); }";
-    file_helper(cx, helper);
+    file_helper(cx, include_str!("../support/helpers/debug_str.java"));
     let value = if quote == '\'' {
         Expr::call(Expr::raw("String"), "valueOf", vec![value])
     } else {

@@ -156,6 +156,16 @@ pub struct JavaFile {
     pub class: Class,
 }
 
+impl Member {
+    pub fn line(&self) -> u32 {
+        match self {
+            Member::Field { line, .. } | Member::Raw { line, .. } => *line,
+            Member::Method(m) => m.line,
+            Member::Class(c) => c.line,
+        }
+    }
+}
+
 impl Expr {
     pub fn name(s: impl Into<String>) -> Expr {
         Expr::Name(s.into())

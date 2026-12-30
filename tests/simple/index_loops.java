@@ -10,13 +10,25 @@ class Main {
     public static void main(String[] args) {
         var v = List.of(3, 1, 4, 1, 5, 9, 2, 6);
         var w = List.of(10, 20, 30);
-        List<Integer> diffs = IntStream.range(0, v.size() - 1).mapToObj(j -> v.get(j + 1) - v.get(j)).toList();
-        int dot = IntStream.range(0, Math.min(v.size(), w.size())).mapToObj(j -> v.get(j) * w.get(j)).mapToInt(x2 -> x2).sum();
-        List<String> tagged = IntStream.range(0, w.size()).mapToObj(i -> i + ":" + w.get(i)).toList();
+        List<Integer> diffs =
+                IntStream.range(0, v.size() - 1).mapToObj(j -> v.get(j + 1) - v.get(j)).toList();
+        int dot =
+                IntStream.range(0, Math.min(v.size(), w.size()))
+                        .mapToObj(j -> v.get(j) * w.get(j))
+                        .mapToInt(x2 -> x2)
+                        .sum();
+        List<String> tagged =
+                IntStream.range(0, w.size()).mapToObj(i -> i + ":" + w.get(i)).toList();
         boolean sorted = IntStream.range(0, v.size() - 1).allMatch(j -> v.get(j) <= v.get(j + 1));
         System.out.println(diffs + " " + dot + " " + tagged + " " + sorted);
-        List<Integer> big_at = IntStream.range(0, v.size()).filter(i -> v.get(i) > 4).boxed().toList();
-        int rises = (int) IntStream.range(0, v.size() - 1).filter(j -> v.get(j) < v.get(j + 1)).mapToObj(j -> v.get(j + 1) - v.get(j)).count();
+        List<Integer> big_at =
+                IntStream.range(0, v.size()).filter(i -> v.get(i) > 4).boxed().toList();
+        int rises =
+                (int)
+                        IntStream.range(0, v.size() - 1)
+                                .filter(j -> v.get(j) < v.get(j + 1))
+                                .mapToObj(j -> v.get(j + 1) - v.get(j))
+                                .count();
         System.out.println(big_at + " " + rises);
 
         String s = "hello";
@@ -32,7 +44,13 @@ class Main {
         List<String> lines = text.lines().toList();
         for (int row = 0; row < lines.size(); row++) {
             String line = lines.get(row);
-            System.out.println(row + ": " + (int) Arrays.stream(line.strip().split("\\s+")).filter(w2 -> !w2.isEmpty()).count());
+            System.out.println(
+                    row
+                            + ": "
+                            + (int)
+                                    Arrays.stream(line.strip().split("\\s+"))
+                                            .filter(w2 -> !w2.isEmpty())
+                                            .count());
         }
 
         for (int j = 0; j + 1 < v.size(); j++) {

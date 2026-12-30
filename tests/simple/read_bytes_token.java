@@ -11,14 +11,22 @@ class Main {
     static final InputStream STDIN = new BufferedInputStream(System.in);
 
     static String read_token() {
-        List<Integer> token = Stream.generate(() -> {
-            try {
-                return STDIN.read();
-            } catch (IOException ex) {
-                throw new UncheckedIOException(ex);
-            }
-        }).takeWhile(b2 -> b2 != -1).dropWhile(Character::isWhitespace).takeWhile(b -> !Character.isWhitespace(b)).collect(Collectors.toCollection(ArrayList::new));
-        return token.stream().map(b3 -> String.valueOf((char) (int) b3)).collect(Collectors.joining());
+        List<Integer> token =
+                Stream.generate(
+                                () -> {
+                                    try {
+                                        return STDIN.read();
+                                    } catch (IOException ex) {
+                                        throw new UncheckedIOException(ex);
+                                    }
+                                })
+                        .takeWhile(b2 -> b2 != -1)
+                        .dropWhile(Character::isWhitespace)
+                        .takeWhile(b -> !Character.isWhitespace(b))
+                        .collect(Collectors.toCollection(ArrayList::new));
+        return token.stream()
+                .map(b3 -> String.valueOf((char) (int) b3))
+                .collect(Collectors.joining());
     }
 
     public static void main(String[] args) {

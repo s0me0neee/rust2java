@@ -132,7 +132,8 @@ Closing braces go on the Rust closing brace's line. Chained method calls and arg
 | line 1 | `import java.util.*; import java.util.stream.*; final class Main {` (followed by whatever Rust line 1 contains; multi-module crates add `package <crate>;` and `public`) |
 | `use …;` | blank line. Imports are emitted on line 1. |
 | `#[derive(…)]` and other attributes | blank line. Derived methods are emitted on the type's closing-brace line (§7.2). |
-| comments (`//`, `/* */`, `///`, `//!`) | copied verbatim to the same line |
+| comments (`//`, `/* */`) | copied to the same line. `\u` becomes `\\u`, which Java would otherwise read as an escape, and a nested `*/` becomes `* /` |
+| doc comments (`///`, `//!`, `/** */`) | plain comments (`//`, `/* */`) on the same line, not Javadoc |
 | `fn main()` | `static void main() {…}`. The Java entry point (§9.3), any file-level fields it needs (`ARGS`, `STDIN`), and the class's closing `}` are appended to the last line of the file. |
 
 ### 4.3 Item placement
@@ -997,6 +998,7 @@ What it shows:
 A second round of cleanup on the generated Java text, after printing. Part of the output is `Expr::Raw` text that JIR passes can't see into, so a real Java parser covers what JIR can't.
 
 - **Parser.** `tree-sitter` + `tree-sitter-java`: maintained, handles Java 21 syntax (records, sealed interfaces, switch patterns), keeps comments, and gives byte ranges for in-place edits. I considered `java-lang` (typed, syn-style API) and set it aside: too young to depend on.
+- **Formatter.** The `javafmt` crate (a Rust port of google-java-format, no dependencies) breaks the lines last: 4-space AOSP style, at most 100 columns. It only moves whitespace and wraps long comments. Rust strings are not split, so a long one can still pass column 100. The crate is new, so its version is pinned; if it fails on a file, the layout from tree-sitter stays.
 - **Split of work.** tree-sitter has syntax, not types:
   - Rewrites that need types or side-effect knowledge stay in lowering, where the Rust types are known: inlining a temporary, dropping a cast, choosing `var`.
   - The post-pass does only purely syntactic edits.
@@ -1016,7 +1018,7 @@ A second round of cleanup on the generated Java text, after printing. Part of th
 ### 22.7 Status
 
 Implemented (`-s`/`--simple`; `crate::mode` holds the flag because `Ty::java()` and the printers have no `Cx`):
-- **Layout** (`javafmt.rs`). The exact-mode text is re-laid out with tree-sitter: one statement or member per line, 4-space indents, `} else {`, blank lines where the Rust file has them, static fields first. Imports are explicit and used-only. tree-sitter-java 0.23 can't parse qualified record patterns (`case Token.Num(var n)`), so `Upper.Upper(` is masked while parsing. A file that still fails to parse keeps the exact layout, with a warning.
+- **Layout** (`javafmt.rs`). The exact-mode text is re-laid out with tree-sitter: one statement or member per line, 4-space indents, `} else {`, blank lines where the Rust file has them, static fields first (with their comments). Long lines are then wrapped by google-java-format (§22.6). A comment stays with its type, enum variant, function or statement when Java has them in another order than the Rust file. Imports are explicit and used-only. tree-sitter-java 0.23 can't parse qualified record patterns (`case Token.Num(var n)`), so `Upper.Upper(` is masked while parsing. A file that still fails to parse keeps the exact layout, with a warning.
 - **Entry point.** The Rust `main` is `public static void main(String[] args)` (`argv` when the program has its own `args`). No wrapper, no exit-code mapping, no big-stack thread. `env::args()` still reads an `ARGS` field set on entry.
 - **`Result` as exceptions** (`lower/throws.rs`). A pre-pass decides per file, and the files of one crate decide together, since they call each other. When every `Result` is returned, `?`-ed, unwrapped, matched (`Ok(x)`/`Err(e)`/`_` arms) or tested with `if let`, the file is in throws mode:
   - Functions return `T`; `Ok(x)` is `x`; `Err(e)` in return position and `Err(e)?` are `throw`.

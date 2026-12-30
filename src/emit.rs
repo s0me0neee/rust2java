@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-
+use crate::comments::{Comment, Comments, Item};
 use crate::jir::*;
 
 // Line-aware printer: every node is placed on its Rust line; when Java runs long, output
@@ -10,7 +9,10 @@ pub struct Printer {
     line: u32,
     indent: usize,
     at_line_start: bool,
-    comments: BTreeMap<u32, Vec<String>>,
+    comments: Comments,
+    // Items whose comments wait for them, and the one being printed late.
+    held: Vec<Item>,
+    late: Option<Item>,
     pub report: LineReport,
     // Collapse everything onto one line (for code moved out of its place).
     flat: bool,
@@ -25,7 +27,7 @@ pub struct LineReport {
 
 pub fn print_file(
     file: &JavaFile,
-    comments: BTreeMap<u32, Vec<String>>,
+    comments: Comments,
     trailer: &str,
     last_line: u32,
 ) -> (String, LineReport) {
@@ -44,9 +46,7 @@ pub fn print_file(
     let c = &file.class;
     p.word(&format!("{} {{", c.header));
     p.indent += 1;
-    for m in &c.members {
-        p.member(m);
-    }
+    p.members(&c.members);
     p.indent -= 1;
     p.goto(last_line.max(c.close_line));
     for t in &c.trailer {
@@ -56,6 +56,7 @@ pub fn print_file(
         p.word(trailer);
     }
     p.word("}");
+    p.held.clear();
     p.flush_comments_through(u32::MAX);
     p.out.push('\n');
     (p.out, p.report)
@@ -228,11 +229,52 @@ impl Printer {
     }
 
     fn flush_comments_through(&mut self, line: u32) {
-        let keys: Vec<u32> = self.comments.range(..=line).map(|(k, _)| *k).collect();
-        for k in keys {
-            for c in self.comments.remove(&k).unwrap() {
-                self.word(&c);
+        for c in self.take_comments(0..line.saturating_add(1)) {
+            self.word(&c.text);
+        }
+    }
+
+    // The comments above `line` of an item that is printed after its place.
+    fn flush_late(&mut self, line: u32) {
+        let Some(item) = self.late.filter(|i| i.start < line) else {
+            return;
+        };
+        for c in self.take_comments(item.start..line.min(item.end + 1)) {
+            self.word(&c.inline());
+        }
+    }
+
+    fn take_comments(&mut self, lines: std::ops::Range<u32>) -> Vec<Comment> {
+        let waits = |k: &u32| self.held.iter().any(|i| (i.start..=i.end).contains(k));
+        let lines = self.comments.lines.range(lines).map(|(k, _)| *k);
+        let lines: Vec<u32> = lines.filter(|k| !waits(k)).collect();
+        let taken = lines.iter().filter_map(|k| self.comments.lines.remove(k));
+        taken.flatten().collect()
+    }
+
+    fn members(&mut self, members: &[Member]) {
+        for (i, m) in members.iter().enumerate() {
+            // Items between a type and its last `impl` come after the whole Java class, and an
+            // enum's variants after its methods.
+            let end = match m {
+                Member::Class(c) => c.close_line,
+                _ => m.line(),
+            };
+            let after = members[i + 1..].iter().map(Member::line);
+            for l in after.filter(|l| *l < end && *l != m.line()) {
+                let item = self.comments.items.iter().find(|i| i.own == l);
+                self.held.extend(item.copied());
             }
+            let item = self.held.iter().find(|i| i.own == m.line()).copied();
+            let Some(item) = item.filter(|_| m.line() < self.line) else {
+                self.member(m);
+                continue;
+            };
+            self.held.retain(|i| i.own != item.own);
+            let outer = self.late.replace(item);
+            self.member(m);
+            self.flush_late(u32::MAX);
+            self.late = outer;
         }
     }
 
@@ -240,6 +282,7 @@ impl Printer {
         if self.flat {
             return;
         }
+        self.flush_late(line);
         while self.line < line {
             self.newline();
         }
@@ -265,9 +308,7 @@ impl Printer {
                 self.goto(c.line);
                 self.word(&format!("{} {{", c.header));
                 self.indent += 1;
-                for m in &c.members {
-                    self.member(m);
-                }
+                self.members(&c.members);
                 self.indent -= 1;
                 self.goto(c.close_line);
                 for t in &c.trailer {

@@ -73,7 +73,8 @@ tasks/size.sh '<regex>' ...                    # total bytes of generated Java +
 
 Pipeline: `frontend::load` (rust-analyzer via `ra_ap_load-cargo`; a bare `.rs` is wrapped in a temp cargo
 project) → `lower::lower_unit` per module (Rust syntax + `Semantics` → JIR) → `emit` (line-aware printer) →
-in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic cleanup).
+in simple mode, `javafmt.rs` (tree-sitter-java post-pass: re-layout and syntactic cleanup), then the `javafmt` crate
+(google-java-format; named `google-java-format` in `Cargo.toml`), which wraps lines at 100 columns.
 
 - `src/frontend.rs`: the only place that loads projects. It also does `convert()` from RA types to `Ty`.
   `ra_ap_hir`/`ra_ap_syntax` are still used throughout `lower/` (`cx.sema`, `cx.db`, `ast::*`).
@@ -82,6 +83,8 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
   `Vec`/slices/arrays → `List`; `Option`→`Optional`; pairs → `Map.Entry`; 3+-tuples → `TupleN`.
 - `src/jir.rs`: the Java IR (`Expr`, `Stmt{line, kind}`, `Block`, `Method`, `Member`, `Class`, `JavaFile`).
   `Expr::Raw` text is opaque to later passes. That's why `javafmt` reparses the printed Java.
+- `src/comments.rs`: Rust comments as Java ones, with the lines of the items they belong to. In simple mode the printer
+  holds an item's comments back until the item itself is printed.
 - `src/report.rs`: prints errors and warnings with `ariadne`. `cx.unsupported`/`unsupported_help`/`error` add errors;
   `cx.warn` returns the `Diag`, to set its `label`, `help` or a second place (`also`). `lower/warnings.rs` looks for
   Rust that becomes Java with other output or speed.

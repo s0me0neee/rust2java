@@ -37,7 +37,9 @@ class Main {
             token.add(buf.get(0));
         }
 
-        return token.stream().map(b -> String.valueOf((char) (int) b)).collect(Collectors.joining());
+        return token.stream()
+                .map(b -> String.valueOf((char) (int) b))
+                .collect(Collectors.joining());
     }
 
     public static void main(String[] args) throws IOException {

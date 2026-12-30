@@ -4,6 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::comments::Comment;
+
 pub fn parse(src: &str) -> Option<Tree> {
     let mut p = Parser::new();
     p.set_language(&tree_sitter_java::LANGUAGE.into()).ok()?;
@@ -29,6 +31,19 @@ pub fn first_error(src: &str) -> Option<(usize, usize)> {
 // Normal layout: one statement or member per line, 4-space indents, blank lines where the Rust
 // source had them (`blank(l)`: Rust line `l` is empty; exact-mode Java lines are Rust lines).
 // `None` when the input doesn't parse.
+// Lines wrapped at 100 columns, as google-java-format does it. `None`: it can't parse this.
+pub fn wrapped(src: &str) -> Option<String> {
+    use google_java_format::{Options, Style, format};
+    let options = Options {
+        style: Style::Aosp,
+        format_javadoc: false,
+        // One Rust string stays one Java string.
+        reflow_long_strings: false,
+        ..Options::default()
+    };
+    format(src, &options).ok()
+}
+
 pub fn relayout(src: &str, blank: &dyn Fn(usize) -> bool, hints: &Hints) -> Option<String> {
     let masked = mask_qualified_calls(src)?;
     relayout_masked(&masked, blank, hints).map(|s| s.replace(MASK, "."))
@@ -788,6 +803,33 @@ impl Fmt<'_> {
         &self.src[n.byte_range()]
     }
 
+    // Whether `items[i]` is a field, or a comment on one.
+    fn with_field(&self, items: &[Node], i: usize) -> bool {
+        let c = items[i];
+        if !is_comment(c) {
+            return is_field(c);
+        }
+        let alone = self.moved_comment(c).is_some_and(|c| c.alone);
+        let same_row = |p: &Node| p.end_position().row == c.start_position().row;
+        if let Some(p) = i.checked_sub(1).map(|p| items[p])
+            && !alone
+            && same_row(&p)
+        {
+            return !is_comment(p) && is_field(p);
+        }
+        match items.get(i + 1) {
+            Some(n) if !self.blank_between(c, *n, false) => self.with_field(items, i + 1),
+            _ => false,
+        }
+    }
+
+    // One that was printed with an item Java has in another order.
+    fn moved_comment(&self, n: Node) -> Option<Comment> {
+        (n.kind() == "block_comment")
+            .then(|| Comment::parse(self.text(n)))
+            .flatten()
+    }
+
     // Comments opening the top class body and set off from the first member by a blank Rust
     // line: the file's own header comment.
     fn header_comments<'t>(&self, root: Node<'t>) -> Vec<Node<'t>> {
@@ -802,11 +844,16 @@ impl Fmt<'_> {
             .into_iter()
             .filter(|c| c.is_named())
             .collect();
-        let lead: Vec<Node> = items
-            .iter()
-            .copied()
-            .take_while(|c| is_comment(*c))
-            .collect();
+        let mut lead: Vec<Node> = Vec::new();
+        for c in items.iter().copied().take_while(|c| is_comment(*c)) {
+            if lead
+                .last()
+                .is_some_and(|l| self.blank_between(*l, c, false))
+            {
+                break;
+            }
+            lead.push(c);
+        }
         match (lead.last(), items.get(lead.len())) {
             (Some(last), Some(next)) if self.blank_between(*last, *next, false) => lead,
             (Some(_), None) => lead,
@@ -831,6 +878,9 @@ impl Fmt<'_> {
             if let Some(init) = self.inlined.get(&n.start_byte()) {
                 return self.render(*init, ind);
             }
+        }
+        if let Some(c) = self.moved_comment(n) {
+            return c.text;
         }
         if n.child_count() == 0 || ATOMS.contains(&n.kind()) {
             return self.text(n).trim_end().to_string();
@@ -1210,7 +1260,7 @@ impl Fmt<'_> {
 
     // Whitespace between two siblings inside one statement or expression.
     fn gap(&self, p: Node, c: Node, ind: usize) -> String {
-        if p.kind() == "line_comment" {
+        if p.kind() == "line_comment" || self.moved_comment(p).is_some() {
             return format!("\n{}", indent(ind + 1));
         }
         let gap = &self.src[p.end_byte()..c.start_byte()];
@@ -1270,9 +1320,10 @@ impl Fmt<'_> {
                 continue;
             }
             if let Some(p) = prev {
-                if is_comment(c) && p.end_position().row == c.start_position().row {
+                let alone = self.moved_comment(c).is_some_and(|c| c.alone);
+                if is_comment(c) && !alone && p.end_position().row == c.start_position().row {
                     out.push(' ');
-                    out.push_str(self.text(c));
+                    out.push_str(&self.render(c, ind));
                     prev = Some(c);
                     continue;
                 }
@@ -1359,7 +1410,12 @@ impl Fmt<'_> {
                 .is_some_and(|g| g.kind() == "program")
         {
             // Static fields first, as people write them; relative order (and so init order) is kept.
-            items.sort_by_key(|c| !is_field(*c));
+            let keys: Vec<bool> = (0..items.len())
+                .map(|i| self.with_field(&items, i))
+                .collect();
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            order.sort_by_key(|i| !keys[*i]);
+            items = order.into_iter().map(|i| items[i]).collect();
         }
         format!(
             "{{{}\n{}}}",

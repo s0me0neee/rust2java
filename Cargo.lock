@@ -573,6 +573,7 @@ dependencies = [
  "ariadne",
  "clap",
  "duct",
+ "javafmt",
  "ra_ap_hir",
  "ra_ap_ide_db",
  "ra_ap_load-cargo",
@@ -586,6 +587,12 @@ dependencies = [
  "tree-sitter-java",
  "which",
 ]
+
+[[package]]
+name = "javafmt"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b54442ba2e948d8ab155312d096800557aba3e75d9f52e9572df3b8d47983c2"
 
 [[package]]
 name = "jod-thread"

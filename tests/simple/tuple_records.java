@@ -7,7 +7,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-// Tuples the program builds: an aliased grid position, weighted edges, a set of points; map items stay entries.
+// Tuples the program builds: an aliased grid position, weighted edges, a set of points; map items
+// stay entries.
 class Main {
     static List<Pos> neighbors(Pos p, int rows, int cols) {
         int r = p.r();
@@ -49,11 +50,14 @@ class Main {
         }
         System.out.println(dist.get(new Pos(2, 2)));
 
-        var edges = new ArrayList<Edge>(List.of(new Edge(0, 1, 5L), new Edge(1, 2, 3L), new Edge(0, 2, 9L)));
-        edges.sort(Comparator.comparingLong((Edge tuple) -> {
-            long w = tuple.weight();
-            return w;
-        }));
+        var edges =
+                new ArrayList<Edge>(
+                        List.of(new Edge(0, 1, 5L), new Edge(1, 2, 3L), new Edge(0, 2, 9L)));
+        edges.sort(
+                Comparator.comparingLong((Edge tuple) -> {
+                    long w = tuple.weight();
+                    return w;
+                }));
         for (Edge item : edges) {
             int from = item.from();
             int to = item.to();
@@ -61,23 +65,43 @@ class Main {
             System.out.println(from + "->" + to + " " + weight);
         }
         long total = edges.stream().map(e -> e.weight()).mapToLong(x -> x).sum();
-        int heavy = (int) edges.stream().filter(tuple -> {
-            long w = tuple.weight();
-            return w > 4L;
-        }).count();
+        int heavy =
+                (int)
+                        edges.stream()
+                                .filter(tuple -> {
+                                    long w = tuple.weight();
+                                    return w > 4L;
+                                })
+                                .count();
         Edge edge = edges.get(0);
-        System.out.println(total + " " + heavy + " " + ("(" + edge.from() + ", " + edge.to() + ", " + edge.weight() + ")"));
+        System.out.println(
+                total
+                        + " "
+                        + heavy
+                        + " "
+                        + ("(" + edge.from() + ", " + edge.to() + ", " + edge.weight() + ")"));
 
         var seen = new HashSet<Pair>();
         seen.add(new Pair(1, 2));
         System.out.println(seen.contains(new Pair(1, 2)));
 
-        HashMap<String, Integer> scores = new ArrayList<>(List.of(Map.entry("a", 1), Map.entry("b", 2))).stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> b, HashMap::new));
-        List<String> keys = scores.entrySet().stream().map(pair -> {
-            String k = pair.getKey();
-            int v = pair.getValue();
-            return k + v;
-        }).collect(Collectors.toCollection(ArrayList::new));
+        HashMap<String, Integer> scores =
+                new ArrayList<>(List.of(Map.entry("a", 1), Map.entry("b", 2)))
+                        .stream()
+                                .collect(
+                                        Collectors.toMap(
+                                                Map.Entry::getKey,
+                                                Map.Entry::getValue,
+                                                (a, b) -> b,
+                                                HashMap::new));
+        List<String> keys =
+                scores.entrySet().stream()
+                        .map(pair -> {
+                            String k = pair.getKey();
+                            int v = pair.getValue();
+                            return k + v;
+                        })
+                        .collect(Collectors.toCollection(ArrayList::new));
         keys.sort(null);
         System.out.println(keys);
         for (int i = 0; i < edges.size(); i++) {
