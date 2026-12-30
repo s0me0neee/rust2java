@@ -276,7 +276,10 @@ fn lower_tuple_literal_let(
             lower_to_dest(cx, e, &Dest::Discard, out);
             continue;
         };
-        let ty = cx.pat_ty(p);
+        let ty = match super::std_map::ptr::array_cell_pat(cx, ip) {
+            Some(cell) => Ty::CellArray(Box::new(super::std_map::ptr::kept(cell))),
+            None => cx.pat_ty(p),
+        };
         let v = expr::lower_expr(cx, e, out);
         let v = if matches!(ty.strip_refs(), Ty::Option(_)) {
             expr::unwitness_empty(v)

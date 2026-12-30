@@ -398,6 +398,10 @@ fn lower_format_impl(
                 let (v, ty) = resolve_arg(cx, fa.syntax(), &pos, &positional, &named, &mut next);
                 let precision = precision.map(|p| hoist_count(cx, fa.syntax(), p, out));
                 let width = width.map(|w| hoist_count(cx, fa.syntax(), w, out));
+                if let Some(part) = simple_debug(cx, &v, &ty, &parsed) {
+                    parts.push(part);
+                    continue;
+                }
                 let is_string = !plain_display(&parsed, &ty, &v);
                 let counts = Counts { width, precision };
                 let text = if is_string || parsed.kind != "?" {
@@ -587,8 +591,8 @@ fn printf_piece(cx: &mut Cx, v: Expr, ty: &Ty, spec: &Spec, counts: &Counts) -> 
         match t {
             Ty::F32 | Ty::F64 if let Some(p) = counts.precision.clone() => fixed_float(cx, v, p),
             // Debug forces `.0`, Display drops it; `%s` pads whichever text this is.
-            Ty::F32 | Ty::F64 if spec.kind == "?" => debug_float(cx, v, *t == Ty::F32),
-            Ty::F32 | Ty::F64 => display_float(cx, v, *t == Ty::F32),
+            Ty::F32 | Ty::F64 if spec.kind == "?" => debug_float(cx, v),
+            Ty::F32 | Ty::F64 => display_float(cx, v),
             // Radix text (alternate prefixes) is built by the concatenation path.
             Ty::Int(_) => return None,
             _ => v,
@@ -1181,22 +1185,11 @@ fn format_one(
         return cx.unsupported(node, &format!("format argument type `{}`", ty.describe()));
     }
     let numeric = matches!(ty.strip_refs(), Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64);
-    // Simple mode: `{:?}` is Java's `toString` (`[1, 2]`, `{a=1}`, `Optional[3]`, unquoted text).
-    if crate::mode::simple()
-        && spec.kind == "?"
-        && !spec.alternate
-        && width.is_none()
-        && precision.is_none()
-        && !spec.plus
-        && !spec.zero
-        && debug_via_to_string(cx, ty)
-        && !is_target_typed(&v)
-    {
-        // A user type isn't a String: `"x" + p` needs a string on one side, `String s = p` fails.
-        if matches!(ty.strip_refs(), Ty::Adt { .. }) {
-            return Expr::call(Expr::raw("String"), "valueOf", vec![v]);
-        }
-        return unsigned_contents(v, ty);
+    if let Some((text, is_string)) = simple_debug(cx, &v, ty, spec) {
+        return match is_string {
+            true => text,
+            false => Expr::call(Expr::raw("String"), "valueOf", vec![text]),
+        };
     }
     if spec.alternate && spec.kind == "?" {
         if width.is_some() || precision.is_some() || spec.plus || spec.zero {
@@ -1246,7 +1239,7 @@ fn format_one(
         if !matches!(ty.strip_refs(), Ty::Int(_) | Ty::F32 | Ty::F64) {
             return cx.unsupported(node, "`{:e}` of a non-number");
         }
-        let sci = sci_float(cx, v, ty.strip_refs() == &Ty::F32, precision);
+        let sci = sci_float(cx, v, precision);
         if spec.kind == "E" {
             Expr::call(sci, "replace", vec![Expr::raw("'e'"), Expr::raw("'E'")])
         } else {
@@ -1449,14 +1442,11 @@ pub fn display(cx: &mut Cx, _node: &SyntaxNode, v: Expr, ty: &Ty, _out: &mut Vec
         return e;
     }
     match ty.strip_refs() {
-        Ty::F32 | Ty::F64 => display_float(cx, v, *ty.strip_refs() == Ty::F32),
+        Ty::F32 | Ty::F64 => display_float(cx, v),
         // A generic value may be a float, whose Java text differs (`2.0` for Rust's `2`).
         Ty::Param(_) => {
-            display_float(cx, Expr::raw("0.0"), false);
-            file_helper(
-                cx,
-                "static String display_any(Object o) { return o instanceof Double d ? display_float(d) : String.valueOf(o); }",
-            );
+            display_float(cx, Expr::raw("0.0"));
+            file_helper(cx, include_str!("../support/helpers/display_any.java"));
             Expr::static_call("display_any", vec![v])
         }
         // Rust prints unsigned values as such; Java's conversion is signed.
@@ -1663,6 +1653,8 @@ pub fn std_error_display(cx: &mut Cx, v: Expr, ty: &Ty) -> Option<Expr> {
 }
 
 // Adds a static helper method to this file's trailer line once.
+pub(crate) const ESC_CHAR: &str = include_str!("../support/helpers/esc_char.java");
+
 pub(crate) fn file_helper(cx: &mut Cx, decl: &str) {
     // Helpers from `src/support/helpers/*.java` span lines; the trailer keeps one line each.
     let decl = decl
@@ -1729,30 +1721,13 @@ fn rounded(cx: &mut Cx, v: Expr, p: Expr) -> Expr {
 fn fixed_float(cx: &mut Cx, v: Expr, p: Expr) -> Expr {
     cx.import("java.math.BigDecimal");
     cx.import("java.math.RoundingMode");
-    file_helper(
-        cx,
-        "static String fixed_float(double x, int p) { if (Double.isNaN(x)) return \"NaN\"; \
-         String s = Double.isInfinite(x) ? \"inf\" : new BigDecimal(Math.abs(x)).setScale(p, RoundingMode.HALF_EVEN).toPlainString(); \
-         return Double.doubleToRawLongBits(x) < 0 ? \"-\" + s : s; }",
-    );
+    file_helper(cx, include_str!("../support/helpers/fixed_float.java"));
     Expr::static_call("fixed_float", vec![v, p])
 }
 
-pub(crate) fn display_float(cx: &mut Cx, v: Expr, f32: bool) -> Expr {
+pub(crate) fn display_float(cx: &mut Cx, v: Expr) -> Expr {
     cx.import("java.math.BigDecimal");
-    // `BigDecimal.valueOf(float)` would widen first and print the double's extra digits.
-    let (t, cls, big) = if f32 {
-        ("float", "Float", "new BigDecimal(String.valueOf(x))")
-    } else {
-        ("double", "Double", "BigDecimal.valueOf(x)")
-    };
-    file_helper(
-        cx,
-        &format!(
-            "static String display_float({t} x) {{ if ({cls}.isNaN(x)) return \"NaN\"; if ({cls}.isInfinite(x)) return x > 0 ? \"inf\" : \"-inf\"; \
-             if (x == 0) return 1 / x < 0 ? \"-0\" : \"0\"; return {big}.stripTrailingZeros().toPlainString(); }}"
-        ),
-    );
+    file_helper(cx, include_str!("../support/helpers/display_float.java"));
     Expr::static_call("display_float", vec![v])
 }
 
@@ -1966,6 +1941,7 @@ fn debug_mapper(cx: &mut Cx, ty: &Ty) -> Expr {
 
 // Rust's `{:?}` escaping for str/char, emitted once per file as `debug_str` on the trailer line.
 fn debug_quote(cx: &mut Cx, value: Expr, quote: char) -> Expr {
+    file_helper(cx, ESC_CHAR);
     file_helper(cx, include_str!("../support/helpers/debug_str.java"));
     let value = if quote == '\'' {
         Expr::call(Expr::raw("String"), "valueOf", vec![value])
@@ -1994,20 +1970,7 @@ fn debug_sequence(cx: &mut Cx, v: Expr, inner: &Ty, open: &str, close: &str) -> 
 // `{:#?}`: the compact Debug text re-indented the way Rust's alternate form lays it out (one
 // item per line, trailing commas), skipping over quoted strings and chars.
 fn debug_pretty(cx: &mut Cx, compact: Expr) -> Expr {
-    let helper = concat!(
-        r#"static String debug_pretty(String s) { StringBuilder b = new StringBuilder(); int depth = 0; char q = 0; "#,
-        r#"for (int i = 0; i < s.length(); i++) { char c = s.charAt(i); "#,
-        r#"if (q != 0) { b.append(c); if (c == '\\') b.append(s.charAt(++i)); else if (c == q) q = 0; continue; } "#,
-        r#"if (c == '"' || c == '\'') { q = c; b.append(c); continue; } "#,
-        r#"if (c == '{' || c == '[' || c == '(') { char close = c == '{' ? '}' : c == '[' ? ']' : ')'; "#,
-        r#"if (i + 1 < s.length() && s.charAt(i + 1) == close) { b.append(c).append(close); i++; continue; } "#,
-        r#"depth++; b.append(c).append('\n').append("    ".repeat(depth)); if (c == '{' && i + 1 < s.length() && s.charAt(i + 1) == ' ') i++; continue; } "#,
-        r#"if (c == '}' || c == ']' || c == ')') { depth--; while (b.charAt(b.length() - 1) == ' ' || b.charAt(b.length() - 1) == '\n') b.setLength(b.length() - 1); "#,
-        r#"if (b.charAt(b.length() - 1) != ',') b.append(','); b.append('\n').append("    ".repeat(depth)).append(c); continue; } "#,
-        r#"if (c == ',') { b.append(",\n").append("    ".repeat(depth)); if (i + 1 < s.length() && s.charAt(i + 1) == ' ') i++; continue; } "#,
-        r#"b.append(c); } return b.toString(); }"#,
-    );
-    file_helper(cx, helper);
+    file_helper(cx, include_str!("../support/helpers/debug_pretty.java"));
     Expr::static_call("debug_pretty", vec![compact])
 }
 
@@ -2015,56 +1978,58 @@ fn debug_pretty(cx: &mut Cx, compact: Expr) -> Expr {
 // `.0`, collections and Options recursively, crate types through their `debug()`).
 fn debug_any(cx: &mut Cx, v: Expr) -> Expr {
     debug_quote(cx, Expr::raw("\"\""), '"');
-    debug_float(cx, Expr::raw("0.0"), false);
-    // Simple mode's named tuple records print like the tuples they stand for.
-    let records: String = crate::tuples::all()
-        .iter()
-        .map(|n| {
-            let parts: Vec<String> = n
-                .fields
-                .iter()
-                .map(|f| format!("debug_any(t.{f}())"))
-                .collect();
-            format!(
-                "if (o instanceof {} t) return \"(\" + {} + \")\"; ",
-                n.name,
-                parts.join(" + \", \" + ")
-            )
-        })
-        .collect();
-    let helper = concat!(
-        r#"static String debug_any(Object o) { if (o == null) return "()"; if (o instanceof String s) return debug_str(s, '"'); "#,
-        r#"if (o instanceof Character c) return debug_str(String.valueOf(c), '\''); if (o instanceof Double d) return debug_float(d); "#,
-        r#"if (o instanceof Optional<?> p) return p.map(x -> "Some(" + debug_any(x) + ")").orElse("None"); "#,
-        r#"if (o instanceof Map.Entry<?, ?> e) return "(" + debug_any(e.getKey()) + ", " + debug_any(e.getValue()) + ")"; "#,
-        r#"if (o instanceof Map<?, ?> m) { StringJoiner j = new StringJoiner(", ", "{", "}"); m.forEach((k, x) -> j.add(debug_any(k) + ": " + debug_any(x))); return j.toString(); } "#,
-        r#"if (o instanceof Collection<?> c) { StringJoiner j = o instanceof Set ? new StringJoiner(", ", "{", "}") : new StringJoiner(", ", "[", "]"); for (Object x : c) j.add(debug_any(x)); return j.toString(); } "#,
-        r#"try { return (String) o.getClass().getMethod("debug").invoke(o); } catch (ReflectiveOperationException e) { return String.valueOf(o); } }"#,
-    );
-    let helper = helper.replacen(
-        "if (o instanceof Map<?, ?> m)",
-        &format!("{records}if (o instanceof Map<?, ?> m)"),
-        1,
-    );
-    file_helper(cx, &helper);
+    debug_float(cx, Expr::raw("0.0"));
+    file_helper(cx, include_str!("../support/helpers/debug_any.java"));
     Expr::static_call("debug_any", vec![v])
 }
 
+// `debug_any` cases for the tuple records and `Result`, once it's known that the file has them.
+pub(crate) fn complete_debug_any(cx: &mut Cx, types: &[crate::ty::SharedType]) {
+    // A one-file program in exact mode declares its tuples on the trailer line.
+    let declared = cx
+        .file_trailer
+        .iter()
+        .filter_map(|t| t.strip_prefix("record "));
+    let names = types.iter().map(|t| t.name.as_str()).chain(declared);
+    let tuples = names.filter_map(|name| {
+        let digits = name.strip_prefix("Tuple")?.split('<').next()?;
+        let n: usize = digits.parse().ok()?;
+        let any = vec!["?"; n].join(", ");
+        let items: Vec<String> = (0..n).map(|i| format!("debug_any(t._{i}())")).collect();
+        let items = items.join(" + \", \" + ");
+        Some(format!(
+            "case Tuple{n}<{any}> t -> \"(\" + {items} + \")\"; "
+        ))
+    });
+    // Simple mode's named tuple records print like the tuples they stand for.
+    let named = crate::tuples::all().into_iter().map(|n| {
+        let items: Vec<String> = n
+            .fields
+            .iter()
+            .map(|f| format!("debug_any(t.{f}())"))
+            .collect();
+        let items = items.join(" + \", \" + ");
+        format!("case {} t -> \"(\" + {items} + \")\"; ", n.name)
+    });
+    let mut cases: String = named.chain(tuples).collect();
+    if cx.needs_result {
+        for name in ["Ok", "Err"] {
+            cases += &format!("case {name}<?, ?>(var v) -> \"{name}(\" + debug_any(v) + \")\"; ");
+        }
+    }
+    for decl in &mut cx.file_trailer {
+        if decl.starts_with("static String debug_any(") {
+            *decl = decl.replacen("default ->", &format!("{cases}default ->"), 1);
+        }
+    }
+}
+
 // Rust's `{:e}`: shortest round-trip digits (or `{:.N}` digits, rounded half-even) as d.ddde±x.
-fn sci_float(cx: &mut Cx, v: Expr, f32: bool, precision: Option<Expr>) -> Expr {
+fn sci_float(cx: &mut Cx, v: Expr, precision: Option<Expr>) -> Expr {
     cx.import("java.math.BigDecimal");
+    cx.import("java.math.MathContext");
     cx.import("java.math.RoundingMode");
-    let t = if f32 { "float" } else { "double" };
-    file_helper(
-        cx,
-        &format!(
-            "static String sci_float({t} x, int p) {{ if (Double.isNaN(x)) return \"NaN\"; if (Double.isInfinite(x)) return x > 0 ? \"inf\" : \"-inf\"; \
-             String sign = x < 0 || 1 / x < 0 ? \"-\" : \"\"; BigDecimal d = p < 0 ? new BigDecimal(String.valueOf(Math.abs(x))).stripTrailingZeros() : new BigDecimal(Math.abs(x)); \
-             if (d.signum() == 0) return sign + (p > 0 ? \"0.\" + \"0\".repeat(p) : \"0\") + \"e0\"; int e = d.precision() - d.scale() - 1; \
-             BigDecimal m = d.movePointLeft(e); if (p >= 0) {{ m = m.setScale(p, RoundingMode.HALF_EVEN); if (m.compareTo(BigDecimal.TEN) >= 0) {{ e++; m = d.movePointLeft(e).setScale(p, RoundingMode.HALF_EVEN); }} }} \
-             return sign + m.toPlainString() + \"e\" + e; }}"
-        ),
-    );
+    file_helper(cx, include_str!("../support/helpers/sci_float.java"));
     Expr::static_call(
         "sci_float",
         vec![v, precision.unwrap_or_else(|| Expr::raw("-1"))],
@@ -2072,18 +2037,9 @@ fn sci_float(cx: &mut Cx, v: Expr, f32: bool, precision: Option<Expr>) -> Expr {
 }
 
 // Rust's float Debug: Display plus a forced `.0`, and an exponent outside 1e-4..1e16.
-fn debug_float(cx: &mut Cx, v: Expr, f32: bool) -> Expr {
+fn debug_float(cx: &mut Cx, v: Expr) -> Expr {
     cx.import("java.math.BigDecimal");
-    let t = if f32 { "float" } else { "double" };
-    file_helper(
-        cx,
-        &format!(
-            "static String debug_float({t} x) {{ String s = String.valueOf(x); if (s.equals(\"NaN\") || s.equals(\"-0.0\")) return s; \
-             if (s.endsWith(\"Infinity\")) return s.startsWith(\"-\") ? \"-inf\" : \"inf\"; double a = Math.abs(x); \
-             if (a >= 1e16 || a > 0 && a < 1e-4) return s.replace(\"E\", \"e\").replace(\".0e\", \"e\"); \
-             String p = new BigDecimal(s).stripTrailingZeros().toPlainString(); return p.contains(\".\") ? p : p + \".0\"; }}"
-        ),
-    );
+    file_helper(cx, include_str!("../support/helpers/debug_float.java"));
     Expr::static_call("debug_float", vec![v])
 }
 
@@ -2098,6 +2054,26 @@ fn debug_operand(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
 
 // `{:?}`: Rust Debug as a Java expression.
 // Java's `toString` would show a `u64` past `i64::MAX` as a negative number.
+// Simple mode: `{:?}` is Java's `toString` (`[1, 2]`, `{a=1}`, `Optional[3]`, unquoted text).
+// The flag tells whether the value is a String already.
+fn simple_debug(cx: &Cx, v: &Expr, ty: &Ty, spec: &Spec) -> Option<(Expr, bool)> {
+    let applies = crate::mode::simple()
+        && spec.kind == "?"
+        && !spec.alternate
+        && spec.width.is_none()
+        && spec.precision.is_none()
+        && !spec.plus
+        && !spec.zero
+        && debug_via_to_string(cx, ty)
+        && !is_target_typed(v);
+    let is_string = match ty.strip_refs() {
+        Ty::Str => true,
+        Ty::Int(i) => i.wraps(),
+        _ => false,
+    };
+    applies.then(|| (unsigned_contents(v.clone(), ty), is_string))
+}
+
 fn unsigned_contents(v: Expr, ty: &Ty) -> Expr {
     let wraps = |t: &Ty| matches!(t.strip_refs(), Ty::Int(i) if i.wraps());
     let text = || vec![Expr::raw("Long::toUnsignedString")];
@@ -2122,7 +2098,7 @@ pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
         Ty::Unit => Expr::str_lit("()"),
         Ty::Str => debug_quote(cx, v, '"'),
         Ty::Char => debug_quote(cx, v, '\''),
-        Ty::F32 | Ty::F64 => debug_float(cx, v, *ty.strip_refs() == Ty::F32),
+        Ty::F32 | Ty::F64 => debug_float(cx, v),
         Ty::Vec(inner) | Ty::Deque(inner) => debug_sequence(cx, v, inner, "[", "]"),
         Ty::Set { t, .. } => debug_sequence(cx, v, t, "{", "}"),
         Ty::Map { k, v: value, .. } => {

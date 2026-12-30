@@ -798,6 +798,8 @@ const DUR_TRY_OF_SECS: &str = include_str!("../../support/helpers/dur_try_of_sec
 
 pub(crate) fn duration_helpers(cx: &mut Cx) {
     cx.import("java.time.Duration");
+    cx.import("java.math.BigDecimal");
+    cx.import("java.math.RoundingMode");
     super::super::fmt::file_helper(cx, DURATION_HELPERS);
 }
 

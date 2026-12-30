@@ -2277,7 +2277,7 @@ pub(super) fn lower_float_method(
                 "({cls}.isNaN({ar}) || {cls}.isNaN({br}) ? Optional.<Integer>empty() : Optional.of({cls}.compare({ar}, {br})))"
             ))
         }
-        "to_string" => crate::lower::fmt::display_float(cx, recv, fty == Ty::F32),
+        "to_string" => crate::lower::fmt::display_float(cx, recv),
         "clone" | "to_owned" => recv,
         _ => return None,
     })

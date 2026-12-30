@@ -131,4 +131,5 @@ in simple mode, `javafmt.rs` (tree-sitter-java post-pass: re-layout and syntacti
 
 - Comments: one line max, and they say *why*. No `///` docs. Generated Java should read as hand-written,
   with no needless temps, casts, or `String.valueOf` wrappers.
-- `// ` comments are allowed in `src/support/helpers/*.java`. `file_helper` strips them line by line.
+- `// ` comments are allowed in `src/support/helpers/*.java`. `file_helper` strips them line by line. The files keep
+  google-java-format layout: `UPDATE_HELPERS=1 cargo nextest run helpers_are_formatted` rewrites them.

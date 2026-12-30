@@ -1321,7 +1321,11 @@ pub(crate) const SLICE_VIEW_HELPERS: &str =
 pub(crate) const SLICE_EDIT_HELPERS: &str =
     include_str!("../../support/helpers/slice_edit_helpers.java");
 
-pub(crate) const BYTES_HELPERS: &str = include_str!("../../support/helpers/bytes_helpers.java");
+pub(crate) fn bytes_helpers(cx: &mut Cx) {
+    cx.import("java.nio.charset.StandardCharsets");
+    let helpers = include_str!("../../support/helpers/bytes_helpers.java");
+    super::super::fmt::file_helper(cx, helpers);
+}
 
 // `a..b` / `a..=b` / `..` over list `v`, as Java `[from, to)` bounds.
 fn range_ends(cx: &mut Cx, r: &ast::RangeExpr, v: &Expr, out: &mut Vec<Stmt>) -> (Expr, Expr) {
@@ -2166,7 +2170,7 @@ pub(super) fn lower_vec_method(
             })
         }
         "trim_ascii" | "trim_ascii_start" | "trim_ascii_end" => {
-            super::super::fmt::file_helper(cx, BYTES_HELPERS);
+            bytes_helpers(cx);
             let (s, e) = match name {
                 "trim_ascii" => ("true", "true"),
                 "trim_ascii_start" => ("true", "false"),

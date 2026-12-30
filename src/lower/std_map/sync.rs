@@ -9,10 +9,19 @@ pub(crate) const PHASER: &str = "java.util.concurrent.Phaser";
 
 pub const THREAD_HELPERS: &str = include_str!("../../support/helpers/thread_helpers.java");
 
+pub const THREAD_IMPORTS: [&str; 3] = [
+    "java.time.Duration",
+    CONDITION,
+    "java.util.concurrent.locks.ReentrantLock",
+];
+
 pub(crate) fn helpers(cx: &mut Cx) {
     cx.uses_threads = true;
     cx.needs_result = true;
     if cx.shared.package.is_none() {
+        for name in THREAD_IMPORTS {
+            cx.import(name);
+        }
         super::super::fmt::file_helper(cx, THREAD_HELPERS);
     }
 }

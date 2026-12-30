@@ -62,7 +62,7 @@ class Main {
     // The start.
     public static void main(String[] args) {
         Point p = new Point(1, 2);
-        System.out.println(inc(p.sum()) + " " + String.valueOf((Point) p.clone()));
+        System.out.println(inc(p.sum()) + " " + (Point) p.clone());
         System.out.println(new Kind.A() + " " + new Kind.B(2) + " " + Unit.INSTANCE);
     }
 }

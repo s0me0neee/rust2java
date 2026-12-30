@@ -313,11 +313,14 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         if lowered.thread_file {
             std::fs::write(
                 dir.join("ThreadHelpers.java"),
-                format!(
-                    "package {};\n\nimport java.util.*;\nimport java.util.function.*;\nimport java.util.stream.*;\n\nfinal class ThreadHelpers {{\n{}}}\n",
+                formatted(format!(
+                    "package {};\n\nimport java.util.*;\nimport java.util.function.*;\nimport java.util.stream.*;\n{}\nfinal class ThreadHelpers {{\n{}}}\n",
                     unit.package,
+                    lower::std_map::sync::THREAD_IMPORTS
+                        .map(|i| format!("import {i};\n"))
+                        .concat(),
                     lower::std_map::sync::THREAD_HELPERS
-                ),
+                )),
             )?;
         }
         if !single {
@@ -331,7 +334,7 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
                     "package {};\n\n{imports}{}\npublic {}\n",
                     unit.package, t.head, t.decl
                 );
-                std::fs::write(dir.join(format!("{}.java", t.name)), text)?;
+                std::fs::write(dir.join(format!("{}.java", t.name)), formatted(text))?;
             }
         }
         std::fs::write(&java_path, java)?;
@@ -395,6 +398,11 @@ fn embedded_result() -> String {
 }
 
 // Class files go to a temporary directory so `--run` leaves only the .java behind.
+// For files of helpers and tuples, which match no Rust lines.
+fn formatted(java: String) -> String {
+    javafmt::wrapped(&java).unwrap_or(java)
+}
+
 fn java_tool(name: &str) -> Result<PathBuf> {
     which::which(name)
         .with_context(|| format!("`{name}` isn't on PATH; --run needs a JDK, version 21 or newer"))

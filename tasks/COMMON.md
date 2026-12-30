@@ -32,8 +32,7 @@ Java 21 standard library (records, pattern-matching `switch`/`instanceof`, `Stri
   Extra Java needed for one Rust line goes on that same line (push several `Stmt`s with the same line).
 - **Java standard library only.** No new helper classes/functions. The only generated non-std code is
   `Result`/`Ok`/`Err` (src/support/Result.java, appended to the output file), `TupleN` records (`items::need_tuple`),
-  the user's own types, and the existing small per-file helpers: `debug_str`/`debug_float`/`display_float` and
-  the rest in `fmt.rs`, plus `src/support/helpers/*.java`. All go through `fmt::file_helper` and are emitted only when used.
+  the user's own types, and the existing small per-file helpers in `src/support/helpers/*.java`. All go through `fmt::file_helper` and are emitted only when used.
   If std can't express something in one line, hoist temporaries into `out` (same line) or use a stream.
 - **Keep Rust names** (`snake_case` stays). Java keywords get `_` suffix via `escape_keyword`.
 - **Never silently mistranslate.** If something isn't supported, call `cx.unsupported(node, "what")`.

@@ -152,10 +152,10 @@ pub fn take_shared_types() -> Vec<SharedType> {
         })
         .collect();
     if MUT_REF_SEEN.with(|s| s.replace(false)) {
-        let (head, decl) = MUT_REF.split_once('\n').unwrap_or(("", MUT_REF));
+        let (head, decl) = MUT_REF.split_at(MUT_REF.find("record ").unwrap_or(0));
         out.push(SharedType {
             name: "MutRef".into(),
-            head,
+            head: head.trim_end(),
             decl: decl.trim_end().into(),
         });
     }

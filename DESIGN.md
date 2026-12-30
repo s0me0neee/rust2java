@@ -463,7 +463,7 @@ The format string is compiled at transpile time into plain Java:
 | `println!("x = {}, y = {}", x, y)` (Display of ints, strings, chars, bools) | `System.out.println("x = " + x + ", y = " + y);` |
 | `{}` of `f32`/`f64` | `display_float(f)`: per-file static helper (like `debug_float`). Shortest digits via `BigDecimal(..).stripTrailingZeros().toPlainString()`, so `1.0` prints `1` and there is never exponent notation; `NaN`, `inf`, `-inf` and `-0` as in Rust. |
 | `{}` of a `Display` user type | concatenated directly (its `toString()`) |
-| `{}` of a generic `T: Display` | `display_any(x)`: per-file helper; a `Double` goes through `display_float`, anything else `String.valueOf` |
+| `{}` of a generic `T: Display` | `display_any(x)`: per-file helper; a `Double` or `Float` goes through `display_float`, anything else `String.valueOf` |
 | `{:?}` | a type-directed inline expression (below) |
 | `{:#?}` | `debug_pretty(<compact debug>)`: per-file static helper that re-indents the compact text the way Rust's alternate form does (one item per line, trailing commas), skipping quoted strings/chars. A manual `impl Debug` built with `write!` gets re-indented too (Rust would print it unchanged). |
 | width, precision, alignment, `+`, `0`, `x`, `X`, `o`, `b` | `System.out.printf("%5d\n", n)` / `String.format`. Alignment is type-aware: Rust left-aligns strings by default and right-aligns numbers. `{:>8}` → `%8s`, `{:<8}` → `%-8s`, `{:08.3}` → `%08.3f` in simple mode, `{:x}` → `%x`, `{:b}` → `Integer.toBinaryString`. |
@@ -635,7 +635,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 | `@FunctionalInterface interface Fn3<…>`, `Consumer3<…>` etc. | a closure with 3+ parameters is used | one line after the program's class (its own file in multi-module crates) |
 | `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12). Other files of the crate import them from `Main`. |
 | `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.2). A crate of several files has them once, in `ThreadHelpers.java`: they must share one lock. |
-| per-file static helpers: `debug_str`, `debug_float`, `display_float`, `fixed_float`, `debug_any`, `debug_pretty`, `sci_float`, … (built in `lower/fmt.rs`), and `src/support/helpers/*.java` (128-bit math, ASCII char/str, paths and fs, slices, durations, `try_fold`, generic arithmetic, …) | a call needs one; there is no exact one-line std form | on the last line, via `fmt::file_helper`. The simple-mode post-pass drops the ones nothing calls. |
+| per-file static helpers, one file per group in `src/support/helpers/*.java` (`debug_str`, `debug_float`, `display_float`, `debug_any`, `debug_pretty`, …; 128-bit math, ASCII char/str, paths and fs, slices, durations, `try_fold`, generic arithmetic, …) | a call needs one; there is no exact one-line std form | on the last line, via `fmt::file_helper`. The simple-mode post-pass drops the ones nothing calls. The files are in google-java-format layout, which a unit test checks (`UPDATE_HELPERS=1` rewrites them). |
 
 ---
 
@@ -813,6 +813,8 @@ Programs that hit these compile and run, but can print something different from 
 | Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. A file with such text in a literal gets a warning. |
 | `{:.N}` in simple mode | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). Infinity prints as `Infinity`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
+| `log2` | Java has none; the result can be off in the last digit when it isn't a whole number. |
+| `{:?}` of rare characters | Rust escapes what its Unicode tables call unprintable. Java 21's tables are older, so some recently added characters are escaped, and a few combining marks aren't. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
 | Threads | One runs at a time (§12.2): same output, no parallel speedup. Thread names are not supported. |
 | `impl Drop`, `async fn` | Reported as errors: Java has no destructors, and async is a non-goal. |

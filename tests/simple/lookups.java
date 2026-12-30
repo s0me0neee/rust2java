@@ -68,25 +68,35 @@ class Main {
         }
     }
 
-    static String debug_str(String s, char q) {
-        StringBuilder b = new StringBuilder().append(q);
+    static String debug_str(String s, char quote) {
+        StringBuilder b = new StringBuilder().append(quote);
         s.codePoints()
-                .forEach(c ->
-                        b.append(
-                                switch (c) {
-                                    case '\\' -> "\\\\";
-                                    case '\n' -> "\\n";
-                                    case '\r' -> "\\r";
-                                    case '\t' -> "\\t";
-                                    case 0 -> "\\0";
-                                    default ->
-                                            c == q
-                                                    ? "\\" + q
-                                                    : Character.isISOControl(c)
-                                                            ? "\\u{" + Integer.toHexString(c) + "}"
-                                                            : Character.toString(c);
-                                }));
-        return b.append(q).toString();
+                .forEach(c -> {
+                    boolean other = c != quote && (c == '"' || c == '\'');
+                    b.append(other ? Character.toString(c) : esc_char(c));
+                });
+        return b.append(quote).toString();
+    }
+
+    static String esc_char(int c) {
+        return switch (c) {
+            case 0 -> "\\0";
+            case '\t' -> "\\t";
+            case '\r' -> "\\r";
+            case '\n' -> "\\n";
+            case '\\' -> "\\\\";
+            case '\'' -> "\\'";
+            case '"' -> "\\\"";
+            default -> {
+                String s = Character.toString(c);
+                boolean hidden = (c < ' ' || c > '~') && s.matches("[\\p{C}\\p{Z}\\p{Mn}\\p{Me}]");
+                yield hidden ? esc_unicode(c) : s;
+            }
+        };
+    }
+
+    static String esc_unicode(int c) {
+        return "\\u{" + Integer.toHexString(c) + "}";
     }
 
     record Pair(String name, long price) {}

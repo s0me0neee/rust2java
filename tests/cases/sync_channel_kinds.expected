@@ -1,0 +1,10 @@
+[0, 1, 2, 10, 11, 12, 20, 21, 22] [0, 1, 2]
+Ok("a")
+b c Err(Disconnected) Err(RecvError)
+Err(Empty) Err(Timeout)
+Ok(4) 0
+true
+true
+7 0
+30 [11, 2, 13, 4]
+true

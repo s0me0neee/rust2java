@@ -1174,13 +1174,20 @@ impl Fmt<'_> {
                         .child_by_field_name("right")
                         .filter(|o| !is_value_of(*o, self.src))
                 };
+                // The parentheses of `valueOf((a ? b : c))` would go too.
+                let mut bare = arg;
+                while bare.kind() == "parenthesized_expression" {
+                    let Some(inner) = bare.named_child(0) else {
+                        return n;
+                    };
+                    bare = inner;
+                }
                 let tight = matches!(
-                    arg.kind(),
+                    bare.kind(),
                     "identifier"
                         | "field_access"
                         | "method_invocation"
                         | "array_access"
-                        | "parenthesized_expression"
                         | "decimal_integer_literal"
                         | "character_literal"
                         | "object_creation_expression"
@@ -1957,6 +1964,38 @@ mod tests {
 
     fn layout(src: &str) -> String {
         relayout(src, &|_| false, &Hints::default()).unwrap()
+    }
+
+    // `UPDATE_HELPERS=1` rewrites the files.
+    #[test]
+    fn helpers_are_formatted() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/support");
+        let helpers = std::fs::read_dir(format!("{dir}/helpers")).unwrap();
+        let result = format!("{dir}/Result.java").into();
+        for path in helpers.map(|f| f.unwrap().path()).chain([result]) {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let whole = text.starts_with("package ");
+            let java = if whole {
+                super::wrapped(&text)
+            } else {
+                super::wrapped(&format!("class Main {{\n{text}}}\n"))
+            };
+            let java = java.unwrap_or_else(|| panic!("{} doesn't parse", path.display()));
+            let want = if whole {
+                java
+            } else {
+                let body = java.trim_start_matches("class Main {\n");
+                let lines = body.strip_suffix("}\n").unwrap().lines();
+                lines
+                    .map(|l| format!("{}\n", l.strip_prefix("    ").unwrap_or(l)))
+                    .collect()
+            };
+            if std::env::var("UPDATE_HELPERS").is_ok() {
+                std::fs::write(&path, want).unwrap();
+            } else {
+                assert_eq!(text, want, "{}", path.display());
+            }
+        }
     }
 
     #[test]

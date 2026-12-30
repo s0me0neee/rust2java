@@ -639,6 +639,8 @@ pub fn lower_unit<'db>(
             *e = None;
         }
     }
+    let shared_types = crate::ty::take_shared_types();
+    fmt::complete_debug_any(&mut cx, &shared_types);
     let mut diags = std::mem::take(&mut cx.diags);
     // Whatever else is wrong in the file may only follow from these.
     let parse = ast::SourceFile::parse(&text, ra_ap_syntax::Edition::Edition2024);
@@ -681,7 +683,7 @@ pub fn lower_unit<'db>(
         needs_result: cx.needs_result || !single && cx.shared.threads,
         thread_file: !single && cx.shared.threads,
         learned: cx.learned.into_inner(),
-        shared_types: crate::ty::take_shared_types(),
+        shared_types,
         blank_lines: text
             .lines()
             .enumerate()

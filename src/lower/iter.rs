@@ -2103,25 +2103,17 @@ fn lower_source(
             } else {
                 (Expr::raw("-1"), lower_arg(cx, &args[0], out))
             };
-            let rev = Expr::raw(if base.starts_with('r') {
-                "true"
+            let parts = if base.starts_with('r') {
+                Expr::static_call("slice_rsplit", vec![recv, p, n])
             } else {
-                "false"
-            });
-            let inclusive = Expr::raw(if base == "split_inclusive" {
-                "true"
-            } else {
-                "false"
-            });
-            Expr::call(
-                Expr::static_call("slice_split", vec![recv, p, n, rev, inclusive]),
-                "stream",
-                vec![],
-            )
+                let inclusive = (base == "split_inclusive").to_string();
+                Expr::static_call("slice_split", vec![recv, p, n, Expr::raw(inclusive)])
+            };
+            Expr::call(parts, "stream", vec![])
         }
         // `[u8]::escape_ascii` yields the bytes of the escaped text.
         (Ty::Vec(_), "escape_ascii") => {
-            super::fmt::file_helper(cx, super::std_map::coll::BYTES_HELPERS);
+            super::std_map::coll::bytes_helpers(cx);
             Expr::call(
                 Expr::call(Expr::static_call("esc_ascii", vec![recv]), "chars", vec![]),
                 "boxed",
@@ -2129,7 +2121,7 @@ fn lower_source(
             )
         }
         (Ty::Vec(_), "utf8_chunks") => {
-            super::fmt::file_helper(cx, super::std_map::coll::BYTES_HELPERS);
+            super::std_map::coll::bytes_helpers(cx);
             let chunks = Expr::call(
                 Expr::static_call("utf8_chunks", vec![recv]),
                 "stream",
@@ -2239,19 +2231,15 @@ fn lower_source(
         }
         // `escape_*` iterate the chars of the escaped text.
         (Ty::Char | Ty::Str, "escape_debug" | "escape_default" | "escape_unicode") => {
+            super::fmt::file_helper(cx, super::fmt::ESC_CHAR);
             super::fmt::file_helper(cx, super::std_map::ESC_HELPER);
             let text = if recv_ty.strip_refs() == &Ty::Char {
                 Expr::call(Expr::raw("String"), "valueOf", vec![recv])
             } else {
                 recv
             };
-            let mode = match name {
-                "escape_debug" => "'d'",
-                "escape_default" => "'e'",
-                _ => "'u'",
-            };
             lambda_params!(cx; c);
-            let escaped = Expr::static_call("esc", vec![text, Expr::raw(mode)]);
+            let escaped = Expr::static_call(name, vec![text]);
             Expr::call(
                 Expr::call(escaped, "chars", vec![]),
                 "mapToObj",
@@ -2274,33 +2262,21 @@ fn lower_source(
         ) => {
             super::fmt::file_helper(cx, super::std_map::STR_MATCH_HELPERS);
             let pat = match char_predicate(cx, &args[0], out) {
-                Some(p) => Expr::Cast("Predicate<Character>".into(), Box::new(p)),
+                Some(p) => p,
                 None => match text_pattern(cx, &args[0], out) {
                     Ok(p) => p,
                     Err(_) => return cx.unsupported(m.syntax(), &format!("{name}() pattern")),
                 },
             };
             let s = ensure_simple(cx, recv, &recv_ty, line, out);
-            let rev = Expr::raw(if name.starts_with('r') {
-                "true"
-            } else {
-                "false"
-            });
             match name {
-                "split_inclusive" => Expr::call(
-                    Expr::static_call("str_split", vec![s, pat, Expr::raw("true")]),
-                    "stream",
-                    vec![],
-                ),
+                "split_inclusive" => Expr::call(str_split(s, pat, true), "stream", vec![]),
                 "rsplit_terminator" => {
                     let parts = super::std_map::push_local(
                         cx,
                         line,
                         "List<String>".into(),
-                        Some(Expr::static_call(
-                            "str_split",
-                            vec![s, pat, Expr::raw("false")],
-                        )),
+                        Some(str_split(s, pat, false)),
                         out,
                         "parts",
                     );
@@ -2320,7 +2296,14 @@ fn lower_source(
                         };
                         expr::tuple_expr(cx, &item_ty, vec![Expr::raw(format!("{mm}[0]")), piece])
                     };
-                    let found = Expr::static_call("str_matches", vec![s, pat, rev]);
+                    let found = Expr::static_call(
+                        if name.starts_with('r') {
+                            "str_rmatches"
+                        } else {
+                            "str_matches"
+                        },
+                        vec![s, pat],
+                    );
                     Expr::call(
                         Expr::call(found, "stream", vec![]),
                         "map",
@@ -2929,6 +2912,12 @@ fn lower_adaptor(
 
 // Lexicographic comparison of two iterators; a `null` element comparison (NaN) makes the whole
 // comparison undefined, like Rust's `partial_cmp`.
+fn str_split(s: Expr, pat: Expr, inclusive: bool) -> Expr {
+    let matches = Expr::static_call("str_matches", vec![s.clone(), pat]);
+    let inclusive = Expr::raw(inclusive.to_string());
+    Expr::static_call("str_split", vec![s, matches, inclusive])
+}
+
 const LEX_CMP: &str = include_str!("../support/helpers/lex_cmp.java");
 
 pub(crate) const IS_SORTED: &str = include_str!("../support/helpers/is_sorted.java");

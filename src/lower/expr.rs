@@ -511,6 +511,7 @@ pub fn lower_path_expr(cx: &mut Cx, p: &ast::PathExpr) -> Expr {
 const GENERIC_ARITH: &str = include_str!("../support/helpers/generic_arith.java");
 const GENERIC_BITS: &str = include_str!("../support/helpers/generic_bits.java");
 
+const GENERIC_BIG_ARITH: &str = include_str!("../support/helpers/generic_big_arith.java");
 const GENERIC_NEG: &str = include_str!("../support/helpers/generic_neg.java");
 
 fn generic_arith(cx: &mut Cx, l: Expr, sym: char, r: Expr) -> Expr {
@@ -528,10 +529,12 @@ fn generic_arith(cx: &mut Cx, l: Expr, sym: char, r: Expr) -> Expr {
             format!("case {java} x -> switch (op) {{ {cases}default -> throw new UnsupportedOperationException(); }};\n")
         })
         .collect();
-    let helper = helper.replace(
-        "default -> throw new Unsupp",
-        &format!("{arms}default -> throw new Unsupp"),
-    );
+    let mut arms = arms;
+    if uses_128_bits(cx) {
+        super::fmt::file_helper(cx, GENERIC_BIG_ARITH);
+        arms.push_str("case BigInteger x -> big_arith(x, op, (BigInteger) b);\n");
+    }
+    let helper = helper.replacen("default ->", &format!("{arms}default ->"), 1);
     super::fmt::file_helper(cx, &helper);
     Expr::static_call(name, vec![l, Expr::raw(format!("'{sym}'")), r])
 }
@@ -541,9 +544,25 @@ fn generic_neg(cx: &mut Cx, v: Expr) -> Expr {
         .into_iter()
         .map(|(java, _)| format!("case {java} x -> x.neg();\n"))
         .collect();
-    let helper = GENERIC_NEG.replace("default -> throw", &format!("{arms}default -> throw"));
+    let mut arms = arms;
+    if uses_128_bits(cx) {
+        arms.push_str("case BigInteger x -> x.negate();\n");
+    }
+    let helper = GENERIC_NEG.replacen("default ->", &format!("{arms}default ->"), 1);
     super::fmt::file_helper(cx, &helper);
     Expr::static_call("neg_of", vec![v])
+}
+
+fn uses_128_bits(cx: &mut Cx) -> bool {
+    let files = super::items::crate_files(cx);
+    let uses = files.iter().any(|f| {
+        let text = f.text().to_string();
+        text.contains("i128") || text.contains("u128")
+    });
+    if uses {
+        cx.import("java.math.BigInteger");
+    }
+    uses
 }
 
 // The crate's types implementing the operator traits `ops`, with their operators and Java methods.
