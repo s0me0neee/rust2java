@@ -54,6 +54,12 @@ pub fn load(inputs: &[PathBuf]) -> Result<Project> {
     };
     let (db, vfs, _) = load_workspace_at(&root, &cargo_config, &load_config, &|_| {})
         .with_context(|| format!("loading {}", root.display()))?;
+    let is_core = |k: &Crate| k.display_name(&db).is_some_and(|n| n.to_string() == "core");
+    if !Crate::all(&db).iter().any(is_core) {
+        bail!(
+            "the Rust standard library's source is missing; install it with `rustup component add rust-src`"
+        );
+    }
     Ok(Project {
         db,
         vfs,

@@ -362,7 +362,11 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
             }
             ast::Item::Static(s) => {
                 if s.mut_token().is_some() {
-                    cx.unsupported(s.syntax(), "static mut");
+                    cx.unsupported_help(
+                        s.syntax(),
+                        "static mut",
+                        "use a `static` atomic or `Mutex`, or pass the value along",
+                    );
                     continue;
                 }
                 if let Some(m) = lower_const(cx, s.name(), s.ty(), s.body(), s.syntax()) {
@@ -399,6 +403,54 @@ fn lower_items(cx: &mut Cx, items: &[ast::Item], members: &mut Vec<Member>) {
             }
         }
     }
+}
+
+// Constants and functions declared inside functions all become members of one class: a second `N`
+// is `N_1`.
+pub fn local_names(
+    sema: &ra_ap_hir::Semantics<'_, ra_ap_ide_db::RootDatabase>,
+    file: &SyntaxNode,
+) -> std::collections::HashMap<ModuleDef, String> {
+    let items = || file.descendants().filter_map(ast::Item::cast);
+    let name_of = |i: &ast::Item| match i {
+        ast::Item::Const(c) => c.name(),
+        ast::Item::Static(s) => s.name(),
+        ast::Item::Fn(f) => f.name(),
+        _ => None,
+    };
+    let is_local = |i: &ast::Item| {
+        i.syntax()
+            .parent()
+            .is_some_and(|p| ast::StmtList::can_cast(p.kind()))
+    };
+    let is_fn = |i: &ast::Item| matches!(i, ast::Item::Fn(_));
+    let mut taken: std::collections::HashSet<(bool, String)> = items()
+        .filter(|i| !is_local(i))
+        .filter_map(|i| Some((is_fn(&i), name_of(&i)?.text().to_string())))
+        .collect();
+    let mut names = std::collections::HashMap::new();
+    for i in items().filter(is_local) {
+        let def = match &i {
+            ast::Item::Const(c) => sema.to_def(c).map(ModuleDef::Const),
+            ast::Item::Static(s) => sema.to_def(s).map(ModuleDef::Static),
+            ast::Item::Fn(f) => sema.to_def(f).map(ModuleDef::Function),
+            _ => None,
+        };
+        let (Some(def), Some(name)) = (def, name_of(&i)) else {
+            continue;
+        };
+        let name = name.text().to_string();
+        let mut java = name.clone();
+        let mut n = 0;
+        while !taken.insert((is_fn(&i), java.clone())) {
+            n += 1;
+            java = format!("{name}_{n}");
+        }
+        if n > 0 {
+            names.insert(def, java);
+        }
+    }
+    names
 }
 
 // A Rust method name as a Java method: keywords get `_`, and so do names Java reserves as final
@@ -445,7 +497,10 @@ pub fn method_java_name(cx: &Cx, func: ra_ap_hir::Function) -> String {
             return format!("{name}{suffix}");
         }
     }
-    escape_keyword(&name)
+    match cx.local_names.get(&ModuleDef::Function(func)) {
+        Some(n) => n.clone(),
+        None => escape_keyword(&name),
+    }
 }
 
 fn class_name_of(header: &str) -> String {
@@ -1624,7 +1679,11 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
                 match tname.as_str() {
                     // Java has no destructors: whatever `drop` prints would silently vanish.
                     "Drop" => {
-                        cx.unsupported(imp.syntax(), "`impl Drop` (Java has no destructors)");
+                        cx.unsupported_help(
+                            imp.syntax(),
+                            "`impl Drop` (Java has no destructors)",
+                            "call a method of your own where the value goes out of scope",
+                        );
                         continue;
                     }
                     "Display" => {
@@ -2415,7 +2474,11 @@ fn lower_fn_sig(
     cx.enter_method();
     let name = f.name().map(|n| n.text().to_string()).unwrap_or_default();
     if f.async_token().is_some() {
-        cx.unsupported(f.syntax(), "`async fn` (a non-goal)");
+        cx.unsupported_help(
+            f.syntax(),
+            "`async fn` (a non-goal)",
+            "write it as a plain `fn`, with `std::thread` if it has to wait",
+        );
     }
     let def = cx.sema.to_fn_def(f);
     cx.fn_def = def;
@@ -3104,6 +3167,11 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
             _ => Expr::raw(name),
         }
     };
+    if let Some(n) = cx.local_names.get(&def)
+        && !matches!(def, ModuleDef::Function(_))
+    {
+        return Expr::raw(n.clone());
+    }
     match def {
         ModuleDef::Const(c) => {
             let n = escape_keyword(
@@ -3173,7 +3241,10 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
                     "function value that needs `T::default()`, `parse::<T>()`, `T::f()` or a const generic from its caller",
                 );
             }
-            let name = escape_keyword(f.name(db).as_str());
+            let name = match cx.local_names.get(&def) {
+                Some(n) => n.clone(),
+                None => escape_keyword(f.name(db).as_str()),
+            };
             // A method reference's qualifier is the type for impl methods, else the module class.
             if let Some(assoc) = f.as_assoc_item(db)
                 && let AssocItemContainer::Impl(imp) = assoc.container(db)
@@ -3519,7 +3590,14 @@ fn lower_const(
     body: Option<ast::Expr>,
     node: &SyntaxNode,
 ) -> Option<Member> {
-    let name = name?.text().to_string();
+    let def = match ast::Const::cast(node.clone()) {
+        Some(c) => cx.sema.to_def(&c).map(ModuleDef::Const),
+        None => ast::Static::cast(node.clone())
+            .and_then(|s| cx.sema.to_def(&s))
+            .map(ModuleDef::Static),
+    };
+    let own = def.and_then(|d| cx.local_names.get(&d).cloned());
+    let name = own.unwrap_or(name?.text().to_string());
     // `static N: AtomicU64`: the one-element array its initializer builds.
     let cell = ast::Static::cast(node.clone())
         .and_then(|st| cx.sema.to_def(&st))

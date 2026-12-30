@@ -4,6 +4,7 @@ mod javafmt;
 mod jir;
 mod lower;
 mod mode;
+mod report;
 mod tuples;
 mod ty;
 
@@ -14,6 +15,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use ra_ap_hir::Semantics;
+use ra_ap_syntax::AstNode;
 
 const RESULT_JAVA: &str = include_str!("support/Result.java");
 
@@ -112,6 +114,9 @@ fn run() -> Result<ExitCode> {
     if args.line_report && matches!(target, Target::Stdout) {
         bail!("--line-report needs an output directory or file");
     }
+    if args.run {
+        java_tool("javac")?;
+    }
     mode::set_simple(args.simple);
     let project = frontend::load(&args.inputs)?;
     ra_ap_hir::attach_db(&project.db, || transpile(&args, &target, &project))
@@ -120,7 +125,7 @@ fn run() -> Result<ExitCode> {
 fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Result<ExitCode> {
     let sema = Semantics::new(&project.db);
     let mut outputs: BTreeMap<String, Output> = BTreeMap::new();
-    let mut errors = 0;
+    let (mut errors, mut warnings) = (0, 0);
     let units = project.units();
     // A crate that is one source file becomes one Java file with everything in it.
     let single =
@@ -175,27 +180,17 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
             break all;
         }
     };
+    let sources: Vec<report::Source> = units
+        .iter()
+        .map(|u| {
+            let text = sema.parse(u.file_id).syntax().text().to_string();
+            report::Source::new(u.file_id.file_id(&project.db), &u.path, text)
+        })
+        .collect();
     let mut printed = Vec::new();
     for (unit, mut lowered) in units.iter().zip(all) {
         let single = single(unit);
-        for d in &lowered.diags {
-            eprintln!(
-                "error: {}:{}:{}: {}",
-                unit.path.display(),
-                d.line,
-                d.col,
-                d.msg
-            );
-        }
-        for d in &lowered.warnings {
-            eprintln!(
-                "warning: {}:{}:{}: {}",
-                unit.path.display(),
-                d.line,
-                d.col,
-                d.msg
-            );
-        }
+        warnings += report::show(&sources, &lowered.diags, &lowered.warnings);
         errors += lowered.diags.len();
         if single {
             lowered.file.package.clear();
@@ -346,8 +341,15 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         };
         outputs.insert(unit.package.clone(), output);
     }
+    let counts: Vec<String> = [(errors, "error"), (warnings, "warning")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| report::count(*n, what))
+        .collect();
+    if errors > 0 || !counts.is_empty() && !args.quiet {
+        eprintln!("{}", counts.join(", "));
+    }
     if errors > 0 {
-        eprintln!("{errors} error(s)");
         return Ok(ExitCode::from(1));
     }
     if args.run {
@@ -383,6 +385,11 @@ fn embedded_result() -> String {
 }
 
 // Class files go to a temporary directory so `--run` leaves only the .java behind.
+fn java_tool(name: &str) -> Result<PathBuf> {
+    which::which(name)
+        .with_context(|| format!("`{name}` isn't on PATH; --run needs a JDK, version 21 or newer"))
+}
+
 fn compile_and_run(output: &Output, program_args: &[String]) -> Result<i32> {
     let tmp = tempfile::tempdir()?;
     let classes = tmp.path().to_path_buf();
@@ -396,7 +403,7 @@ fn compile_and_run(output: &Output, program_args: &[String]) -> Result<i32> {
             (sources, format!("{package}.Main"))
         }
     };
-    let javac = which::which("javac").context("javac not found on PATH")?;
+    let javac = java_tool("javac")?;
     let status = Command::new(javac)
         .arg("-d")
         .arg(&classes)
@@ -405,7 +412,7 @@ fn compile_and_run(output: &Output, program_args: &[String]) -> Result<i32> {
     if !status.success() {
         anyhow::bail!("javac failed for {}", sources[0].display());
     }
-    let java = which::which("java").context("java not found on PATH")?;
+    let java = java_tool("java")?;
     let status = Command::new(java)
         .arg("-cp")
         .arg(&classes)

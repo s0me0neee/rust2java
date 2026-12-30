@@ -749,6 +749,19 @@ impl<'db> Walk<'_, 'db> {
                 PathResolution::Local(l) => self.known.get(&l).copied(),
                 PathResolution::Def(ModuleDef::Const(c)) => {
                     use ra_ap_hir::HasSource;
+                    // `i32::MAX as usize + 1`
+                    if !is_local(self.db, c.module(self.db)) {
+                        let text = p.syntax().text().to_string();
+                        return match text.rsplit("::").nth(1)? {
+                            _ if !text.ends_with("::MAX") => None,
+                            "u8" => Some(u8::MAX as u128),
+                            "i32" => Some(i32::MAX as u128),
+                            "u32" => Some(u32::MAX as u128),
+                            "i64" => Some(i64::MAX as u128),
+                            "u64" => Some(u64::MAX as u128),
+                            _ => None,
+                        };
+                    }
                     let src = is_local(self.db, c.module(self.db)).then(|| c.source(self.db))??;
                     self.most(&src.value.body()?)
                 }
@@ -760,6 +773,12 @@ impl<'db> Walk<'_, 'db> {
                     Ty::Int(Int::U8) => Some(self.most(&inner).unwrap_or(255)),
                     Ty::Int(Int::U16) | Ty::Char => Some(0x10_FFFF),
                     Ty::Bool => Some(1),
+                    // `(x as i8) as u32`
+                    Ty::Int(i) if !i.is_unsigned() && self.maybe_negative(&inner, 3) => {
+                        let to = self.raw(e);
+                        let signed = matches!(to.strip_refs(), Ty::Int(i) if !i.is_unsigned());
+                        self.most(&inner).filter(|_| signed)
+                    }
                     _ => self.most(&inner),
                 }
             }
@@ -795,9 +814,10 @@ impl<'db> Walk<'_, 'db> {
     }
 
     // Whether `usize::MAX` at `e` is computed with or shown, not just compared or stored.
-    fn computes_with(&self, e: &ast::Expr) -> bool {
-        let mut at = e.syntax().parent();
-        while let Some(p) = at.clone().and_then(ast::Expr::cast) {
+    // The expression `e` is an operand or argument of.
+    fn user(e: &ast::Expr) -> Option<ast::Expr> {
+        let mut at = e.syntax().parent()?;
+        while let Some(p) = ast::Expr::cast(at.clone()) {
             let same = match &p {
                 ast::Expr::ParenExpr(_) | ast::Expr::RefExpr(_) => true,
                 ast::Expr::PrefixExpr(x) => x.op_kind() == Some(ast::UnaryOp::Deref),
@@ -806,16 +826,56 @@ impl<'db> Walk<'_, 'db> {
             if !same {
                 break;
             }
-            at = p.syntax().parent();
+            at = p.syntax().parent()?;
         }
-        let Some(mut at) = at else { return false };
         if ast::ArgList::can_cast(at.kind()) {
-            match at.parent() {
-                Some(p) => at = p,
-                None => return false,
-            }
+            at = at.parent()?;
         }
-        match ast::Expr::cast(at) {
+        ast::Expr::cast(at)
+    }
+
+    // The low 32 bits of `e` are not enough for what is done with it.
+    fn needs_whole(&self, e: &ast::Expr) -> bool {
+        use ast::ArithOp::{Div, Rem, Shr};
+        use ast::BinaryOp::{ArithOp, Assignment, CmpOp};
+        match Self::user(e) {
+            Some(ast::Expr::BinExpr(b)) => match b.op_kind() {
+                Some(CmpOp(_) | ArithOp(Div | Rem)) => true,
+                Some(Assignment {
+                    op: Some(Div | Rem),
+                }) => true,
+                Some(ArithOp(Shr) | Assignment { op: Some(Shr) }) => {
+                    b.lhs().is_some_and(|l| strip(&l) == strip(e))
+                }
+                _ => false,
+            },
+            Some(ast::Expr::CastExpr(c)) => {
+                !matches!(self.raw(&ast::Expr::CastExpr(c)), Ty::Int(i) if !i.is_long())
+            }
+            Some(ast::Expr::MatchExpr(_)) => true,
+            Some(ast::Expr::MethodCallExpr(m)) => {
+                let number =
+                    (m.receiver()).is_some_and(|r| matches!(self.raw(&r).strip_refs(), Ty::Int(_)));
+                let name = m.name_ref().map(|n| n.text().to_string());
+                let low = matches!(
+                    name.as_deref(),
+                    Some(
+                        "wrapping_add"
+                            | "wrapping_sub"
+                            | "wrapping_mul"
+                            | "wrapping_neg"
+                            | "wrapping_shl"
+                            | "clone"
+                    )
+                );
+                number && !low
+            }
+            _ => false,
+        }
+    }
+
+    fn computes_with(&self, e: &ast::Expr) -> bool {
+        match Self::user(e) {
             Some(ast::Expr::CastExpr(_) | ast::Expr::PrefixExpr(_)) => true,
             Some(ast::Expr::BinExpr(b)) => matches!(
                 b.op_kind(),
@@ -856,7 +916,7 @@ impl<'db> Walk<'_, 'db> {
 
     // The numbers a `{}` or `{:?}` shows, with those in the fields of the program's own types.
     fn printed(&mut self, t: &Ty, rust: &ra_ap_hir::Type<'db>, seen: &mut Vec<Adt>) {
-        self.mark(t, solve::READ);
+        self.mark(t, solve::READ | solve::WHOLE);
         let rust = rust.strip_references();
         let inner: Vec<_> = rust.type_arguments().collect();
         for x in inner {
@@ -878,12 +938,18 @@ impl<'db> Walk<'_, 'db> {
     // A `u64` that may have its top bit set: not `h % n`, `h >> 1` or `h & 0xFF`.
     fn fills_u64(&self, t: &Ty, e: &ast::Expr) -> bool {
         use ast::ArithOp::*;
+        let fills = |e: Option<ast::Expr>| {
+            e.is_some_and(|e| {
+                self.most(&e).is_none_or(|v| v > i64::MAX as u128) && self.fills_u64(t, &e)
+            })
+        };
         matches!(t, Ty::Int(Int::U64))
             && match strip(e) {
-                ast::Expr::BinExpr(b) => !matches!(
-                    b.op_kind(),
-                    Some(ast::BinaryOp::ArithOp(Rem | Shr | BitAnd | Div))
-                ),
+                ast::Expr::BinExpr(b) => match b.op_kind() {
+                    Some(ast::BinaryOp::ArithOp(Rem | Shr | Div)) => false,
+                    Some(ast::BinaryOp::ArithOp(BitAnd)) => fills(b.lhs()) && fills(b.rhs()),
+                    _ => true,
+                },
                 _ => true,
             }
     }
@@ -894,9 +960,20 @@ impl<'db> Walk<'_, 'db> {
         let or = |x: Option<ast::Expr>| x.is_some_and(|x| self.maybe_negative(&x, depth));
         match strip(e) {
             ast::Expr::Literal(_) => false,
+            ast::Expr::PathExpr(p) if p.syntax().text().to_string().ends_with("::MAX") => false,
             // `v.len() as i32`
             ast::Expr::CastExpr(c) => c.expr().is_some_and(|i| match self.raw(&i).strip_refs() {
-                Ty::Int(t) => !t.is_unsigned() && self.maybe_negative(&i, depth),
+                Ty::Int(t) => {
+                    // `200u8 as i8`; a length fits every type from 32 bits on.
+                    let to = match self.raw(&strip(e)).strip_refs() {
+                        Ty::Int(to) => to.bits(),
+                        _ => 128,
+                    };
+                    let cut = t.bits() > to || t.is_unsigned() && t.bits() == to;
+                    let length = matches!(t, Int::Usize) && to >= 32;
+                    let fits = || self.most(&i).is_some_and(|v| v < 1 << (to - 1));
+                    cut && !length && !fits() || !t.is_unsigned() && self.maybe_negative(&i, depth)
+                }
                 Ty::F32 | Ty::F64 => true,
                 _ => false,
             }),
@@ -915,7 +992,12 @@ impl<'db> Walk<'_, 'db> {
             ast::Expr::BinExpr(b) => match b.op_kind() {
                 Some(ast::BinaryOp::ArithOp(Sub)) => true,
                 Some(ast::BinaryOp::ArithOp(Add | Mul | BitOr | BitXor)) => {
-                    or(b.lhs()) || or(b.rhs())
+                    // `127i16 * 1009` wraps.
+                    let over = match self.raw(e).strip_refs() {
+                        Ty::Int(t) => self.most(e).is_some_and(|v| v >= 1 << (t.bits() - 1)),
+                        _ => false,
+                    };
+                    over || or(b.lhs()) || or(b.rhs())
                 }
                 Some(ast::BinaryOp::ArithOp(BitAnd)) => or(b.lhs()) && or(b.rhs()),
                 _ => or(b.lhs()),
@@ -991,7 +1073,7 @@ impl<'db> Walk<'_, 'db> {
             (Ty::Slot(a), Ty::Slot(b)) if shared || self.is_elastic(e) => self.slots.union(*a, *b),
             (Ty::Slot(a), Ty::Slot(b)) => {
                 match self.most(e) {
-                    Some(v) if v > i32::MAX as u128 => self.slots.mark(*b, solve::LONG),
+                    Some(v) if v > 1 << 30 => self.slots.mark(*b, solve::LONG),
                     Some(v) if v >= LARGE => self.slots.mark(*b, solve::GROWS),
                     _ => {}
                 }
@@ -1068,8 +1150,13 @@ impl<'db> Walk<'_, 'db> {
 
     pub fn expr(&mut self, e: &ast::Expr) -> Ty {
         let t = self.typed(e);
-        if has_slots(&t) && self.computes_with(e) {
-            self.mark(&t, solve::READ);
+        if has_slots(&t) {
+            if self.computes_with(e) {
+                self.mark(&t, solve::READ);
+            }
+            if self.needs_whole(e) {
+                self.mark(&t, solve::WHOLE);
+            }
         }
         self.note(e, t)
     }
@@ -1080,7 +1167,8 @@ impl<'db> Walk<'_, 'db> {
                 let t = self.shape_of(e);
                 match self.most(e) {
                     Some(v) if v > i64::MAX as u128 => self.mark(&t, solve::LONG | solve::BITS),
-                    Some(v) if v > i32::MAX as u128 => self.mark(&t, solve::LONG),
+                    // Two of them may not fit; `1_000_000_007` twice does.
+                    Some(v) if v > 1 << 30 => self.mark(&t, solve::LONG),
                     _ => {}
                 }
                 t
@@ -1362,7 +1450,9 @@ impl<'db> Walk<'_, 'db> {
         self.note_pat(&p, &t);
         self.note_type(l.ty(), &t);
         if let Some(init) = init {
+            let wraps = matches!(self.raw(&init).strip_refs(), Ty::Int(Int::U64));
             if !own.is_mut(self.db)
+                && !(wraps && subtracts(&init))
                 && let Some(v) = self.most(&init)
             {
                 self.known.insert(own, v);
@@ -1672,7 +1762,8 @@ impl<'db> Walk<'_, 'db> {
             }
             (from, Ty::Slot(b)) if self.is_elastic(e) => {
                 // Java has a `long` already: only an index needs the cast.
-                let large = self.most(&inner).is_none_or(|v| v >= LARGE);
+                let large = self.most(&inner).is_none_or(|v| v >= LARGE)
+                    || matches!(from, Ty::Int(i) if i.is_long()) && subtracts(&inner);
                 let long = !matches!(from, Ty::Slot(_)) && large;
                 let mut marks = if long { solve::SOURCE } else { 0 };
                 // Past `i64::MAX`: a hash, or a negative `i128`.
@@ -1854,6 +1945,10 @@ impl<'db> Walk<'_, 'db> {
         {
             self.slots.mark(a, solve::BITS);
         }
+        // `h >> 40`: an `int` would be shifted by 8.
+        if matches!(op, Shl | Shr) && self.most(r).is_some_and(|v| v >= 32) {
+            self.slots.mark(a, solve::LONG);
+        }
         let mut operands = vec![a];
         let link = |w: &mut Self, s: Option<u32>, link: Link| {
             if let Some(s) = s {
@@ -1880,6 +1975,7 @@ impl<'db> Walk<'_, 'db> {
                 link(self, c, Link::Within);
                 operands.extend(c);
                 if op == BitAnd {
+                    self.slots.masks.extend(c.map(|c| (a, c, o)));
                     self.slots.mark(a, solve::LOOSE);
                     c.iter().for_each(|c| self.slots.mark(*c, solve::LOOSE));
                 }
@@ -1909,14 +2005,15 @@ impl<'db> Walk<'_, 'db> {
         if length && self.most(e).is_none() {
             self.slots.mark(o, solve::LENGTH);
         }
-        if self.most(e).is_some_and(|v| v > i32::MAX as u128) {
+        let past = self.most(e).is_some_and(|v| v > i32::MAX as u128);
+        if past {
             self.slots.mark(o, solve::LONG);
         }
         self.slots.ops.push(Op {
             node: e.syntax().clone(),
             result: o,
             operands,
-            product: matches!(op, Mul | Shl) && !small && !length,
+            product: matches!(op, Mul | Shl) && !small && !length || op == Add && past,
             sum: op == Add && !small && !fixed(self, l) && !fixed(self, r),
             within: matches!(op, Rem | BitAnd),
             timid: op == Mul && length,
@@ -1986,6 +2083,9 @@ impl<'db> Walk<'_, 'db> {
             self.slots.mark(*s, solve::GROWS);
         }
         if matches!(op, Shl | Shr) {
+            if self.most(r).is_some_and(|v| v >= 32) {
+                self.slots.mark(*s, solve::LONG);
+            }
             self.expr(r);
         } else {
             // `*map.entry(k).or_insert(0) += n` is `map.merge(k, n, Long::sum)`.
@@ -2382,7 +2482,16 @@ impl<'db> Walk<'_, 'db> {
             }
         }
         let mut casts = HashMap::new();
+        let mut cut = Vec::new();
         for c in &s.casts {
+            let most = ast::Expr::cast(c.node.clone()).and_then(|e| self.most(&e));
+            if most.is_some_and(|v| v > i32::MAX as u128)
+                && s.is_long(c.from)
+                && !s.is_long(c.to)
+                && !is_clamped(&c.node)
+            {
+                cut.push(c.node.clone());
+            }
             match (s.is_long(c.from), s.is_long(c.to)) {
                 (true, false) => casts.insert(c.node.clone(), Width::Int),
                 (false, true) if c.boxed => casts.insert(c.node.clone(), width(c.to)),
@@ -2398,8 +2507,18 @@ impl<'db> Walk<'_, 'db> {
             nodes: keep(self.nodes, widths),
             casts,
             ops: s.by_hand,
+            cut,
         }
     }
+}
+
+// `iter.take(n)` stops at Java's largest `int` instead of cutting `n`.
+fn is_clamped(arg: &SyntaxNode) -> bool {
+    arg.parent()
+        .and_then(|p| p.parent())
+        .and_then(ast::MethodCallExpr::cast)
+        .and_then(|m| m.name_ref())
+        .is_some_and(|n| matches!(&*n.text(), "take" | "skip" | "nth" | "min"))
 }
 
 // What iterating a std collection gives.
@@ -2434,6 +2553,17 @@ fn counted(e: &ast::Expr) -> Option<(ast::RangeExpr, bool, Vec<ast::MethodCallEx
         }
         _ => None,
     }
+}
+
+// `(a - b) as u64`, `(-x) as u64`: past every bound `most` finds, if it went below zero.
+fn subtracts(e: &ast::Expr) -> bool {
+    e.syntax().descendants().any(|n| match ast::Expr::cast(n) {
+        Some(ast::Expr::BinExpr(b)) => {
+            b.op_kind() == Some(ast::BinaryOp::ArithOp(ast::ArithOp::Sub))
+        }
+        Some(ast::Expr::PrefixExpr(p)) => p.op_kind() == Some(ast::UnaryOp::Neg),
+        _ => false,
+    })
 }
 
 fn only_low_bits(e: &ast::Expr) -> bool {

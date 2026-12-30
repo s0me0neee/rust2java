@@ -204,10 +204,12 @@ The test harness reports, for every Rust statement, whether it landed on its exa
   - `long area(int w, int h) { return (long) w * h; }`, `ans += (long) v.get(i) * v.get(i);`, `List<Long> size`, `mapToLong(..).sum()`.
   - A `long` that has to be an index is cast there: `v.get((int) (h % v.size()))`.
   - `len * 2` and products of small literals stay `int`, unless they land in a `long`.
+  - `hash as usize` is a `long` where all its bits count (divided, compared, printed, shifted by 32 or more). Where only the low bits are used, as in `(hash as usize) & mask` for an index, it's an `int`.
   - A `long` that may use all 64 bits (`hash as usize`, `!x`, `wrapping_mul`) gets the unsigned methods of `u64`.
   - An `int` that may have wrapped below zero is checked for it: `let nr = (r as i32 + dr) as usize; nr < rows` is `nr >= 0 && nr < rows`, and `-1` stands for `usize::MAX`.
   - As a count, one that wrapped is past every length, so `v.iter().take(r.wrapping_sub(1))` is `limit((r - 1) & Integer.MAX_VALUE)`. The same goes for `skip`, `nth`, `truncate`, `len.min(i)` and the ends of a range.
   - `usize::MAX` that only means "none yet" (compared with `==`, or replaced by smaller values) is `Integer.MAX_VALUE` or `Long.MAX_VALUE`. Where it's printed or computed with, it's the real one: `-1L`, shown with `toUnsignedString`.
+  - A `usize` known to be past 2^31 and still used as an index or length gets a warning (§16).
   - One analysis over the whole program decides this before any file is lowered (`lower/wide/`). A value it can't follow stays `int`; §21 lists those.
 - Division and remainder truncate the same way in both languages. Dividing by zero throws `ArithmeticException`, which becomes a panic with exit code 101.
 - `as` casts cut or extend like Rust's: `x as u8` is `x & 0xFF`, `x as i8` is `(int) (byte) x`, `x as u32` is `x & 0xFFFFFFFFL`. Casting a float to an integer saturates in both languages, with NaN → 0. Byte literals `b'a'` become `'a'`.
@@ -215,7 +217,8 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 
   | Rust | Java |
   |---|---|
-  | `abs`, `pow`, `min`, `max` | `Math.abs`, `(int) Math.pow(a, b)` for 32-bit types (always exact), `Math.min`, `Math.max`. A 64-bit `pow` is folded when both operands are literals, else `BigInteger.valueOf(a).pow(b).longValue()` (exact, wrapping like Rust) |
+  | `abs`, `min`, `max` | `Math.abs`, `Math.min`, `Math.max` |
+  | `pow` | `x * x` and `x * x * x` for the exponents 2 and 3; folded when both operands are literals; else `BigInteger.valueOf(a).pow(b).intValue()` (`longValue()`), which wraps like Rust. Simple mode keeps `(int) Math.pow(a, b)` for 32-bit types |
   | `rem_euclid` | `Math.floorMod(a, Math.abs(b))` |
   | `count_ones`, `leading_zeros`, `trailing_zeros` | `Integer.bitCount`, `Integer.numberOfLeadingZeros`, `Integer.numberOfTrailingZeros`, adjusted to the Rust type's width; the `Long` versions for 64 bits |
   | `checked_sub` on unsigned, `checked_div` | `a >= b ? Optional.of(a - b) : Optional.empty()`, `b != 0 ? Optional.of(a / b) : Optional.empty()` |
@@ -670,13 +673,27 @@ There is **no helper library**. Apart from translations of the user's own types,
 
 ## 16. Diagnostics
 
-Every unsupported construct gets a specific error. The transpiler collects all errors in a run instead of stopping at the first, and exits with code 1:
+Every unsupported construct gets a specific error, shown at its source line with `ariadne` (`src/report.rs`). The transpiler collects all errors in a run instead of stopping at the first, and exits with code 1:
 
 ```
-error: src/main.rs:42:17: unsupported: bit operation on a generic type parameter
+error: unsupported: `impl Drop` (Java has no destructors)
+   ╭─[ main.rs:4:1 ]
+   │
+ 4 │ impl Drop for Guard {
+   │ ──────────┬──────────
+   │           ╰──────────── can't be translated to Java
+   │
+   │ Help: call a method of your own where the value goes out of scope
+───╯
 ```
 
-- Warnings don't fail the run. They flag Java that is correct but slower than the Rust, such as `dq[i]` on a `VecDeque` (O(i): `ArrayDeque` has no random access; `dq[0]`, `dq[len - 1]`, `front`/`back` stay O(1)).
+- A Rust file with syntax errors reports only those: everything else may follow from them.
+- Warnings don't fail the run. The same warning in one file is one report that marks each place. They cover:
+  - Java that prints something else: string offsets (`len`, `find`, slices) in a file with non-ASCII text, `chars()` in a file with characters outside the BMP, a `usize` known to be past 2^31 used as an index or length.
+  - Java that runs slower: `dq[i]` on a `VecDeque` (O(i): `ArrayDeque` has no random access; `dq[0]`, `dq[len - 1]`, `front`/`back` stay O(1)), threads (one runs at a time, §12.2).
+  - Simple mode: the first use that made a file keep `Result` values (§22).
+- Colors are used only on a terminal, and `NO_COLOR` turns them off.
+- A missing `rust-src` component or, with `--run`, a missing JDK stops the run with what to install.
 - A non-std dependency is named once, at its first use: ``external crate `itertools` is not supported (only std)``.
 - The Java file is still written so the rest can be read, but it can't compile by accident. Line 1 starts with `#error rust2java: N error(s), this file is incomplete;` (line numbers are unchanged), and each unsupported expression is `/* unsupported: … */ UNSUPPORTED`.
 
@@ -705,6 +722,7 @@ src/
   jir.rs         Java IR
   emit.rs        line-aware printer
   javafmt.rs     simple-mode post-pass on the printed Java (tree-sitter-java, §22.6)
+  report.rs      errors and warnings with their source lines (ariadne)
   mode.rs        process-wide exact/simple and throws flags
   tuples.rs      simple-mode registry of named tuple records
   lower/         mod.rs (Cx, diagnostics), items, expr, stmt, pat, calls, fmt, macros, iter, generics,
@@ -791,14 +809,14 @@ Programs that hit these compile and run, but can print something different from 
 | `usize::MAX` for "none yet" | Printed without ever being replaced (the minimum of an empty list), it shows Java's maximum. |
 | `u64` past 2^63 | Compared through a generic `T: PartialOrd`, it orders as a negative number. A float cast to `u64` stops at 2^63 - 1. |
 | `rem_euclid` | Wrong for a divisor of `i32::MIN` or `i64::MIN`, which has no `Math.abs`. |
-| Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. |
+| Non-ASCII text | `len()` and byte offsets count UTF-16 units, not UTF-8 bytes. Characters outside the BMP are two Java `char`s, so `chars()` splits them. A file with such text in a literal gets a warning. |
 | `{:.N}` in simple mode | A 5 right after the last printed digit rounds up; Rust looks at the exact binary value (§10). Infinity prints as `Infinity`. |
 | Float printing ties | Rare shortest-digit ties (`1e15 + 0.3`) and the smallest subnormal can differ in the last digit. |
 | `HashMap`/`HashSet` iteration order | Differs (Rust's is random per run anyway). |
 | Threads | One runs at a time (§12.2): same output, no parallel speedup. Thread names are not supported. |
 | `impl Drop`, `async fn` | Reported as errors: Java has no destructors, and async is a non-goal. |
 
-Performance: `VecDeque` indexing other than the ends is O(i) (a warning is printed); everything else keeps Rust's complexity.
+Performance: `VecDeque` indexing other than the ends is O(i) (with a warning); everything else keeps Rust's complexity.
 
 ## 22. Simple mode (`-s`)
 

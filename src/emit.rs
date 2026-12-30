@@ -97,6 +97,34 @@ pub fn render_member_flat(m: &Member) -> String {
 // Simple mode: `var` where the initializer names the type (`var m = new HashMap<String, Integer>()`,
 // `var n = Integer.parseInt(s)`). Only when the declared and constructed classes are the same, so
 // later assignments keep compiling.
+// `(long) Long.bitCount(x)`: the cast is for a boxed `Long`, not next to a string or a `long`.
+fn counted<'a>(e: &'a Expr, op: &'static str, other: &Expr) -> &'a Expr {
+    let near = match op {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => true,
+        "+" => is_text(other),
+        _ => false,
+    };
+    without_long(e).filter(|_| near).unwrap_or(e)
+}
+
+fn without_long(e: &Expr) -> Option<&Expr> {
+    let Expr::Cast(t, v) = e else { return None };
+    let Expr::Call { name, .. } = &**v else {
+        return None;
+    };
+    let name = name.rsplit('.').next().unwrap_or(name);
+    let count = matches!(name, "bitCount" | "signum") || name.starts_with("numberOf");
+    (t == "long" && count).then_some(&**v)
+}
+
+fn is_text(e: &Expr) -> bool {
+    match e {
+        Expr::Raw(s) => s.starts_with('"'),
+        Expr::Binary(l, "+", r) => is_text(l) || is_text(r),
+        _ => false,
+    }
+}
+
 // `var r = new Ok<..>(5)` would be an `Ok`, which never matches `Err`.
 fn result_type(ty: &str, init: &Expr) -> String {
     let args = match init {
@@ -276,6 +304,7 @@ impl Printer {
         match &s.kind {
             StmtKind::Local { ty, name, init } => match init {
                 Some(e) => {
+                    let e = without_long(e).filter(|_| ty == "long").unwrap_or(e);
                     let (ty, e) = match crate::mode::simple().then(|| var_local(ty, e)).flatten() {
                         Some((t, e)) => (t, self.expr_str(&e, 0)),
                         None if ty.starts_with("Optional<") => (
@@ -448,9 +477,13 @@ impl Printer {
             Expr::Unary(op, x) => {
                 self.out.push_str(op);
                 // 14 forces parens around nested unary (`- -1`, not `--1`).
-                self.expr(x, 14);
+                match &**x {
+                    Expr::Raw(s) if s.starts_with('-') => self.out.push_str(&format!("({s})")),
+                    x => self.expr(x, 14),
+                }
             }
             Expr::Binary(l, op, r) => {
+                let (l, r) = (counted(l, op, r), counted(r, op, l));
                 let bp = binop_prec(op);
                 // `(a + b) & 0xFF`: right without the parentheses, but easy to misread.
                 let bits = |e: &Expr| {
@@ -459,7 +492,7 @@ impl Printer {
                 self.expr(l, if bits(l) { 13 } else { bp });
                 self.out.push_str(&format!(" {op} "));
                 let chain =
-                    matches!(*op, "&&" | "||") && matches!(&**r, Expr::Binary(_, o, _) if o == op);
+                    matches!(*op, "&&" | "||") && matches!(r, Expr::Binary(_, o, _) if o == op);
                 self.expr(r, if bits(r) { 13 } else { bp + u8::from(!chain) });
             }
             Expr::Assign(l, op, r) => {

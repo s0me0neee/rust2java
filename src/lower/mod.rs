@@ -42,25 +42,20 @@ mod twins;
 pub mod values;
 pub mod views;
 mod visitors;
+mod warnings;
 pub mod wide;
 pub mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ra_ap_hir::{Module, Semantics};
-use ra_ap_ide_db::RootDatabase;
+use ra_ap_ide_db::{FileId, RootDatabase};
 use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, ast};
 
 use crate::frontend::{self, Unit};
 use crate::jir::{self, Expr, JavaFile};
+use crate::report::Diag;
 use crate::ty::Ty;
-
-#[derive(Debug, Clone)]
-pub struct Diag {
-    pub line: u32,
-    pub col: u32,
-    pub msg: String,
-}
 
 pub struct Cx<'a, 'db> {
     pub sema: &'a Semantics<'db, RootDatabase>,
@@ -211,6 +206,8 @@ pub struct Cx<'a, 'db> {
     // Functions needing a `Supplier<T>` per type parameter (`T::default()`), and this method's.
     // Lowering an impl written in another module than its type: everything goes on this line.
     pub fixed_line: Option<u32>,
+    // Java names of the constants and functions declared inside function bodies.
+    pub local_names: HashMap<ra_ap_hir::ModuleDef, String>,
     pub supplier_fns: HashMap<ra_ap_hir::Function, Vec<(String, generics::Need)>>,
     // Const generics a struct keeps as fields (`lengths`).
     pub carried: HashMap<ra_ap_hir::Struct, Vec<String>>,
@@ -346,6 +343,10 @@ fn report_external_crates(cx: &mut Cx, root: &SyntaxNode) {
                 path.syntax(),
                 format!("external crate `{name}` is not supported (only std)"),
             );
+            if let Some(d) = cx.diags.last_mut() {
+                d.label = "not in std".into();
+                d.help = Some("the Java uses only the JDK: write this part with std".into());
+            }
         }
     }
 }
@@ -507,6 +508,7 @@ pub fn lower_unit<'db>(
         mut_returns: HashMap::new(),
         builder_params: HashSet::new(),
         fixed_line: None,
+        local_names: items::local_names(sema, file.syntax()),
         supplier_fns: HashMap::new(),
         carried: HashMap::new(),
         suppliers: HashMap::new(),
@@ -566,16 +568,11 @@ pub fn lower_unit<'db>(
         let agreed = single || throws::all_eligible(&cx, &unit.package, &crate_files);
         crate::mode::set_throws(verdict.is_ok() && agreed);
         if let Err((node, why)) = verdict {
-            let text = node.text().to_string();
-            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let short: String = text.chars().take(48).collect();
-            let more = if short.len() < text.len() { "…" } else { "" };
-            cx.warn(
+            let d = cx.warn(
                 &node,
-                format!(
-                    "Result kept as a value (not exceptions) in this file: {why}: `{short}{more}`"
-                ),
+                "this file keeps `Result` values instead of Java exceptions",
             );
+            d.label = why.into();
         }
     }
     let guests = items::guest_files(&cx, unit.file_id);
@@ -588,6 +585,13 @@ pub fn lower_unit<'db>(
     items::collect_from_names(&mut cx, file.syntax());
     calls::dump_std_calls(&cx, file.syntax());
     senders::report_stored(&mut cx, file.syntax());
+    warnings::check(&mut cx, file.syntax());
+    for n in wide.cut.iter() {
+        if cx.span(n).0 == unit.file_id.file_id(cx.db) {
+            let d = cx.warn(n, "this `usize` is too large for a Java `int`");
+            d.label = "Java keeps indexes and lengths in an `int`: this one is cut".into();
+        }
+    }
     if crate::mode::simple() {
         for (home, name) in &known.exceptions {
             if *home == cx.class_name {
@@ -634,6 +638,27 @@ pub fn lower_unit<'db>(
             *e = None;
         }
     }
+    let mut diags = std::mem::take(&mut cx.diags);
+    // Whatever else is wrong in the file may only follow from these.
+    let parse = ast::SourceFile::parse(&text, ra_ap_syntax::Edition::Edition2024);
+    let broken: Vec<Diag> = parse
+        .errors()
+        .iter()
+        .map(|e| Diag {
+            file: unit.file_id.file_id(cx.db),
+            range: e.range().into(),
+            msg: "syntax error".into(),
+            label: e.to_string(),
+            also: None,
+            help: None,
+        })
+        .collect();
+    if !broken.is_empty() {
+        diags = broken;
+        cx.warnings.clear();
+    }
+    let mut seen = Vec::new();
+    diags.retain(|d| !seen.contains(d) && (seen.push(d.clone()), true).1);
     Lowered {
         hints: crate::javafmt::Hints {
             macro_locals: cx
@@ -650,7 +675,7 @@ pub fn lower_unit<'db>(
         comments,
         trailer: cx.file_trailer.join(" "),
         last_line,
-        diags: cx.diags,
+        diags,
         warnings: cx.warnings,
         needs_result: cx.needs_result || !single && cx.shared.threads,
         thread_file: !single && cx.shared.threads,
@@ -735,13 +760,25 @@ impl<'a, 'db> Cx<'a, 'db> {
         self.line_of_offset(u32::from(range.end()).saturating_sub(1))
     }
 
-    pub fn col(&self, node: &SyntaxNode) -> u32 {
-        if self.fixed_line.is_some() {
-            return 1;
+    // Where to show `node`: without the comments and attributes before an item.
+    pub fn span(&self, node: &SyntaxNode) -> (FileId, std::ops::Range<usize>) {
+        let at = self.sema.original_range(node);
+        let mut range: std::ops::Range<usize> = at.range.into();
+        let first = node
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| {
+                use SyntaxKind::*;
+                let doc = matches!(t.kind(), INNER_DOC_COMMENT | OUTER_DOC_COMMENT);
+                let above = |p: SyntaxNode| matches!(p.kind(), ATTR | DOC_COMMENT);
+                !doc && !t.kind().is_trivia() && !t.parent_ancestors().any(above)
+            });
+        if let Some(t) = first
+            && at.range == node.text_range()
+        {
+            range.start = t.text_range().start().into();
         }
-        let off: u32 = self.sema.original_range(node).range.start().into();
-        let line = self.line_of_offset(off);
-        off - self.line_starts[(line - 1) as usize] + 1
+        (at.file_id.file_id(self.db), range)
     }
 
     pub fn convert(&self, t: &ra_ap_hir::Type<'db>) -> Ty {
@@ -802,46 +839,46 @@ impl<'a, 'db> Cx<'a, 'db> {
 
     // Records an unsupported construct; the placeholder fails javac so the gap can't ship silently.
     pub fn unsupported(&mut self, node: &SyntaxNode, what: &str) -> Expr {
-        let line = self.line(node);
-        let col = self.col(node);
-        self.diags.push(Diag {
-            line,
-            col,
-            msg: format!("unsupported: {what}{}", self.elsewhere(node)),
-        });
+        self.error(node, format!("unsupported: {what}"));
+        if let Some(d) = self.diags.last_mut() {
+            d.label = "can't be translated to Java".into();
+        }
         Expr::raw(format!("/* unsupported: {what} */ UNSUPPORTED"))
     }
 
-    // Names the impl an error is really in when its line is its type's.
-    fn elsewhere(&self, node: &SyntaxNode) -> String {
-        if self.fixed_line.is_none() {
-            return String::new();
+    // The same, with what to write instead.
+    pub fn unsupported_help(&mut self, node: &SyntaxNode, what: &str, help: &str) -> Expr {
+        let e = self.unsupported(node, what);
+        if let Some(d) = self.diags.last_mut() {
+            d.help = Some(help.into());
         }
-        let imp = node.ancestors().find_map(ast::Impl::cast);
-        let head = imp
-            .map(|i| i.syntax().text().to_string())
-            .unwrap_or_default();
-        format!(" (in `{}`)", head.split('{').next().unwrap_or("").trim())
+        e
     }
 
-    pub fn warn(&mut self, node: &SyntaxNode, msg: impl Into<String>) {
-        let line = self.line(node);
-        let col = self.col(node);
-        self.warnings.push(Diag {
-            line,
-            col,
-            msg: msg.into() + &self.elsewhere(node),
-        });
+    pub fn warn(&mut self, node: &SyntaxNode, msg: impl Into<String>) -> &mut Diag {
+        let d = self.diag(node, msg.into());
+        self.warnings.push(d);
+        self.warnings.last_mut().expect("just added")
     }
 
     pub fn error(&mut self, node: &SyntaxNode, msg: impl Into<String>) {
-        let line = self.line(node);
-        let col = self.col(node);
-        self.diags.push(Diag {
-            line,
-            col,
-            msg: msg.into() + &self.elsewhere(node),
-        });
+        let mut d = self.diag(node, msg.into());
+        if d.msg.contains("{unknown}") {
+            d.help = Some("its type is unknown: does `cargo check` accept this program?".into());
+        }
+        self.diags.push(d);
+    }
+
+    fn diag(&self, node: &SyntaxNode, msg: String) -> Diag {
+        let (file, range) = self.span(node);
+        Diag {
+            file,
+            range,
+            msg,
+            label: "here".into(),
+            also: None,
+            help: None,
+        }
     }
 
     // --- naming -------------------------------------------------------------------------

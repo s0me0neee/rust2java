@@ -189,8 +189,10 @@ fn uncut(v: Expr, i: Int) -> Expr {
     let ones = (1i128 << i.bits().min(64)) - 1;
     match v {
         Expr::Binary(x, "&", m) if literal_value(&m).is_some_and(|m| m & ones == ones) => *x,
+        // What is under a cast may be a `long`; only these cast it again.
         Expr::Cast(t, inner)
             if t == "int"
+                && !i.is_unsigned()
                 && matches!(&*inner, Expr::Cast(t, _) if t == "byte" && i.bits() == 8 || t == "short" && i.bits() <= 16) =>
         {
             match *inner {
@@ -251,7 +253,7 @@ fn is_java_int(e: &Expr) -> bool {
 }
 
 // A `u32` result that Java's method gives as an int.
-fn u32_of_int(v: Expr) -> Expr {
+pub(super) fn u32_of_int(v: Expr) -> Expr {
     Expr::Cast("long".into(), Box::new(v))
 }
 
@@ -273,11 +275,7 @@ pub(super) fn num_from(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
         (Ty::F32, Ty::F64) => Some(Expr::Cast("double".into(), Box::new(v))),
         (Ty::Char, Ty::Int(b)) => int_as(Int::U16, *b, v),
         (Ty::Int(a), Ty::Char) => Some(int_to_char(*a, v)),
-        (Ty::Bool, Ty::Int(_)) => Some(Expr::Ternary(
-            Box::new(v),
-            Box::new(Expr::raw("1")),
-            Box::new(Expr::raw("0")),
-        )),
+        (Ty::Bool, Ty::Int(i)) => Some(int_of_bool(*i, v)),
         _ => None,
     }
 }
@@ -405,13 +403,22 @@ pub(crate) fn num_cast(from: &Ty, to: &Ty, v: Expr) -> Option<Expr> {
         (Ty::F64, Ty::F32) => Some(Expr::Cast("float".into(), Box::new(v))),
         (Ty::Char, Ty::Int(b)) => int_as(Int::U16, *b, v),
         (Ty::Int(a), Ty::Char) => Some(int_to_char(*a, v)),
-        (Ty::Bool, Ty::Int(_)) => Some(Expr::Ternary(
-            Box::new(v),
-            Box::new(Expr::raw("1")),
-            Box::new(Expr::raw("0")),
-        )),
+        (Ty::Bool, Ty::Int(i)) => Some(int_of_bool(*i, v)),
         _ => None,
     }
+}
+
+fn is_masked(v: &Expr) -> bool {
+    matches!(v, Expr::Binary(_, "&", m) if matches!(&**m, Expr::Raw(s) if s.ends_with('L')))
+}
+
+fn int_of_bool(i: Int, v: Expr) -> Expr {
+    let (one, zero) = if i.is_long() {
+        ("1L", "0L")
+    } else {
+        ("1", "0")
+    };
+    conditional(v, Expr::raw(one), Expr::raw(zero))
 }
 
 fn int_as(a: Int, b: Int, v: Expr) -> Option<Expr> {
@@ -439,7 +446,9 @@ fn int_as(a: Int, b: Int, v: Expr) -> Option<Expr> {
     Some(match (a.is_long(), b.is_long()) {
         // `(int) (byte) x` and `x & 0xFFFFFFFFL` have the width already.
         (true, false) if !matches!(&v, Expr::Cast(t, _) if t == "int") => int_cast(char_code(v)),
-        (false, true) if !(b == Int::U32 && !fits) => match v {
+        // `5isize as u32` is `5L`, where nothing had to be masked.
+        (false, true) if fits || !is_masked(&v) => match v {
+            v if literal_value(&v).is_some() => crate::lower::wide::as_long(v),
             // `stream.count()` is a `long` already.
             Expr::Cast(t, c)
                 if t == "int"
@@ -571,10 +580,11 @@ fn never_negative(v: &Expr) -> bool {
     match v {
         Expr::Binary(_, "&", m) => small(m),
         Expr::Binary(_, ">>>", n) => literal_value(n).is_some_and(|n| 0 < n && n < 64),
-        Expr::Binary(a, "%" | "/", b) => never_negative(a) && small(b),
+        Expr::Binary(a, "%" | "/", b) => never_negative(a) && never_negative(b),
         Expr::Call { name, args, .. } => {
             let name = name.rsplit('.').next().unwrap_or(name);
-            name == "remainderUnsigned" && args.get(1).is_some_and(small)
+            matches!(name, "size" | "length") && args.is_empty()
+                || name == "remainderUnsigned" && args.get(1).is_some_and(small)
                 || name == "divideUnsigned"
                     && args
                         .get(1)
@@ -639,6 +649,25 @@ fn unsigned_compare(i: Int, a: Expr, b: Expr) -> Expr {
 }
 
 // ---- integers --------------------------------------------------------------------------------
+
+// `a.max(b)` of two `usize`s with different Java types compares as the wider one.
+pub(super) fn meeting(i: Int, arg: &Ty, name: &str) -> Int {
+    let word = |i: Int| matches!(i, Int::Usize | Int::UsizeWrap | Int::Usize64 | Int::U64);
+    let Ty::Int(j) = arg.strip_refs() else {
+        return i;
+    };
+    let compares = matches!(name, "min" | "max" | "clamp" | "abs_diff")
+        || name.ends_with("_sub") && !name.starts_with("wrapping_");
+    // `len.min(i)`: `i` is cut to an `int` already.
+    let limit = i == Int::Usize && !j.is_long() && matches!(name, "min" | "saturating_sub");
+    if i == *j || !compares || limit || !(word(i) && word(*j)) || !(i.wraps() || j.wraps()) {
+        i
+    } else if i.is_long() || j.is_long() {
+        Int::U64
+    } else {
+        Int::UsizeWrap
+    }
+}
 
 pub(super) fn lower_int_method(
     cx: &mut Cx,
@@ -725,21 +754,50 @@ pub(super) fn lower_int_method(
                 ),
                 i,
             )
+        } else if long {
+            u32_of_int(Expr::call(Expr::raw("Long"), "signum", vec![recv]))
         } else {
-            narrow(
-                Expr::call(
-                    Expr::raw(if long { "Long" } else { "Integer" }),
-                    "signum",
-                    vec![recv],
-                ),
-                i,
-            )
+            Expr::call(Expr::raw("Integer"), "signum", vec![recv])
         }),
         // A double is exact for 32-bit results; 64-bit ones wrap exactly through BigInteger.
-        "pow" if !i.is_long() => Some(Expr::Cast(
-            i.java().into(),
-            Box::new(math("pow", vec![recv, b0])),
-        )),
+        // `x.pow(2)` is `x * x`.
+        "pow" | "wrapping_pow"
+            if let Some(e @ (2 | 3)) = literal_int(&b0)
+                && literal_int(&recv).is_none()
+                && let recv = simple(cx, recv.clone(), &Ty::Int(i), line, out)
+                && is_simple(&recv) =>
+        {
+            let cut = name == "wrapping_pow" || plain_cut("*");
+            let square = arith(recv.clone(), "*", recv.clone(), i, cut);
+            Some(match e {
+                2 => square,
+                _ => arith(square, "*", recv, i, cut),
+            })
+        }
+        // A double is exact up to 2^53, but its cast to `int` stops at the largest one.
+        "pow"
+            if let (Some(a), Some(e)) = (literal_int(&recv), literal_int(&b0))
+                && !i.is_long()
+                && plain_cut("*")
+                && !(0..=64)
+                    .contains(&e)
+                    .then(|| a.checked_pow(e as u32))
+                    .flatten()
+                    .is_some_and(|v| {
+                        let (lo, hi) = int_bounds(i);
+                        lo <= v && v <= hi
+                    }) =>
+        {
+            Some(Expr::raw(fold_pow(a, e as u32, i)))
+        }
+        "pow"
+            if !i.is_long()
+                && (!plain_cut("*")
+                    || matches!(i, Int::Usize | Int::Isize)
+                    || literal_int(&recv).is_some() && literal_int(&b0).is_some()) =>
+        {
+            Some(int_cast(math("pow", vec![recv, b0])))
+        }
         "pow" | "wrapping_pow" => Some(match (literal_int(&recv), literal_int(&b0)) {
             (Some(a), Some(e)) if e <= 64 => Expr::raw(fold_pow(a, e as u32, i)),
             _ => narrow(big_pow(cx, recv, b0, i.is_long()), i),
@@ -870,7 +928,11 @@ pub(super) fn lower_int_method(
         "swap_bytes" => Some(match width {
             8 => recv,
             16 => {
-                let v = Expr::Cast("short".into(), Box::new(recv));
+                let v = match expr::maybe_boxed(&recv) {
+                    true => int_cast(recv),
+                    false => recv,
+                };
+                let v = Expr::Cast("short".into(), Box::new(v));
                 let swapped = Expr::call(Expr::raw("Short"), "reverseBytes", vec![v]);
                 match i {
                     Int::I16 => int_cast(swapped),
@@ -1892,7 +1954,7 @@ pub(super) fn range_checked(
     op: &'static str,
     lo: i64,
     hi: i64,
-    _inner: Option<&Ty>,
+    inner: Option<&Ty>,
 ) -> Expr {
     let val = Expr::bin(recv, op, b);
     let cond = Expr::bin(
@@ -1903,7 +1965,7 @@ pub(super) fn range_checked(
     Expr::Ternary(
         Box::new(cond),
         Box::new(opt_of(val)),
-        Box::new(Expr::raw("Optional.empty()")),
+        Box::new(opt_empty(inner)),
     )
 }
 

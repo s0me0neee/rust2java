@@ -498,6 +498,11 @@ pub fn lower_path_expr(cx: &mut Cx, p: &ast::PathExpr) -> Expr {
             Some(e) => e,
             None => super::lengths::unknown(cx, p.syntax(), &text),
         },
+        None => cx.unsupported_help(
+            p.syntax(),
+            &format!("path `{text}`"),
+            "this name wasn't found: does `cargo check` accept this program?",
+        ),
         _ => cx.unsupported(p.syntax(), &format!("path `{text}`")),
     }
 }
@@ -836,8 +841,19 @@ fn wrapped_order(lt: &Ty, l: &Expr, rt: &Ty, r: &Expr, sym: &'static str) -> Opt
     } else {
         (r, sym.starts_with('>'))
     };
-    if a && b || !plain(side) {
-        let cmp = Expr::static_call("Integer.compareUnsigned", vec![l.clone(), r.clone()]);
+    // Java widens an int with its sign, which gives the right 64 bits.
+    let long = |t: &Ty| matches!(t.strip_refs(), Ty::Int(i) if i.is_long());
+    let bits = |t: &Ty| matches!(t.strip_refs(), Ty::Int(i) if i.is_long() && i.wraps());
+    if a && b || !plain(side) || bits(lt) || bits(rt) {
+        let cls = if long(lt) || long(rt) {
+            "Long"
+        } else {
+            "Integer"
+        };
+        let cmp = Expr::static_call(
+            &format!("{cls}.compareUnsigned"),
+            vec![l.clone(), r.clone()],
+        );
         return Some(Expr::bin(cmp, sym, Expr::raw("0")));
     }
     let zero = |op| Expr::bin(side.clone(), op, Expr::raw("0"));
@@ -857,7 +873,10 @@ pub(super) fn ordered(cx: &mut Cx, lt: &Ty, l: Expr, rt: &Ty, r: Expr, sym: &'st
     if let Some(e) = wrapped_order(lt, &l, rt, &r, sym) {
         return e;
     }
-    if let Some(cmp) = std_map::compare_expr(lt, l.clone(), r.clone()) {
+    // `limit < hash as usize`: one side that may use all 64 bits is enough.
+    let unsigned = |t: &&Ty| matches!(t.strip_refs(), Ty::Int(i) if i.wraps());
+    let ty = Some(rt).filter(unsigned).unwrap_or(lt);
+    if let Some(cmp) = std_map::compare_expr(ty, l.clone(), r.clone()) {
         return Expr::bin(cmp, sym, Expr::raw("0"));
     }
     if lt.is_primitive() {
@@ -951,7 +970,7 @@ fn is_closure_binding(cx: &Cx, e: &ast::Expr) -> bool {
     false
 }
 
-fn maybe_boxed(e: &Expr) -> bool {
+pub(super) fn maybe_boxed(e: &Expr) -> bool {
     match e {
         Expr::Call { name, .. } => {
             matches!(
@@ -966,6 +985,10 @@ fn maybe_boxed(e: &Expr) -> bool {
                     | "peekLast"
                     | "next"
                     | "orElseThrow"
+                    | "orElse"
+                    | "orElseGet"
+                    | "getOrDefault"
+                    | "apply"
                     | "unwrap"
                     | "removeLast"
                     | "removeFirst"
@@ -2381,10 +2404,9 @@ fn lower_index(cx: &mut Cx, i: &ast::IndexExpr, out: &mut Vec<Stmt>) -> Expr {
     match bt.strip_refs() {
         Ty::Str => Expr::call(b, "charAt", vec![ix]),
         Ty::Deque(_) => {
-            cx.warn(
-                i.syntax(),
-                "VecDeque index is O(i) in Java (ArrayDeque has no random access); use front/back or a Vec",
-            );
+            let d = cx.warn(i.syntax(), "indexing a `VecDeque` takes O(i) in Java");
+            d.label = "`ArrayDeque` has no random access".into();
+            d.help = Some("use a `Vec`, or `front()` and `back()` for the ends".into());
             Expr::call(
                 Expr::call(
                     Expr::call(Expr::call(b, "stream", vec![]), "skip", vec![ix]),
@@ -2433,7 +2455,9 @@ fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
         _ => 0,
     };
     let (fj, tj) = (from.java(), to.java());
-    let narrowing = rank(&tj) > 0 && rank(&fj) > rank(&tj) || (tj == "char" && fj != "char");
+    let small = matches!(to.strip_refs(), Ty::Int(i) if i.bits() < 32);
+    let narrowing = rank(&tj) > 0 && (rank(&fj) > rank(&tj) || small && fj == "int")
+        || (tj == "char" && fj != "char");
     // Closure parameters are boxed too (`n -> cache.get((int) (long) n)` in a `Function<Long, _>`).
     let boxed = maybe_boxed(&v) || (matches!(v, Expr::Name(_)) && closure_param(cx, &inner));
     let unbox = boxed && from.is_primitive() && to.is_primitive() && narrowing;
@@ -2444,6 +2468,14 @@ fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
         {
             Expr::Cast(t, Box::new(Expr::Cast(fj.clone(), inner)))
         }
+        // `(int) (short) (int) opt.orElse(p)`
+        Expr::Cast(t, inner) if unbox => match *inner {
+            Expr::Cast(n, x) if crate::emit::render_expr(&x) == crate::emit::render_expr(&v) => {
+                let x = Box::new(Expr::Cast(fj.clone(), x));
+                Expr::Cast(t, Box::new(Expr::Cast(n, x)))
+            }
+            x => Expr::Cast(t, Box::new(x)),
+        },
         e => e,
     };
     // `as` casts need the source type: `300i32 as u8` truncates even though both are Java `int`.
@@ -2462,11 +2494,6 @@ fn lower_cast(cx: &mut Cx, c: &ast::CastExpr, out: &mut Vec<Stmt>) -> Expr {
         return v;
     }
     match (&from, &to) {
-        (Ty::Bool, Ty::Int(_)) => Expr::Ternary(
-            Box::new(v),
-            Box::new(Expr::raw("1")),
-            Box::new(Expr::raw("0")),
-        ),
         // Plain enums carry their Rust discriminant in a `value` field.
         (Ty::Adt { .. }, Ty::Int(_)) => Expr::Field(Box::new(v), "value".into()),
         _ => fix(Expr::Cast(to.java(), Box::new(v.clone()))),

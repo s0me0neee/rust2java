@@ -436,7 +436,7 @@ impl<'db> Walk<'_, 'db> {
             "cmp" | "partial_cmp" => {
                 let both = Ty::Slot(self.slots.add(0));
                 self.flow(recv, &own, &both, true);
-                self.into_width(args, &both);
+                self.into_width(args, &both, false);
             }
             // The receiver's type picks the Java method, so it has the width of the result.
             "pow"
@@ -496,6 +496,10 @@ impl<'db> Walk<'_, 'db> {
                 };
                 if (name.ends_with("mul") || name.ends_with("pow")) && !small {
                     self.slots.mark(o, solve::GROWS);
+                    // Its low bits are not those of the product: a mask needs the `long` too.
+                    if name.starts_with("saturating_") || name.starts_with("checked_") {
+                        self.slots.mark(o, solve::PLACE);
+                    }
                 }
                 if name.starts_with("wrapping_")
                     || name.starts_with("overflowing_")
@@ -508,7 +512,7 @@ impl<'db> Walk<'_, 'db> {
                 if name.starts_with("rotate_") || matches!(name, "swap_bytes" | "reverse_bits") {
                     self.slots.mark(o, solve::LONG);
                 }
-                let given = self.into_width(args, &to);
+                let given = self.into_width(args, &to, name == "rem_euclid");
                 if self.slots.has(o, solve::GROWS) {
                     self.slots.ops.push(Op {
                         node: recv.syntax().clone(),
@@ -532,12 +536,12 @@ impl<'db> Walk<'_, 'db> {
     }
 
     // Operands computed in the width of `to`; an exponent or shift is an `int` of its own.
-    fn into_width(&mut self, args: &[ast::Expr], to: &Ty) -> Vec<u32> {
+    fn into_width(&mut self, args: &[ast::Expr], to: &Ty, boxed: bool) -> Vec<u32> {
         let mut own = Vec::new();
         for a in args {
             let t = self.expr(a);
             if let Ty::Slot(s) = t.strip_refs() {
-                self.flow(a, &t, to, false);
+                self.flow(a, &t, to, boxed);
                 own.push(*s);
             }
         }

@@ -8,6 +8,16 @@ use crate::frontend::module_class_from;
 use crate::jir::{Expr, Stmt};
 use crate::ty::{Ty, fn_call_method};
 
+pub fn callee(cx: &Cx, c: &ast::CallExpr) -> Option<Function> {
+    let Some(ast::Expr::PathExpr(p)) = c.expr() else {
+        return None;
+    };
+    match cx.sema.resolve_path(&p.path()?)? {
+        PathResolution::Def(ModuleDef::Function(f)) => Some(f),
+        _ => None,
+    }
+}
+
 pub fn is_local_fn(cx: &Cx, f: Function) -> bool {
     f.module(cx.db).krate(cx.db).origin(cx.db).is_local()
 }

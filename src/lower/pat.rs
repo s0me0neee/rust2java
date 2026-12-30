@@ -2258,6 +2258,9 @@ fn def_pat(cx: &mut Cx, p: &ast::Pat, def: ModuleDef, value: Expr) -> Vec<Expr> 
         }
         // Unit struct: exactly one value, nothing to test.
         ModuleDef::Adt(Adt::Struct(_)) => Vec::new(),
+        ModuleDef::Const(_) if let Some(n) = cx.local_names.get(&def) => {
+            vec![equality(value, Expr::raw(n.clone()), &ty)]
+        }
         ModuleDef::Const(c) => {
             let name = escape_keyword(
                 c.name(cx.db)

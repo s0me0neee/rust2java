@@ -94,8 +94,11 @@ fn main() {
     for line in [5, 6, 7, 8] {
         let at = format!("lost.rs:{line}:");
         let whole = "replacing the whole value behind this `&mut`";
+        let lines: Vec<&str> = stderr.lines().collect();
         assert!(
-            stderr.lines().any(|l| l.contains(&at) && l.contains(whole)),
+            lines
+                .windows(2)
+                .any(|l| l[0].contains(whole) && l[1].contains(&at)),
             "line {line}: {stderr}"
         );
     }

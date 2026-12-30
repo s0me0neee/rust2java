@@ -43,6 +43,8 @@ pub struct Wide<'db> {
     casts: HashMap<SyntaxNode, Width>,
     // Products and sums of ints computed as `long`.
     ops: HashSet<SyntaxNode>,
+    // Values too large for the `int` they are cast to.
+    pub cut: Vec<SyntaxNode>,
 }
 
 fn is_word(t: &Ty) -> bool {

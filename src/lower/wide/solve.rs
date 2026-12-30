@@ -21,6 +21,7 @@ pub const MAXED: u32 = 2048; // holds `usize::MAX`
 pub const EDGE: u32 = 4096; // holds `isize::MAX` or `isize::MIN`
 pub const READ: u32 = 8192; // printed or computed with: its digits count
 pub const MARKER: u32 = 16384; // `usize::MAX` only means "none yet" here
+pub const WHOLE: u32 = 32768; // divided, compared, printed: the low bits are not enough
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Link {
@@ -72,6 +73,8 @@ pub struct Slots {
     pub pairs: Vec<(u32, u32)>,
     // Compared with a constant, which makes the first a marker if the constant is `usize::MAX`.
     pub named: Vec<(u32, u32)>,
+    // `a & b`: its operands and its result.
+    pub masks: Vec<(u32, u32, u32)>,
     // What `sum()` and `+=` add up.
     pub summed: Vec<u32>,
 }
@@ -119,6 +122,7 @@ impl Slots {
         }
         self.limits(&root, &out, &into);
         self.hold_back(&into);
+        self.need_whole(&root, &into);
         self.find_sums(&root, &out);
         let grown = |s: &Slots, c: usize| {
             let m = s.marks[c];
@@ -130,7 +134,9 @@ impl Slots {
         for c in 0..n {
             long[c] = self.marks[c] & LONG != 0 && self.marks[c] & INT == 0
                 || self.marks[c] & GROWS != 0 && grown(&self, c)
-                || self.marks[c] & SOURCE != 0 && self.marks[c] & (INT | INDEX | LOOSE) == 0;
+                || self.marks[c] & SOURCE != 0
+                    && self.marks[c] & (INT | INDEX) == 0
+                    && self.marks[c] & (LOOSE | WHOLE) != LOOSE;
         }
         let mut asked = HashSet::new();
         for op in self.ops.iter().filter(|o| o.product || o.sum) {
@@ -163,6 +169,7 @@ impl Slots {
             }
         }
         self.inside_long(&root, &mut long);
+        self.spread(&root, &out, &mut long, &mut small);
         let mut bits: Vec<bool> = (0..n).map(|c| self.marks[c] & BITS != 0).collect();
         let mut wrapped = bits.clone();
         let flow = |seen: &mut Vec<bool>, all: bool| {
@@ -230,6 +237,35 @@ impl Slots {
 
     fn marked(&self, mark: u32) -> Vec<bool> {
         self.marks.iter().map(|m| m & mark != 0).collect()
+    }
+
+    // `(h ^ x) % n` needs all of `h`, `(h ^ x) & 7` only its low bits.
+    fn need_whole(&mut self, root: &[usize], into: &[Vec<(usize, Link)>]) {
+        let masks: Vec<_> = (self.masks.iter())
+            .map(|(a, b, o)| (root[*a as usize], root[*b as usize], root[*o as usize]))
+            .collect();
+        let mut work: Vec<usize> = (0..into.len())
+            .filter(|c| self.marks[*c] & WHOLE != 0)
+            .collect();
+        while let Some(c) = work.pop() {
+            let kept = into[c]
+                .iter()
+                .filter(|(_, l)| matches!(l, Link::Into | Link::Keep));
+            let mut from: Vec<usize> = kept.map(|(a, _)| *a).collect();
+            let large = |c: usize| self.marks[c] & (SOURCE | BITS | LONG | GROWS) != 0;
+            for (a, b, _) in masks
+                .iter()
+                .filter(|m| m.2 == c && large(m.0) && large(m.1))
+            {
+                from.extend([*a, *b]);
+            }
+            for a in from {
+                if self.marks[a] & WHOLE == 0 {
+                    self.marks[a] |= WHOLE;
+                    work.push(a);
+                }
+            }
+        }
     }
 
     // `usize::MAX` that is printed or computed with has to be the real one all the way.

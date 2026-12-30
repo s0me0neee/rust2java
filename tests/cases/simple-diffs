@@ -54,7 +54,7 @@ num_edge_cases prog_numeric short_dbg_derive
 short_err_parse std_num num_method_values num_narrow_literals num_u16_shift
 
 # `+`, `-` and `*` past the range of a type, where Rust's debug build panics, are not cut.
-num_overflow
+num_overflow num_pow_wrap
 
 # Java's double formatting: 1.0E16, Infinity, `%.2f` rounding up at a 5.
 fmt_debug prog_fmtx fmt_float_rounding

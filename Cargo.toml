@@ -22,6 +22,7 @@ ra_ap_paths = "=0.0.373"
 ra_ap_vfs = "=0.0.373"
 tree-sitter = "0.27"
 tree-sitter-java = "0.23.5"
+ariadne = { version = "0.6", features = ["auto-color"] }
 
 [dev-dependencies]
 duct = "1"

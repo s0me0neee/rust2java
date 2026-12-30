@@ -292,7 +292,7 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
                     Some(Expr::Ternary(
                         Box::new(Expr::bin(n, "<", Expr::raw("128"))),
                         Box::new(Expr::call(Expr::raw("Optional"), "of", vec![v])),
-                        Box::new(Expr::raw("Optional.empty()")),
+                        Box::new(Expr::raw("Optional.<BigInteger>empty()")),
                     ))
                 }
                 _ => None,
@@ -330,7 +330,7 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
                     };
                     Expr::Ternary(
                         Box::new(none),
-                        Box::new(Expr::raw("Optional.empty()")),
+                        Box::new(Expr::raw("Optional.<BigInteger>empty()")),
                         Box::new(some),
                     )
                 } else {
@@ -354,28 +354,28 @@ pub(crate) fn method(cx: &mut Cx, recv: Expr, args: Vec<Expr>, i: Int, name: &st
         "is_positive" => Expr::bin(call("signum", vec![]), ">", Expr::raw("0")),
         "is_negative" => Expr::bin(call("signum", vec![]), "<", Expr::raw("0")),
         "is_power_of_two" => Expr::bin(call("bitCount", vec![]), "==", Expr::raw("1")),
-        "count_ones" => Expr::call(unsigned_bits(cx), "bitCount", vec![]),
-        "count_zeros" => Expr::bin(
+        "count_ones" => num::u32_of_int(Expr::call(unsigned_bits(cx), "bitCount", vec![])),
+        "count_zeros" => num::u32_of_int(Expr::bin(
             Expr::raw("128"),
             "-",
             Expr::call(unsigned_bits(cx), "bitCount", vec![]),
-        ),
-        "leading_zeros" => Expr::bin(
+        )),
+        "leading_zeros" => num::u32_of_int(Expr::bin(
             Expr::raw("128"),
             "-",
             Expr::call(unsigned_bits(cx), "bitLength", vec![]),
-        ),
-        "trailing_zeros" => Expr::Ternary(
+        )),
+        "trailing_zeros" => num::u32_of_int(Expr::Ternary(
             Box::new(Expr::bin(call("signum", vec![]), "==", Expr::raw("0"))),
             Box::new(Expr::raw("128")),
             Box::new(call("getLowestSetBit", vec![])),
-        ),
-        "ilog2" => Expr::bin(call("bitLength", vec![]), "-", Expr::raw("1")),
-        "ilog10" => Expr::bin(
+        )),
+        "ilog2" => num::u32_of_int(Expr::bin(call("bitLength", vec![]), "-", Expr::raw("1"))),
+        "ilog10" => num::u32_of_int(Expr::bin(
             Expr::call(call("toString", vec![]), "length", vec![]),
             "-",
             Expr::raw("1"),
-        ),
+        )),
         "isqrt" => call("sqrt", vec![]),
         // Euclidean division: the remainder is never negative.
         "rem_euclid" => call("mod", vec![Expr::call(a0?, "abs", vec![])]),

@@ -82,6 +82,9 @@ in simple mode, `javafmt` (tree-sitter-java post-pass: re-layout and syntactic c
   `Vec`/slices/arrays → `List`; `Option`→`Optional`; pairs → `Map.Entry`; 3+-tuples → `TupleN`.
 - `src/jir.rs`: the Java IR (`Expr`, `Stmt{line, kind}`, `Block`, `Method`, `Member`, `Class`, `JavaFile`).
   `Expr::Raw` text is opaque to later passes. That's why `javafmt` reparses the printed Java.
+- `src/report.rs`: prints errors and warnings with `ariadne`. `cx.unsupported`/`unsupported_help`/`error` add errors;
+  `cx.warn` returns the `Diag`, to set its `label`, `help` or a second place (`also`). `lower/warnings.rs` looks for
+  Rust that becomes Java with other output or speed.
 - `src/mode.rs`: process-wide `simple()`/`throws()` flags. They are global because `Ty::java()` and the
   printers have no `Cx`. `src/tuples.rs` is a per-file registry of named tuple records, used in simple mode.
 - `src/lower/mod.rs`: `Cx` holds `ty(e)`, `pat_ty(p)`, `line(node)`, `declare`/`lookup`/`fresh`,

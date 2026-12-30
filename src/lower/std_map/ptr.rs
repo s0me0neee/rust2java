@@ -634,9 +634,10 @@ fn lower_rc(
             Some(a) => expr::lower_expr(cx, a, out),
             None => Expr::raw("null"),
         },
-        "strong_count" | "weak_count" => cx.unsupported(
+        "strong_count" | "weak_count" => cx.unsupported_help(
             node,
             "`Rc::strong_count`/`weak_count`: Java has no reference counts",
+            "keep a counter of your own",
         ),
         // A `Weak` is the same Java reference (the GC handles cycles), so `upgrade` only fails
         // for `Weak::new()`; Rust's "dropped" state is never observed.

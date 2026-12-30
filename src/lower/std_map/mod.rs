@@ -147,7 +147,7 @@ pub(crate) fn simple(cx: &mut Cx, e: Expr, ty: &Ty, line: u32, out: &mut Vec<Stm
     Expr::name(name)
 }
 
-fn is_simple(e: &Expr) -> bool {
+pub(super) fn is_simple(e: &Expr) -> bool {
     match e {
         Expr::Name(_) => true,
         // `this.src`, `p.pos`: reading a field twice is as cheap and pure as reading a local.
@@ -1723,7 +1723,12 @@ pub fn lower_std_method(
         {
             lower_small_method(cx, recv.clone(), &args, &t, &name, &ret, line, out)
         }
-        Ty::Int(i) => lower_int_method(cx, recv.clone(), args.clone(), *i, &name, &ret, line, out),
+        Ty::Int(i) => {
+            let i = arg_asts
+                .iter()
+                .fold(*i, |i, a| num::meeting(i, &cx.ty(a), &name));
+            lower_int_method(cx, recv.clone(), args.clone(), i, &name, &ret, line, out)
+        }
         Ty::Big(i) => big::method(cx, recv.clone(), args.clone(), *i, &name),
         Ty::F32 | Ty::F64 => lower_float_method(
             cx,
