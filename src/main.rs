@@ -164,6 +164,7 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
         _ => None,
     };
     let mut known = lower::Learned::default();
+    lower::ranges::note_own_names(&sema, &units);
     let wide = std::rc::Rc::new(lower::wide::analyze(&sema, &units));
     let all = loop {
         frontend::set_written_enums(&known.enums);
@@ -220,7 +221,9 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
             java.push_str(&embedded_result());
         }
         if single {
-            for t in &lowered.shared_types {
+            let named = |t: &&crate::ty::SharedType| t.is_named_in(&java);
+            let shared: Vec<_> = lowered.shared_types.iter().filter(named).collect();
+            for t in shared {
                 let sep = if t.head.starts_with('@') { ' ' } else { '\n' };
                 java.push_str(&format!("\n{}{sep}{}\n", t.head, t.decl));
             }
@@ -324,8 +327,8 @@ fn transpile(args: &Args, target: &Target, project: &frontend::Project) -> Resul
             )?;
         }
         if !single {
-            for t in &lowered.shared_types {
-                let imports = if t.decl.starts_with("record") {
+            for t in lowered.shared_types.iter().filter(|t| t.is_named_in(&java)) {
+                let imports = if t.decl.contains("Supplier<") {
                     "import java.util.function.*;\n\n"
                 } else {
                     ""

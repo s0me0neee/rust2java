@@ -56,6 +56,24 @@ pub fn all() -> Vec<Named> {
 }
 
 // The accessor method for field `i`: `r`, `getKey`, `_2`.
+// The parts of a tuple, or of a range (its bounds): Java can't change one in place.
+pub fn parts(whole: &Ty) -> Option<Vec<Ty>> {
+    match whole.strip_refs() {
+        Ty::Tuple(ts) if ts.len() >= 2 => Some(ts.clone()),
+        Ty::Range { t, .. } => Some(vec![(**t).clone(); 2]),
+        _ => None,
+    }
+}
+
+// The accessor of part `i` of `whole`.
+pub fn part_name(whole: &Ty, i: usize) -> String {
+    match whole.strip_refs() {
+        Ty::Range { .. } => ["start", "end"][i].into(),
+        Ty::Tuple(ts) => accessor(ts, i),
+        _ => format!("_{i}"),
+    }
+}
+
 pub fn accessor(ts: &[Ty], i: usize) -> String {
     if let Some(n) = named(ts) {
         return n.fields[i].clone();

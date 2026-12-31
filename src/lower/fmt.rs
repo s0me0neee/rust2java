@@ -304,7 +304,8 @@ fn lower_format_impl(
         {
             Ty::Str
         } else {
-            cx.ty(&e)
+            let t = cx.ty(&e);
+            super::items::shown_self(cx, e.syntax(), t)
         };
         if super::std_map::ptr::cell_value(cx, &e) {
             // Rust prints `Cell { value: 5 }`; a pointer to the backing array would be wrong.
@@ -792,6 +793,7 @@ pub fn is_target_typed(e: &Expr) -> bool {
 fn debug_via_to_string(cx: &Cx, ty: &Ty) -> bool {
     match ty.strip_refs() {
         Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Big(_) | Ty::F32 | Ty::F64 | Ty::Str => true,
+        Ty::Range { t, .. } => debug_via_to_string(cx, t) && !holds_unsigned(t),
         Ty::Vec(t) | Ty::Deque(t) | Ty::Set { t, .. } | Ty::Heap(t) | Ty::Option(t) => {
             debug_via_to_string(cx, t) && (t.is_primitive() || !holds_unsigned(t))
         }
@@ -821,7 +823,7 @@ pub(crate) fn debug_is_to_string(ty: &Ty) -> bool {
     match ty.strip_refs() {
         Ty::Int(i) => !unsigned_display(*i),
         Ty::Bool | Ty::Big(_) => true,
-        Ty::Vec(t) | Ty::Deque(t) => debug_is_to_string(t),
+        Ty::Vec(t) | Ty::Deque(t) | Ty::Range { t, .. } => debug_is_to_string(t),
         _ => false,
     }
 }
@@ -873,8 +875,12 @@ fn args_needing_temps(
         };
         uses[i] += 1;
         order.push(i);
-        let duplicated =
-            spec.kind == "?" && matches!(args[i].2.strip_refs(), Ty::F32 | Ty::F64 | Ty::Tuple(_));
+        let duplicated = spec.kind == "?"
+            && matches!(
+                args[i].2.strip_refs(),
+                Ty::F32 | Ty::F64 | Ty::Tuple(_) | Ty::Range { .. }
+            )
+            && !debug_is_to_string(&args[i].2);
         if duplicated {
             temp[i] = true;
         }
@@ -964,7 +970,10 @@ fn resolve_arg(
             .iter()
             .find(|(m, _, _)| m == n)
             .map(|(_, v, t)| (v.clone(), t.clone()))
-            .unwrap_or_else(|| captured(cx, node, n)),
+            .unwrap_or_else(|| {
+                let (v, t) = captured(cx, node, n);
+                (v, super::items::shown_self(cx, node, t))
+            }),
     }
 }
 
@@ -1127,6 +1136,21 @@ fn user_display(
                 Box::new(Expr::raw(is.join(" || "))),
                 Box::new(right),
                 Box::new(left),
+            )
+        }
+        Pads::Arms(padded) => {
+            let line = cx.line(node);
+            let v = super::std_map::simple(cx, v, ty, line, out);
+            let shown = crate::emit::render_expr(&v);
+            let is: Vec<String> = padded
+                .iter()
+                .map(|n| format!("{shown} instanceof {n}"))
+                .collect();
+            let wide = format_one(cx, node, text(v.clone()), &Ty::Str, spec, counts, out);
+            Expr::Ternary(
+                Box::new(Expr::raw(is.join(" || "))),
+                Box::new(wide),
+                Box::new(text(v)),
             )
         }
         Pads::Mixed | Pads::Any(_) => cx.unsupported(
@@ -1754,6 +1778,7 @@ pub fn debug_supported(ty: &Ty) -> bool {
         // A std error payload (e.g. `ParseIntError`) has no Rust-shaped Debug; print its text.
         Ty::Result(k, v) => debug_supported(k) && (debug_supported(v) || is_unmapped(v)),
         Ty::Tuple(ts) => ts.iter().all(debug_supported),
+        Ty::Range { t, .. } => debug_supported(t),
         _ => false,
     }
 }
@@ -2012,6 +2037,15 @@ pub(crate) fn complete_debug_any(cx: &mut Cx, types: &[crate::ty::SharedType]) {
         format!("case {} t -> \"(\" + {items} + \")\"; ", n.name)
     });
     let mut cases: String = named.chain(tuples).collect();
+    for (name, dots) in [("Range", ".."), ("RangeInclusive", "..=")] {
+        let used = types
+            .iter()
+            .find(|t| t.name.trim_start_matches("Std") == name);
+        if let Some(t) = used {
+            let (name, bound) = (&t.name, "debug_any(r.start())");
+            cases += &format!("case {name}<?> r -> {bound} + \"{dots}\" + debug_any(r.end()); ");
+        }
+    }
     if cx.needs_result {
         for name in ["Ok", "Err"] {
             cases += &format!("case {name}<?, ?>(var v) -> \"{name}(\" + debug_any(v) + \")\"; ");
@@ -2162,6 +2196,16 @@ pub fn debug(cx: &mut Cx, v: Expr, ty: &Ty) -> Expr {
                     },
                 ],
             }
+        }
+        // The record prints itself like Rust where its bounds do.
+        Ty::Range { t, .. } if debug_is_to_string(t) => {
+            Expr::call(Expr::raw("String"), "valueOf", vec![v])
+        }
+        Ty::Range { inclusive, t } => {
+            let start = debug_operand(cx, Expr::call(v.clone(), "start", vec![]), t);
+            let end = debug_operand(cx, Expr::call(v, "end", vec![]), t);
+            let dots = Expr::str_lit(if *inclusive { "..=" } else { ".." });
+            concat(vec![start, dots, end])
         }
         Ty::Tuple(ts) => {
             let mut parts = vec![Expr::str_lit("(")];

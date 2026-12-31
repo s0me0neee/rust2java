@@ -238,6 +238,7 @@ impl<'db> Walk<'_, 'db> {
                 self.same(a, c);
                 self.same(b, d);
             }
+            (Ty::Range { t: x, .. }, Ty::Range { t: y, .. }) => self.same(x, y),
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => self.all_same(xs, ys),
             (Ty::Adt { args: xs, .. }, Ty::Adt { args: ys, .. }) if xs.len() == ys.len() => {
                 self.all_same(xs, ys)
@@ -1237,7 +1238,9 @@ impl<'db> Walk<'_, 'db> {
             ast::Expr::RangeExpr(r) => {
                 let t = self.shape_of(e);
                 match &t {
-                    Ty::Iter(item) => self.range(r, &item.clone(), false),
+                    Ty::Iter(item) | Ty::Range { t: item, .. } => {
+                        self.range(r, &item.clone(), false)
+                    }
                     _ => self.each([r.start(), r.end()]),
                 }
                 t
@@ -1513,7 +1516,7 @@ impl<'db> Walk<'_, 'db> {
                 let t = match own {
                     Some(l) => self.local(l),
                     None => self.shape(&match self.raw(&ast::Expr::RangeExpr(r.clone())) {
-                        Ty::Iter(i) => *i,
+                        Ty::Iter(t) | Ty::Range { t, .. } => *t,
                         t => t,
                     }),
                 };
@@ -1674,6 +1677,10 @@ impl<'db> Walk<'_, 'db> {
         let t = self.expr(&base);
         if let Some(def) = self.sema.resolve_field(f).and_then(|f| f.left()) {
             let adt = def.parent_def(self.db).adt(self.db);
+            // `r.start`
+            if let Ty::Range { t, .. } = t.strip_refs() {
+                return (**t).clone();
+            }
             if !is_local(self.db, adt.module(self.db)) {
                 // `Reverse(x).0`, `Wrapping(x).0`: Java has only the number.
                 return t;
@@ -1711,7 +1718,7 @@ impl<'db> Walk<'_, 'db> {
             Ty::Vec(x) | Ty::Deque(x) => {
                 self.index_or_range(&at);
                 if matches!(strip(&at), ast::Expr::RangeExpr(_))
-                    || matches!(self.raw(&at).strip_refs(), Ty::Iter(_))
+                    || matches!(self.raw(&at).strip_refs(), Ty::Iter(_) | Ty::Range { .. })
                 {
                     t.strip_refs().clone()
                 } else {
@@ -2230,6 +2237,7 @@ impl<'db> Walk<'_, 'db> {
             | (Ty::Deque(p), Ty::Deque(t))
             | (Ty::Heap(p), Ty::Heap(t))
             | (Ty::Option(p), Ty::Option(t))
+            | (Ty::Range { t: p, .. }, Ty::Range { t, .. })
             | (Ty::Iter(p), Ty::Iter(t)) => self.fit(None, t, p, given),
             (Ty::Iter(p), t) if let Some(item) = item_of(t) => self.fit(None, &item, p, given),
             (Ty::Map { k: a, v: b, .. }, Ty::Map { k: c, v: d, .. })
@@ -2527,7 +2535,7 @@ pub fn item_of(t: &Ty) -> Option<Ty> {
         Ty::Vec(x) | Ty::Set { t: x, .. } | Ty::Deque(x) | Ty::Heap(x) | Ty::Option(x) => {
             (**x).clone()
         }
-        Ty::Iter(x) => (**x).clone(),
+        Ty::Iter(x) | Ty::Range { t: x, .. } => (**x).clone(),
         Ty::Map { k, v, .. } => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
         _ => return None,
     })

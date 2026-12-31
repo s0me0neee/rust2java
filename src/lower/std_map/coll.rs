@@ -1327,27 +1327,6 @@ pub(crate) fn bytes_helpers(cx: &mut Cx) {
     super::super::fmt::file_helper(cx, helpers);
 }
 
-// `a..b` / `a..=b` / `..` over list `v`, as Java `[from, to)` bounds.
-fn range_ends(cx: &mut Cx, r: &ast::RangeExpr, v: &Expr, out: &mut Vec<Stmt>) -> (Expr, Expr) {
-    use ast::RangeItem;
-    let from = r
-        .start()
-        .map(|s| expr::lower_expr(cx, &s, out))
-        .unwrap_or_else(|| Expr::raw("0"));
-    let to = match r.end() {
-        Some(e) => {
-            let e = expr::lower_expr(cx, &e, out);
-            if r.op_kind() == Some(ast::RangeOp::Inclusive) {
-                Expr::bin(e, "+", Expr::raw("1"))
-            } else {
-                e
-            }
-        }
-        None => Expr::call(v.clone(), "size", vec![]),
-    };
-    (from, to)
-}
-
 // `N` of a const-generic slice method: `v.first_chunk::<2>()`.
 pub(crate) fn const_arg(m: &ast::MethodCallExpr) -> Option<String> {
     use ra_ap_syntax::ast::HasGenericArgs;
@@ -1395,8 +1374,8 @@ pub(super) fn lower_vec_method(
             ))
         }
         "get" | "get_mut" => {
-            if let Some(ast::Expr::RangeExpr(r)) = arg_asts.first() {
-                return Some(slice_get_range(cx, recv, elem, r, ret, out));
+            if let Some(cut) = arg_asts.first().and_then(|r| cut_of(cx, r, out)) {
+                return Some(slice_get_range(cx, recv, elem, cut, ret, line, out));
             }
             // Not `stream().skip(i).findFirst()`: that walks i elements, making index loops quadratic.
             let recv = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
@@ -2086,11 +2065,13 @@ pub(super) fn lower_vec_method(
         }
         "copy_within" => {
             super::super::fmt::file_helper(cx, SLICE_EDIT_HELPERS);
-            let Some(ast::Expr::RangeExpr(r)) = arg_asts.first().map(strip_parens) else {
-                return Some(cx.unsupported(m.syntax(), "copy_within without a range literal"));
+            let Some(cut) = arg_asts.first().and_then(|r| cut_of(cx, r, out)) else {
+                return Some(cx.unsupported(m.syntax(), "copy_within with this range"));
             };
             let v = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
-            let (from, to) = range_ends(cx, &r, &v, out);
+            let from = cut.from.unwrap_or_else(|| Expr::raw("0"));
+            let size = || Expr::call(v.clone(), "size", vec![]);
+            let to = cut.to.unwrap_or_else(size);
             Some(Expr::static_call(
                 "copy_within",
                 vec![v, from, to, b1.clone()],
@@ -3151,41 +3132,70 @@ fn repeat(
     )
 }
 
+// The bounds of a range that picks part of a list or text; `to` is exclusive.
+pub struct Cut {
+    pub from: Option<Expr>,
+    pub to: Option<Expr>,
+    // Known without looking: `from` isn't negative, `from <= to`.
+    positive: bool,
+    in_order: bool,
+}
+
+// The range `e` as a cut, written out or kept as a value.
+pub fn cut_of(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Option<Cut> {
+    use ast::RangeItem;
+    let ast::Expr::RangeExpr(r) = strip_parens(e) else {
+        let (from, to, inclusive) = crate::lower::ranges::value_bounds(cx, e, out)?;
+        return Some(Cut {
+            from: Some(from),
+            to: Some(past(to, inclusive)),
+            positive: true,
+            in_order: false,
+        });
+    };
+    let from = r.start().map(|e| expr::lower_expr(cx, &e, out));
+    let to = r.end().map(|e| expr::lower_expr(cx, &e, out));
+    let inclusive = r.op_kind() == Some(ast::RangeOp::Inclusive);
+    Some(Cut {
+        from,
+        to: to.map(|e| past(e, inclusive)),
+        positive: r.start().is_some_and(|s| non_negative(cx, &s, 3)),
+        in_order: in_order(&r),
+    })
+}
+
+fn past(end: Expr, inclusive: bool) -> Expr {
+    match inclusive {
+        true => Expr::bin(end, "+", Expr::raw("1")),
+        false => end,
+    }
+}
+
 // `&v[a..b]`, `&s[a..]` -> subList / substring (Rust slices by byte, we by Java char).
 pub fn lower_slice_range(
     cx: &mut Cx,
     base: Expr,
     base_ty: &Ty,
-    r: &ast::RangeExpr,
+    range: &ast::Expr,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    use ast::RangeItem;
-    let line = cx.line(r.syntax());
-    let start = r.start().map(|e| expr::lower_expr(cx, &e, out));
-    let end = r.end().map(|e| expr::lower_expr(cx, &e, out));
-    let inclusive = r.op_kind() == Some(ast::RangeOp::Inclusive);
-    let end = end.map(|e| {
-        if inclusive {
-            Expr::bin(e, "+", Expr::raw("1"))
-        } else {
-            e
-        }
-    });
+    let line = cx.line(range.syntax());
+    let Some(cut) = cut_of(cx, range, out) else {
+        return cx.unsupported(range.syntax(), "slice by this range");
+    };
     let base = simple(cx, base, base_ty, line, out);
-    let from = start.unwrap_or_else(|| Expr::raw("0"));
+    let from = cut.from.unwrap_or_else(|| Expr::raw("0"));
     match base_ty.strip_refs() {
-        Ty::Str => match end {
-            Some(to) => Expr::call(base, "substring", vec![from, to]),
-            None => Expr::call(base, "substring", vec![from]),
-        },
+        Ty::Str => {
+            let args = [from].into_iter().chain(cut.to).collect();
+            Expr::call(base, "substring", args)
+        }
         Ty::Vec(_) => {
-            let to = match end {
-                Some(e) => e,
-                None => Expr::call(base.clone(), "size", vec![]),
-            };
+            let size = || Expr::call(base.clone(), "size", vec![]);
+            let to = cut.to.unwrap_or_else(size);
             Expr::call(base, "subList", vec![from, to])
         }
-        _ => cx.unsupported(r.syntax(), "slice by range on this type"),
+        _ => cx.unsupported(range.syntax(), "slice by range on this type"),
     }
 }
 
@@ -3194,31 +3204,24 @@ fn slice_get_range(
     cx: &mut Cx,
     recv: Expr,
     elem: &Ty,
-    r: &ast::RangeExpr,
+    cut: Cut,
     ret: &Ty,
+    line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    use ast::RangeItem;
-    let line = cx.line(r.syntax());
     let index = Ty::Int(Int::Usize);
     let list = simple(cx, recv, &Ty::Vec(Box::new(elem.clone())), line, out);
     let size = Expr::call(list.clone(), "size", vec![]);
-    let mut bound = |cx: &mut Cx, e: Option<ast::Expr>| {
-        let v = expr::lower_expr(cx, e.as_ref()?, out);
-        Some(simple(cx, v, &index, line, out))
-    };
-    let from = bound(cx, r.start());
-    let mut to = bound(cx, r.end());
-    if r.op_kind() == Some(ast::RangeOp::Inclusive) {
-        to = to.map(|e| Expr::bin(e, "+", Expr::raw("1")));
-    }
+    let mut once = |cx: &mut Cx, e: Option<Expr>| e.map(|e| simple(cx, e, &index, line, out));
+    let from = once(cx, cut.from);
+    let to = once(cx, cut.to);
     let mut tests = Vec::new();
     if let Some(a) = &from {
-        if !r.start().is_some_and(|s| non_negative(cx, &s, 3)) {
+        if !cut.positive {
             tests.push(Expr::bin(a.clone(), ">=", Expr::raw("0")));
         }
         if let Some(b) = &to
-            && !in_order(r)
+            && !cut.in_order
         {
             tests.push(Expr::bin(a.clone(), "<=", b.clone()));
         }

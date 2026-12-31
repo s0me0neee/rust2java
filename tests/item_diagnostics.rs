@@ -128,7 +128,7 @@ impl<T, A: Rule<T>, B: Rule<T>> Rule<T> for Both<A, B> {
 trait Graph { type Node: Ord; fn first(&self) -> Self::Node; }
 struct Grid;
 impl Graph for Grid { type Node = (i32, i32); fn first(&self) -> (i32, i32) { (0, 0) } }
-fn width(r: std::ops::Range<i32>) -> i32 { r.end - r.start }
+fn width(mut r: std::ops::Range<i32>) -> i32 { if r.any(|x| x == 3) { r.end - r.start } else { 0 } }
 trait Conv<T> { fn conv(&self, t: T) -> T; fn two(&self, t: T) -> T { self.conv(t) } }
 impl Conv<i32> for Grid { fn conv(&self, t: i32) -> i32 { t } }
 impl Conv<bool> for Grid { fn conv(&self, t: bool) -> bool { !t } }
@@ -158,7 +158,7 @@ fn main() {
         "this as a `Write` (only the program's output is)",
         "impl type parameter `T` that the type itself does not have",
         "associated type `Node: Ord` that Java can't compare",
-        "a bound of a range kept as a value",
+        "using up part of a range that is read later",
         "a second `Conv` for one type, where the program takes any `Conv`",
         "a second `Get` for one type whose methods look the same to Java",
     ] {

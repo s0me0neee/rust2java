@@ -1,7 +1,5 @@
 // Std String/&str, char, bool.
 
-use ra_ap_syntax::ast::RangeItem;
-
 use super::*;
 use crate::lower::generics::Need;
 use crate::lower::{iter, strip_parens};
@@ -111,15 +109,20 @@ pub(super) fn path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Option<Expr
         }
         // `.map(Into::into)`
         "Into::into" | "?::into" => {
-            let pe = ast::PathExpr::cast(path.syntax().parent()?)?;
-            let Ty::Fn { params, ret } = cx.ty(&ast::Expr::PathExpr(pe)) else {
+            let pe = ast::Expr::PathExpr(ast::PathExpr::cast(path.syntax().parent()?)?);
+            let Ty::Fn { params, ret } = cx.ty(&pe) else {
                 return None;
             };
             let [from] = params.as_slice() else {
                 return None;
             };
+            let taken = cx.sema.type_of_expr(&pe)?.original.as_callable(cx.db)?;
+            let from = match taken.params(cx.db).first() {
+                Some(p) if *from == Ty::Str => crate::lower::conversions::source_ty(cx, p.ty()),
+                _ => from.clone(),
+            };
             lambda_params!(cx; x);
-            let body = super::into_value(cx, path.syntax(), Expr::name(&x), from, &ret);
+            let body = super::into_value(cx, path.syntax(), Expr::name(&x), &from, &ret);
             Expr::Lambda {
                 params: vec![x],
                 body: LambdaBody::Expr(Box::new(body)),
@@ -963,26 +966,14 @@ pub(super) fn lower_str_method(
             return Some(expr::place_assign(cx, recv_ast, "+=", text, out));
         }
         "replace_range" => {
-            let Some(ast::Expr::RangeExpr(range)) = arg_asts.first().map(strip_parens) else {
-                return None;
-            };
+            let cut = arg_asts
+                .first()
+                .and_then(|r| super::coll::cut_of(cx, r, out))?;
             let p = expr::lower_expr(cx, recv_ast, out);
             let p = simple(cx, p, &Ty::Str, line, out);
-            let start = match range.start() {
-                Some(s) => expr::lower_expr(cx, &s, out),
-                None => Expr::raw("0"),
-            };
-            let end = match range.end() {
-                Some(e) => {
-                    let e = expr::lower_expr(cx, &e, out);
-                    if range.op_kind() == Some(ast::RangeOp::Inclusive) {
-                        Expr::bin(e, "+", Expr::raw("1"))
-                    } else {
-                        e
-                    }
-                }
-                None => Expr::call(p.clone(), "length", vec![]),
-            };
+            let start = cut.from.unwrap_or_else(|| Expr::raw("0"));
+            let length = || Expr::call(p.clone(), "length", vec![]);
+            let end = cut.to.unwrap_or_else(length);
             let pre = Expr::call(p.clone(), "substring", vec![Expr::raw("0"), start]);
             let post = Expr::call(p, "substring", vec![end]);
             let v = Expr::bin(Expr::bin(pre, "+", b1), "+", post);
@@ -1453,8 +1444,11 @@ pub(super) fn lower_str_method(
         "as_str" | "as_ref" | "to_owned" | "to_string" | "clone" | "into" => return Some(recv),
         "parse" => return Some(parse_expr(cx, _m, recv, ret, line, out)),
         "get" => {
-            if let Some(ast::Expr::RangeExpr(r)) = arg_asts.first() {
-                return Some(str_get_range(cx, recv, r, ret, line, out));
+            if let Some(cut) = arg_asts
+                .first()
+                .and_then(|r| super::coll::cut_of(cx, r, out))
+            {
+                return Some(str_get_range(cx, recv, cut, ret, line, out));
             }
             return None;
         }
@@ -1584,29 +1578,17 @@ fn pattern_len(pat: &Expr, ty: &Ty) -> Expr {
 fn str_get_range(
     cx: &mut Cx,
     recv: Expr,
-    r: &ast::RangeExpr,
+    cut: super::coll::Cut,
     ret: &Ty,
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Expr {
     let s = simple(cx, recv, &Ty::Str, line, out);
-    let from = r
-        .start()
-        .map(|e| expr::lower_expr(cx, &e, out))
-        .unwrap_or_else(|| Expr::raw("0"));
+    let from = cut.from.unwrap_or_else(|| Expr::raw("0"));
     let from = simple(cx, from, &Ty::Int(Int::Usize), line, out);
-    let (to, open) = match r.end() {
-        Some(e) => {
-            let e = expr::lower_expr(cx, &e, out);
-            let e = if r.op_kind() == Some(ast::RangeOp::Inclusive) {
-                Expr::bin(e, "+", Expr::raw("1"))
-            } else {
-                e
-            };
-            (e, false)
-        }
-        None => (Expr::call(s.clone(), "length", vec![]), true),
-    };
+    let open = cut.to.is_none();
+    let length = || Expr::call(s.clone(), "length", vec![]);
+    let to = cut.to.unwrap_or_else(length);
     // `length()` is pure, so an open end can stay inline; anything else is evaluated once.
     let to = if open {
         to

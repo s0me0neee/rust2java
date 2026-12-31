@@ -1,0 +1,5 @@
+List([Num(1.0), Num(2.0), Num(3.0)])
+List([Str("x"), Str("y")])
+List([List([Num(1.0)]), List([])])
+Map({"k": Num(7.0)}) Map({"z": List([Str("q")])})
+[Str("a"), Str("b")] [Num(1.0), Null]

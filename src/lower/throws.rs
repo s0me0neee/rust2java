@@ -361,6 +361,12 @@ pub fn try_converted(
     }
     let to_java = to.strip_refs().java();
     let class = exception_class(cx, &from);
+    let taken = cx.method_names.clone();
+    cx.push_scope();
+    let mut body = Vec::new();
+    let value = expr::lower_expr(cx, inner, &mut body);
+    cx.pop_scope();
+    // Named after `inner` is lowered, which may read a variable this one shadows.
     let var = (!ok.is_unit()).then(|| {
         cx.take_let_target(t.syntax())
             .unwrap_or_else(|| cx.fresh("value"))
@@ -375,10 +381,6 @@ pub fn try_converted(
             },
         ));
     }
-    let taken = cx.method_names.clone();
-    cx.push_scope();
-    let mut body = Vec::new();
-    let value = expr::lower_expr(cx, inner, &mut body);
     match &var {
         Some(v) => body.push(Stmt::new(
             line,
@@ -386,10 +388,10 @@ pub fn try_converted(
         )),
         None => stmt::push_discard(cx, &mut body, line, value),
     }
-    cx.pop_scope();
     cx.method_names = taken;
+    cx.method_names.extend(var.clone());
     let ex = cx.fresh_param("e");
-    let from_name = cx.from_name(&to, &from);
+    let from_name = super::conversions::name(cx, "from", &to, &from);
     let converted = Expr::call(Expr::raw(to_java), from_name, vec![Expr::name(&ex)]);
     let thrown = exception_of(cx, converted, &to);
     out.push(Stmt::new(
@@ -702,7 +704,11 @@ pub fn payload_ty(cx: &Cx, e: &ast::Expr) -> Ty {
         },
         e => e,
     };
-    cx.ty(&peel_conversions(&e))
+    match cx.ty(&peel_conversions(&e)) {
+        // `ok_or_else(missing)` with a closure in a local.
+        Ty::Fn { params, ret } if params.is_empty() => *ret,
+        ty => ty,
+    }
 }
 
 // `"msg".into()`, `Box::new(e)`, `X::from(e)`: the message or exception underneath.
@@ -904,6 +910,20 @@ fn catch_decl(
     }
 }
 
+// `r.map(f)`, `r.map_err(g)`: what they hoist may throw `r`'s error, so a `try` around the next
+// step has to hold it.
+fn is_result_chain(cx: &Cx, e: &ast::Expr) -> bool {
+    let ast::Expr::MethodCallExpr(m) = strip_parens(e) else {
+        return false;
+    };
+    matches!(
+        method_name(&m).as_str(),
+        "map" | "and_then" | "map_err" | "or_else" | "inspect"
+    ) && m
+        .receiver()
+        .is_some_and(|r| matches!(cx.ty(&r).strip_refs(), Ty::Result(..)))
+}
+
 // `r.map_err(|e| f(e))`: `try { v = r; } catch (X e) { throw <f(e)>; }`, so the converted error
 // is what travels on. None for a unit Ok value or a closure this can't bind.
 fn map_err_rethrow(
@@ -911,6 +931,7 @@ fn map_err_rethrow(
     m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
     recv: Expr,
+    chained: &[Stmt],
     ok_ty: &Ty,
     line: u32,
     out: &mut Vec<Stmt>,
@@ -932,6 +953,15 @@ fn map_err_rethrow(
         .parent()
         .filter(|p| ast::TryExpr::can_cast(p.kind()))
         .unwrap_or_else(|| m.syntax().clone());
+    let err = err_ty(cx, recv_ast);
+    let class = exception_class(cx, &err);
+    let taken = cx.method_names.clone();
+    cx.push_scope();
+    let mut handler = Vec::new();
+    let decl = catch_decl(cx, bind, &err, &class, line, &mut handler);
+    push_throw(cx, &body, line, &mut handler);
+    cx.pop_scope();
+    // Named after the closure is lowered, which may read a variable this one shadows.
     let var = cx
         .take_let_target(&target)
         .unwrap_or_else(|| cx.fresh("value"));
@@ -943,15 +973,8 @@ fn map_err_rethrow(
             init: None,
         },
     ));
-    let err = err_ty(cx, recv_ast);
-    let class = exception_class(cx, &err);
-    let taken = cx.method_names.clone();
-    cx.push_scope();
-    let mut handler = Vec::new();
-    let decl = catch_decl(cx, bind, &err, &class, line, &mut handler);
-    push_throw(cx, &body, line, &mut handler);
-    cx.pop_scope();
     cx.method_names = taken;
+    cx.method_names.insert(var.clone());
     let assign = Stmt::new(
         line,
         StmtKind::Expr(Expr::Assign(
@@ -964,7 +987,7 @@ fn map_err_rethrow(
         line,
         StmtKind::Try {
             body: Block {
-                stmts: vec![assign],
+                stmts: chained.iter().cloned().chain([assign]).collect(),
                 close_line: line,
             },
             decl,
@@ -978,11 +1001,13 @@ fn map_err_rethrow(
 }
 
 // Result methods on an erased Result (`recv` is the Ok value, or throws).
+#[allow(clippy::too_many_arguments)]
 pub fn result_method(
     cx: &mut Cx,
     m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
     recv: Expr,
+    recv_stmts: std::ops::Range<usize>,
     args: Vec<Expr>,
     name: &str,
     ret: &Ty,
@@ -993,10 +1018,17 @@ pub fn result_method(
         Ty::Result(ok, _) => (**ok).clone(),
         _ => Ty::Other("?".into()),
     };
-    if name == "map_err"
-        && let Some(v) = map_err_rethrow(cx, m, recv_ast, recv.clone(), &ok_ty, line, out)
-    {
-        return Some(v);
+    let catches = !matches!(name, "map" | "and_then" | "unwrap" | "expect");
+    let chained: Vec<Stmt> = match catches && is_result_chain(cx, recv_ast) {
+        true => out.drain(recv_stmts).collect(),
+        false => Vec::new(),
+    };
+    if name == "map_err" {
+        let v = map_err_rethrow(cx, m, recv_ast, recv.clone(), &chained, &ok_ty, line, out);
+        if v.is_some() {
+            return v;
+        }
+        out.extend(chained.iter().cloned());
     }
     // `r.map(f)` / `r.and_then(f)`: `r` already is the Ok value, so this is `f(r)` (which may throw).
     if name == "map" || name == "and_then" {
@@ -1049,7 +1081,7 @@ pub fn result_method(
             Expr::raw("Optional.empty()"),
         ),
         "is_ok" | "is_err" => {
-            let mut try_body = Vec::new();
+            let mut try_body = chained;
             stmt::push_discard(cx, &mut try_body, line, recv);
             let name_ok = name == "is_ok";
             let flag = cx
@@ -1100,7 +1132,7 @@ pub fn result_method(
     push_try(
         cx,
         recv_ast,
-        vec![assign(value)],
+        chained.into_iter().chain([assign(value)]).collect(),
         vec![assign(fallback)],
         line,
         out,

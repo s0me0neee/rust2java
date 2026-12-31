@@ -120,6 +120,7 @@ fn generic_overrides(cx: &Cx, f: &ast::Fn) -> Vec<Vec<Ty>> {
 
 pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     let nodes = cx.expanded_descendants(root);
+    let mut items: HashMap<ra_ap_hir::Adt, Option<Ty>> = HashMap::new();
     let mut order: Vec<Vec<Ty>> = Vec::new();
     let mut seen = HashSet::new();
     let mut excluded = HashSet::new();
@@ -154,6 +155,15 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
             }
             for ts in generic_pairs(cx, &e) {
                 excluded.insert(key(&ts));
+            }
+            if let Some((declared, here)) = generic_item(cx, &e, &mut items) {
+                generic_parts(&declared, &here, &mut excluded);
+            }
+            // `rows: Vec<(T, i32)>` in a generic struct holds entries.
+            if let ast::Expr::FieldExpr(f) = &e
+                && let Some(field) = cx.sema.resolve_field(f).and_then(|f| f.left())
+            {
+                generic_parts(&cx.field_ty(field), &t, &mut excluded);
             }
             if let ast::Expr::MethodCallExpr(m) = &e {
                 let name = super::iter::method_name(m);
@@ -272,6 +282,34 @@ pub fn analyze(cx: &mut Cx, root: &SyntaxNode) {
     }
 }
 
+// `type Item = (I::Item, usize)` of the generic iterator `e` is, as declared and as it is here.
+fn generic_item(
+    cx: &Cx,
+    e: &ast::Expr,
+    known: &mut HashMap<ra_ap_hir::Adt, Option<Ty>>,
+) -> Option<(Ty, Ty)> {
+    let ty = cx.sema.type_of_expr(e)?.original.strip_references();
+    let adt = ty.as_adt()?;
+    if !adt.module(cx.db).krate(cx.db).origin(cx.db).is_local() {
+        return None;
+    }
+    let declared = known.entry(adt).or_insert_with(|| {
+        let impls = crate::frontend::package_impls(cx.db).into_iter();
+        let imp = impls
+            .filter(|i| i.self_ty(cx.db).as_adt() == Some(adt))
+            .find(|i| {
+                i.trait_(cx.db)
+                    .is_some_and(|t| t.name(cx.db).as_str() == "Iterator")
+            })?;
+        imp.items(cx.db).into_iter().find_map(|i| match i {
+            ra_ap_hir::AssocItem::TypeAlias(a) => Some(cx.convert(&a.ty(cx.db))),
+            _ => None,
+        })
+    });
+    let declared = declared.clone()?;
+    Some((declared, cx.convert(&ty.iterator_item(cx.db)?)))
+}
+
 // The tuples a generic signature spells out, as their types here; what a bare `T` holds is the program's own.
 fn generic_parts(declared: &Ty, here: &Ty, out: &mut HashSet<String>) {
     match (declared.strip_refs(), here.strip_refs()) {
@@ -362,7 +400,7 @@ fn called_fn(cx: &Cx, e: &ast::Expr) -> Option<ra_ap_hir::Function> {
     }
 }
 
-fn has_param(t: &Ty) -> bool {
+pub fn has_param(t: &Ty) -> bool {
     let mut found = false;
     each_ty(t, &mut |x| {
         found |= matches!(x, Ty::Param(_) | Ty::Other(_))

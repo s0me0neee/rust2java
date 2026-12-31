@@ -9,6 +9,9 @@ use crate::jir::{Expr, LambdaBody, Stmt, StmtKind, java_char_literal, java_strin
 use crate::ty::{Int, Ty};
 
 pub fn lower_expr(cx: &mut Cx, e: &ast::Expr, out: &mut Vec<Stmt>) -> Expr {
+    if let Some(stream) = super::ranges::lower_iterated(cx, e, out) {
+        return stream;
+    }
     let v = lower_unwatched(cx, e, out);
     // See `eval_order`; what is already in a local can be read any number of times.
     if cx.watched.contains_key(e.syntax()) {
@@ -1287,7 +1290,7 @@ fn lower_plain_assign(
         read_early(cx, &mut r, rhs, at, out);
     }
     let in_tuple = matches!(super::strip_parens(lhs), ast::Expr::FieldExpr(f)
-        if f.expr().is_some_and(|b| matches!(cx.ty(&b).strip_refs(), Ty::Tuple(_))));
+        if f.expr().is_some_and(|b| matches!(cx.ty(&b).strip_refs(), Ty::Tuple(_) | Ty::Range { .. })));
     if !overloaded && (op.is_some() || in_tuple) {
         held.extend(super::eval_order::hold_indexes(cx, lhs, out));
     }
@@ -1534,10 +1537,10 @@ pub fn place_assign(
     // `t.0 += 1`: Java tuples (`Map.Entry`, records) are immutable, so the place gets a new tuple.
     if let ast::Expr::FieldExpr(f) = super::strip_parens(lhs)
         && let Some(base) = f.expr()
-        && let Ty::Tuple(ts) = cx.ty(&base).strip_refs().clone()
-        && ts.len() >= 2
+        && let whole = cx.ty(&base).strip_refs().clone()
+        && let Some(ts) = crate::tuples::parts(&whole)
     {
-        return tuple_field_assign(cx, lhs, &base, &f, &ts, sym, r, out);
+        return tuple_field_assign(cx, lhs, &base, &f, &whole, &ts, sym, r, out);
     }
     // `o.get_or_insert_with(f).push(c)` on a `String`/number: the receiver was lowered (and
     // filled) by the caller; the new value goes back into the Optional.
@@ -1953,6 +1956,12 @@ fn lower_field(cx: &mut Cx, f: &ast::FieldExpr, out: &mut Vec<Stmt>) -> Expr {
         return cx.unsupported(f.syntax(), "field access");
     };
     let bt = cx.ty(&base);
+    let first = f.name_ref().is_some_and(|n| n.text() == "start");
+    if matches!(bt.strip_refs(), Ty::Range { .. })
+        && let Some(bound) = super::ranges::value_bound(cx, &base, first, out)
+    {
+        return bound;
+    }
     let b = lower_expr(cx, &base, out);
     if let Some(idx) = f.index_token() {
         let i: usize = idx.text().parse().unwrap_or(0);
@@ -2075,6 +2084,11 @@ fn typed_variants(ty: &Ty, tuple: Expr) -> Expr {
 }
 
 pub fn tuple_expr(cx: &mut Cx, ty: &Ty, args: Vec<Expr>) -> Expr {
+    if matches!(ty.strip_refs(), Ty::Range { .. })
+        && let [start, end] = args.as_slice()
+    {
+        return super::ranges::new(ty, start.clone(), end.clone());
+    }
     if let Ty::Tuple(ts) = ty.strip_refs()
         && let Some(n) = crate::tuples::named(ts)
     {
@@ -2116,9 +2130,9 @@ pub(super) fn alias_read(list: &str, idx: &str, kind: &super::ElemAliasKind) -> 
                 variant_field(whole, payload, payload.at)
             }
         },
-        K::Field { slot, index, ts } => Expr::call(
+        K::Field { slot, index, whole } => Expr::call(
             alias_read(list, idx, slot),
-            crate::tuples::accessor(ts, *index),
+            crate::tuples::part_name(whole, *index),
             vec![],
         ),
     }
@@ -2164,15 +2178,16 @@ pub(super) fn alias_write(
             let ty = payload.ctor.clone();
             return alias_write(cx, list, idx, slot, Expr::New { ty, args });
         }
-        K::Field { slot, index, ts } => {
+        K::Field { slot, index, whole } => {
             let cur = alias_read(list, idx, slot);
-            let fields = (0..ts.len())
+            let count = crate::tuples::parts(whole).map_or(0, |ts| ts.len());
+            let fields = (0..count)
                 .map(|j| match j {
                     _ if j == *index => value.clone(),
-                    _ => Expr::call(cur.clone(), crate::tuples::accessor(ts, j), vec![]),
+                    _ => Expr::call(cur.clone(), crate::tuples::part_name(whole, j), vec![]),
                 })
                 .collect();
-            let rebuilt = tuple_expr(cx, &Ty::Tuple(ts.clone()), fields);
+            let rebuilt = tuple_expr(cx, whole, fields);
             return alias_write(cx, list, idx, slot, rebuilt);
         }
     })
@@ -2285,22 +2300,27 @@ fn tuple_field_assign(
     lhs: &ast::Expr,
     base: &ast::Expr,
     f: &ast::FieldExpr,
+    whole: &Ty,
     ts: &[Ty],
     sym: &'static str,
     r: Expr,
     out: &mut Vec<Stmt>,
 ) -> Expr {
-    let index = f.name_ref().and_then(|n| n.text().parse::<usize>().ok());
+    let index = f.name_ref().and_then(|n| match &*n.text() {
+        "start" => Some(0),
+        "end" => Some(1),
+        n => n.parse::<usize>().ok(),
+    });
     // `m.entry(k).or_insert((0, 0)).0 += 1`
     if let Some(index) = index
         && is_call_result(base)
         && !slots::holds(cx, base)
-        && let Some((list, at, slot)) = stmt::slot_source(cx, base, &Ty::Tuple(ts.to_vec()), out)
+        && let Some((list, at, slot)) = stmt::slot_source(cx, base, whole, out)
     {
         let kind = super::ElemAliasKind::Field {
             slot: Box::new(slot),
             index,
-            ts: ts.to_vec(),
+            whole: whole.clone(),
         };
         let value = match sym {
             "=" => r,
@@ -2324,7 +2344,7 @@ fn tuple_field_assign(
         return cx.unsupported(lhs.syntax(), "assigning a tuple field here");
     };
     let b = crate::emit::render_expr(&lower_expr(cx, base, out));
-    let getter = |j: usize| Expr::raw(format!("{b}.{}()", crate::tuples::accessor(ts, j)));
+    let getter = |j: usize| Expr::raw(format!("{b}.{}()", crate::tuples::part_name(whole, j)));
     let fields = (0..ts.len())
         .map(|j| match j {
             _ if j != index => getter(j),
@@ -2335,7 +2355,7 @@ fn tuple_field_assign(
             ),
         })
         .collect();
-    let rebuilt = tuple_expr(cx, &Ty::Tuple(ts.to_vec()), fields);
+    let rebuilt = tuple_expr(cx, whole, fields);
     place_assign(cx, base, "=", rebuilt, out)
 }
 
@@ -2378,6 +2398,7 @@ fn lower_index(cx: &mut Cx, i: &ast::IndexExpr, out: &mut Vec<Stmt>) -> Expr {
     }
     // `s.as_bytes()[i]` reads one char code instead of copying the string into a list.
     if !matches!(index, ast::Expr::RangeExpr(_))
+        && !super::ranges::is_value(cx, &index)
         && let Some(s) = as_bytes_receiver(cx, &base)
     {
         let s = lower_expr(cx, &s, out);
@@ -2394,9 +2415,10 @@ fn lower_index(cx: &mut Cx, i: &ast::IndexExpr, out: &mut Vec<Stmt>) -> Expr {
         let b = lower_expr(cx, &base, out);
         return Expr::call(b, "getFirst", vec![]);
     }
-    if let ast::Expr::RangeExpr(r) = &index {
+    let by_range = matches!(index, ast::Expr::RangeExpr(_)) || super::ranges::is_value(cx, &index);
+    if by_range && !matches!(bt.strip_refs(), Ty::Adt { .. } | Ty::Map { .. }) {
         let b = lower_expr(cx, &base, out);
-        return std_map::lower_slice_range(cx, b, &bt, r, out);
+        return std_map::lower_slice_range(cx, b, &bt, &index, out);
     }
     // `impl Deref` newtypes index through their target.
     if let Some(target) = super::traits::deref_target(cx, &bt) {
@@ -2919,7 +2941,8 @@ fn lower_arg(cx: &mut Cx, a: ast::Expr, out: &mut Vec<Stmt>) -> Expr {
             && to.strip_refs() != want.strip_refs()
         {
             let v = lower_expr(cx, &a, out);
-            return super::std_map::into_param(cx, a.syntax(), v, &want, &to);
+            let from = super::std_map::source_of(cx, &a).unwrap_or(want);
+            return super::std_map::into_param(cx, a.syntax(), v, &from, &to);
         }
         if stream_param(cx, &a)
             && let Some(rest) = super::iter::rest_of_pulled(cx, &a)

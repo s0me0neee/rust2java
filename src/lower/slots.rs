@@ -1401,8 +1401,8 @@ pub fn pattern_alias(cx: &mut Cx, ip: &ast::IdentPat) -> Option<Alias> {
         alias = match step {
             Step::Some => (list, at, ElemAliasKind::Some(Box::new(kind))),
             Step::Item(index, ts) => {
-                let slot = Box::new(kind);
-                (list, at, ElemAliasKind::Field { slot, index, ts })
+                let (slot, whole) = (Box::new(kind), Ty::Tuple(ts));
+                (list, at, ElemAliasKind::Field { slot, index, whole })
             }
             Step::Variant { payload, .. } => {
                 let slot = Box::new(kind);
@@ -1835,12 +1835,17 @@ pub(super) fn place_alias(cx: &mut Cx, e: &ast::Expr) -> Option<Alias> {
         }
     }
     if let ast::Expr::FieldExpr(f) = &e
-        && let Ty::Tuple(ts) = cx.raw_ty(&f.expr()?).strip_refs().clone()
+        && let whole @ (Ty::Tuple(_) | Ty::Range { .. }) =
+            cx.raw_ty(&f.expr()?).strip_refs().clone()
     {
-        let index = f.name_ref()?.text().parse().ok()?;
+        let index = match &*f.name_ref()?.text() {
+            "start" => 0,
+            "end" => 1,
+            n => n.parse().ok()?,
+        };
         let (list, at, kind) = place_alias(cx, &f.expr()?)?;
         let slot = Box::new(kind);
-        return Some((list, at, ElemAliasKind::Field { slot, index, ts }));
+        return Some((list, at, ElemAliasKind::Field { slot, index, whole }));
     }
     if let ast::Expr::IndexExpr(i) = &e
         && matches!(cx.raw_ty(&i.base()?).strip_refs(), Ty::Vec(_))

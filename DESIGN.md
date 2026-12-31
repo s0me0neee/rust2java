@@ -183,6 +183,7 @@ The test harness reports, for every Rust statement, whether it landed on its exa
 | `BinaryHeap<T>` | `PriorityQueue<T>(Comparator.reverseOrder())`; for `BinaryHeap<Reverse<T>>`, natural order with the `Reverse` wrapper dropped. A `Reverse` inside a tuple (`(usize, Reverse<&str>)`, from the let type or the mapped value) reverses that field's comparator. |
 | `Option<T>` | `Optional<T>` |
 | `Result<T, E>` | generated `Result<T, E>`: a sealed interface with records `Ok(T value)` and `Err(E error)` (§13). Java has no equivalent. |
+| `Range<T>`, `RangeInclusive<T>` kept as a value | the record `Range<T>(T start, T end)` / `RangeInclusive<T>` (§13), when a range is stored, passed or returned. One that Rust only iterates stays a loop or a stream. |
 | pairs `(A, B)` | `Map.Entry<A, B>`, built with `Map.entry(a, b)`. `t.0` and `t.1` become `getKey()` and `getValue()`. This also lines up with map iteration, which already yields entries. |
 | tuples `(A, B, C, …)` | a generated `record Tuple3<A, B, C>(A _0, B _1, C _2)`, emitted only for the arities the program uses |
 | `Box<T>`, `Rc<T>`, `Arc<T>` | `T` |
@@ -307,7 +308,7 @@ Derived methods are emitted on the type's closing-brace line:
 - **Manual std-trait impls** map onto their Java counterparts: `PartialEq` → `equals` (the parameter is matched with `instanceof`, so `impl PartialEq<Other> for S` works too), `Eq` → nothing, `Hash` → `hashCode` (`Objects.hash(…)` over the `self.f.hash(state)` calls), `Ord`/`PartialOrd` → `implements Comparable<S>` plus `compareTo` delegating to the Rust-named `cmp`/`partial_cmp` (where `Ordering` is the Java int -1/0/1), `Clone` → `clone`, `Default` → `default_`, `Debug` → `debug`. `PartialOrd` is only used for `compareTo` when there is no `Ord` impl for the same type.
 - **`derive(PartialOrd, Ord)` on a data enum** compares variant order first: each record gets `variantIndex()` and `compareTo`, and the interface extends `Comparable<E>`.
 - **`impl Iterator for T`** emits `next()` returning `Optional<Item>` plus `Stream<Item> stream() { return Stream.generate(() -> next().orElse(null)).takeWhile(Objects::nonNull); }`. `for x in t`, `t.take(…).collect()`, `t.sum()` and the other adaptors go through `t.stream()`. Calls to derived methods (`cmp`, `partial_cmp`, `eq`, `ne`) are redirected to the generated Java method names.
-- **`From`/`Into`/`TryFrom`/`FromStr`**: `impl From<A> for B` emits `static B from(A)` on B, overloaded by parameter type; `B::from(a)` and `a.into()` (target taken from the expected type) both become `B.from(a)`. `TryFrom` is the same with `try_from` returning `Result`, and `x.try_into()` becomes `B.try_from(x)`. `impl FromStr for B` emits `static Result<B, E> from_str(String)`, so `s.parse::<B>()` becomes `B.from_str(s)`.
+- **`From`/`Into`/`TryFrom`/`FromStr`**: `impl From<A> for B` emits `static B from(A)` on B, overloaded by parameter type. Sources with one Java type (`i32` and `u8`, `String` and `&str`) share a method when their bodies do the same, else each gets a name (`from_i64`, `from_u64`, `from_ref_str`). `impl<T: Into<B>> From<Vec<T>> for B` takes a `List<B>`, and the caller converts the elements; `B::from(a)` and `a.into()` (target taken from the expected type) both become `B.from(a)`. `TryFrom` is the same with `try_from` returning `Result`, and `x.try_into()` becomes `B.try_from(x)`. `impl FromStr for B` emits `static Result<B, E> from_str(String)`, so `s.parse::<B>()` becomes `B.from_str(s)`.
 - **`impl Deref`/`DerefMut` for a newtype** emits the `deref`/`deref_mut` method; method calls, indexing and `for` loops on the wrapper forward through `w.deref()` (Java shares the reference, so `DerefMut` needs no separate path).
 
 ### 7.4 Generics
@@ -409,7 +410,7 @@ Rust generics become Java generics, with primitives boxed in type arguments. Std
 | enum variants with fields | record patterns `case Circle(var r) ->` (type arguments are inferred) |
 | `_` inside a record pattern | `var _N`, a fresh name (unnamed patterns are preview-only in Java 21) |
 | a whole variant ignored | `case Circle c ->` |
-| guard `if cond` | `when cond` |
+| guard `if cond` | `when cond`. A local that changes elsewhere is read from a copy (`var total2 = total;` before the switch), as Java requires. |
 | `Some(x)`, `None` on `Optional` | `if (o.isPresent()) { var x = o.get(); … } else { … }` (`Optional` isn't a record, so it can't be matched with a record pattern) |
 | `Ok(v)`, `Err(e)` | record patterns on the generated `Result` |
 | ranges `1..=5`, slice patterns, `x @ p`, nested ORs that bind | an `if`/`else if` chain on a temporary |
@@ -476,7 +477,7 @@ The format string is compiled at transpile time into plain Java:
 
 - Inline arguments `{name}` read the variable directly. Positional `{0}` and named `{x}` arguments are resolved at transpile time.
 - `{:e}`/`{:E}` (and `{:.Ne}`) use a per-file `sci_float` helper built on `BigDecimal`: shortest round-trip digits, or N digits rounded half-to-even like Rust.
-- A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both is reported. When some `match self` arms pad text and others a number, `{v:8}` picks the side by variant: `v instanceof Value.Int ? <right> : <left>`.
+- A width or flag on a user type follows its `Display`: `f.pad(..)`, `f.pad_integral(..)` and delegating to a field pad, `write!(f, ..)` ignores it. An impl that does both picks by variant (`v instanceof Fault.Limit ? <padded> : v.toString()`), or is reported when one arm does both. When some `match self` arms pad text and others a number, `{v:8}` picks the side by variant: `v instanceof Value.Int ? <right> : <left>`.
 - `{:.N}` of a float is `fixed_float(x, n)` in exact mode, a per-file helper on `BigDecimal`: Rust rounds the exact binary value, ties to even, while Java's `%.Nf` rounds the shortest decimal form half-up (`1.005` → `1.01`, Rust `1.00`). Of 50,000 three-decimal values printed with two decimals, 2,500 differ. Simple mode keeps `String.format("%.2f", x)`. A width around it is `%8s`.
 
 ### 10.1 `{:?}` without helpers
@@ -505,7 +506,7 @@ Iterator chains become `java.util.stream` pipelines. Both are lazy and process o
 | Rust | Java |
 |---|---|
 | `v.iter()`, `into_iter()`, `iter_mut()` | `v.stream()` |
-| `a..b`, `a..=b` | `IntStream.range(a, b)`, `IntStream.rangeClosed(a, b)` (`.boxed()` when mapped to objects) |
+| `a..b`, `a..=b` | `IntStream.range(a, b)`, `IntStream.rangeClosed(a, b)` (`.boxed()` when mapped to objects). For a stored range `r`: `for (int i = r.start(); i < r.end(); i++)`, `v.subList(r.start(), r.end())`, `r.contains(&x)` as two comparisons. Changing a bound or calling `r.next()` replaces the record. |
 | `.map`, `.filter`, `.flat_map`, `.skip`, `.take`, `.take_while`, `.skip_while`, `.inspect` | `.map`, `.filter`, `.flatMap`, `.skip`, `.limit`, `.takeWhile`, `.dropWhile`, `.peek` |
 | `.filter_map(f)` | `.map(f).flatMap(Optional::stream)` |
 | `.flatten()` on Options | `.flatMap(Optional::stream)` |
@@ -632,6 +633,7 @@ There is **no helper library**. Apart from translations of the user's own types,
 |---|---|---|
 | `Result` (after the class; `Result.java` for multi-module crates) | the program uses `Result` | `sealed interface Result<T, E>` with records `Ok(T value)` and `Err(E error)`, plus the Rust methods that would otherwise be multi-line switches: `unwrap`, `expect`, `is_ok`, `is_err`, `ok`, `err`, `map`, `map_err`, `and_then`, `unwrap_or`, `unwrap_or_else`, `debug`. About 40 lines. |
 | `record Tuple3<A, B, C>(…)` etc. | a 3+-element tuple is used | a nested record with a `debug()` method, on the module class's last line. Pairs use `Map.Entry`. |
+| `record Range<T>(T start, T end)`, `RangeInclusive<T>` | a range is kept as a value | one record after the program's class (its own file in multi-module crates), printing `a..b`. It is `StdRange` when the program has a `Range` of its own. |
 | `@FunctionalInterface interface Fn3<…>`, `Consumer3<…>` etc. | a closure with 3+ parameters is used | one line after the program's class (its own file in multi-module crates) |
 | `static String[] ARGS`, `static final BufferedReader STDIN`, the Java `main` | always / when args or stdin are used | on the last line of the file that contains `fn main` (§9.3, §12). Other files of the crate import them from `Main`. |
 | `GIL`, `JoinHandle`, `Scope`, `Chan`/`Sender`/`Receiver` (`thread_helpers.java`) | the program spawns threads or uses channels | about 40 lines on the last line (§12.2). A crate of several files has them once, in `ThreadHelpers.java`: they must share one lock. |
@@ -767,21 +769,18 @@ What still fails:
 | Program | Why |
 |---|---|
 | `txt_codec` | bytes of non-ASCII text (§21) |
-| `ds_sim`, `al_intervals` | reported: the bounds of a range passed as a parameter |
-| `sm_vm` | reported: a width on a type whose `Display` pads only some of its text |
 | `tr_poly`, `ge_matrix` | reported: `T::ZERO`, `T::default()` with a numeric `T` |
 | `tr_repository` | reported: copying a `T` in a trait method |
-| `txt_template` | reported: `x.into()` for a generic `T: Into<Data>` |
 | `ge_graph` | reported: an `Ord` associated type that is a tuple |
 | `ge_units` | reported: `PartialEq<Length<V>>` for `Length<U>`, `Length::new` as a function value |
 | `ge_validate` | reported: `impl<T, A: Rule<T>, B: Rule<T>> Rule<T> for And<A, B>` |
 
-In simple mode, `tr_iterext` also fails in javac and `tr_money` exits with 1.
+
 
 **Everyday core API.** `tests/core_api.txt` lists the 779 stable methods and functions of the everyday core: the primitives (integer widths folded into one entry per signedness, floats into one), `str`, slices and arrays, `Option`/`Result`, the iterator traits, the comparison / conversion / `Clone` / `Default` traits, `Cell`/`RefCell`/`OnceCell`, ranges, `Duration`, `Wrapping`, and the `iter`/`mem`/`cmp`/`char`/`convert` functions. Unsafe and raw-memory items (pointers, allocators, `MaybeUninit`, `unchecked_*`, `align_to`, `as_bytes_mut`) have no Java meaning and are left out. `tests/core_coverage.rs` requires every listed item to be called by a `tests/cases` / `tests/simple` program, so each is checked against rustc (exact mode byte for byte; simple mode compiles and runs). `R2J_STD_CALLS=<file>` makes the transpiler append the std items a file calls; `python3 tests/core_api.py > tests/core_api.txt` regenerates the list from the local std docs. Limits these tests document:
 - Java keeps no borrow flags: `RefCell::try_borrow(_mut)` always succeeds.
 - A `&mut` to a value Java can't share keeps its place (§8); where that isn't possible (a `&mut str` view, a stream closure's parameter) a write through it is reported, not lost. Slice views are `subList`s and do write through.
-- A range stored in a variable is a one-shot stream: `contains`/`start`/`end`/`is_empty`/`into_inner` read its bounds only when they are literals or immutable locals. `size_hint` is modelled for fresh iterator chains, not partly consumed ones.
+- `any`, `nth`, `by_ref` and the like on a stored range that is read again later are reported: they would have to leave the rest in it. `size_hint` is modelled for fresh iterator chains, not partly consumed ones.
 - Transcendental float results can differ from the platform libm in the last bit, and Java prints `f64::from_bits(1)` as `4.9E-324` rather than `5e-324`.
 - Exact mode keeps Rust's ASCII-only meaning of `to_ascii_*case`, `eq_ignore_ascii_case`, `is_digit`/`to_digit` and `f64::min`/`max` with NaN through small helpers; simple mode uses Java's `Character`/`Math` methods and assumes ASCII text without NaN.
 

@@ -59,7 +59,7 @@ tasks/size.sh '<regex>' ...                    # total bytes of generated Java +
 - **Line numbers**: every JIR `Stmt` carries its Rust line (`cx.line(node)`). Extra Java for one Rust line
   goes on that same line (several `Stmt`s with the same line), never on new lines.
 - **Java std only.** The only generated non-std code is `Result`/`Ok`/`Err` (`src/support/Result.java`),
-  `TupleN` records, the user's own types, and the small per-file helpers in `src/support/helpers/*.java`.
+  `TupleN` and `Range` records, the user's own types, and the small per-file helpers in `src/support/helpers/*.java`.
   Those are pulled in via `include_str!` and emitted only when used. Adding a helper is a user decision.
   Show before/after Java when proposing one.
 - **Never silently mistranslate**: unsupported constructs call `cx.unsupported(node, "what")`. The Java
@@ -103,6 +103,10 @@ in simple mode, `javafmt.rs` (tree-sitter-java post-pass: re-layout and syntacti
 - `lower/pat.rs`: patterns, `match`, `if let`, `?`. `lower/iter.rs`: `for`, ranges, iterator chains →
   streams. `lower/fmt.rs` and `macros.rs`: format strings and std macros. `lower/calls.rs`: call routing;
   `std_fn_key` makes the keys such as `str::split_once`.
+- `lower/ranges.rs`: a Rust range is a `Ty::Range` record when it is kept as a value and a `Ty::Iter` where Rust iterates it;
+  `iterated` decides from the context, and `cx.ty` / `lower_expr` follow it.
+- `lower/conversions.rs`: the Java method name of each `From` / `TryFrom` impl. Call sites must ask `conversions::name`,
+  not write `from`: sources with one Java type (`i32` and `u8`) can't overload.
 - `lower/wide/`: decides which `usize`/`isize` values are Java `long`s, once, over all files, before lowering.
   `walk.rs` links what flows where, `std_calls.rs` knows the std methods, `solve.rs` picks the widths. Lowering
   must ask `cx.ty`/`local_ty`/`field_ty`/`param_ty`/`ret_ty_of`, not `cx.convert`, or it sees the plain `int`.

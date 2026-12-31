@@ -13,6 +13,7 @@ macro_rules! lambda_params {
 mod bounds;
 pub mod builders;
 pub mod calls;
+pub mod conversions;
 pub mod copies;
 mod entry;
 mod eval_order;
@@ -30,6 +31,7 @@ pub mod mutret;
 pub mod open;
 mod pads;
 pub mod pat;
+pub mod ranges;
 pub mod senders;
 pub mod shared;
 mod slots;
@@ -73,8 +75,7 @@ pub struct Cx<'a, 'db> {
     pub in_display: bool,
     line_starts: Vec<u32>,
     pub imports: BTreeSet<String>,
-    // `From` impls that erase to one Java signature: (target, source) Java/Rust names -> method.
-    pub from_names: HashMap<(String, String), String>,
+    pub conversions: conversions::Conversions,
     // A trait default with no `self` copied into an impl: `Self::NAME` is that impl's static.
     pub static_self: Option<String>,
     // The file runs threads or channels: `main` takes the global lock (`thread_helpers.java`).
@@ -157,6 +158,10 @@ pub struct Cx<'a, 'db> {
     // Impls another one stands for (see `twins`).
     pub forwarders: Vec<ra_ap_hir::Impl>,
     pub slot_locals: std::cell::RefCell<HashMap<ra_ap_hir::Local<'db>, bool>>,
+    // Range locals stepped by hand; see `ranges`.
+    pub stepped: std::cell::RefCell<HashMap<ra_ap_hir::Local<'db>, bool>>,
+    // A range being lowered as a value where Rust iterates it.
+    pub range_value: Option<SyntaxNode>,
     // Expressions already evaluated into a Java local.
     pub held: HashMap<SyntaxNode, jir::Expr>,
     // What the last declared name stood for before, in the same scope.
@@ -252,7 +257,7 @@ pub enum ElemAliasKind {
     Field {
         slot: Box<ElemAliasKind>,
         index: usize,
-        ts: Vec<Ty>,
+        whole: Ty,
     },
     // The value of an `Optional` in a slot (`Some(n) = &mut self.o`): writes make a new one.
     Some(Box<ElemAliasKind>),
@@ -434,7 +439,7 @@ pub fn lower_unit<'db>(
         in_display: false,
         line_starts,
         imports: BTreeSet::new(),
-        from_names: HashMap::new(),
+        conversions: Default::default(),
         static_self: None,
         uses_threads: false,
         shared: shared::Shared::default(),
@@ -484,6 +489,8 @@ pub fn lower_unit<'db>(
         generic_slots: Default::default(),
         loose_params: Vec::new(),
         forwarders: Vec::new(),
+        stepped: Default::default(),
+        range_value: None,
         slot_locals: Default::default(),
         watched: HashMap::new(),
         shadowed: None,
@@ -583,7 +590,7 @@ pub fn lower_unit<'db>(
         let needs = cx.supplier_fns.entry(*f).or_default();
         needs.push((name.clone(), generics::Need::Clone));
     }
-    items::collect_from_names(&mut cx, file.syntax());
+    conversions::collect(&mut cx);
     calls::dump_std_calls(&cx, file.syntax());
     senders::report_stored(&mut cx, file.syntax());
     warnings::check(&mut cx, file.syntax());
@@ -826,6 +833,22 @@ impl<'a, 'db> Cx<'a, 'db> {
 
     // `ty` with every `&mut` as Rust has it, also where Java keeps a `MutRef`.
     pub fn raw_ty(&self, e: &ast::Expr) -> Ty {
+        self.as_used(e, self.value_ty(e))
+    }
+
+    // A range that Rust iterates at `e` is a stream in Java.
+    fn as_used(&self, e: &ast::Expr, ty: Ty) -> Ty {
+        if matches!(ty.strip_refs(), Ty::Range { .. })
+            && self.range_value.as_ref() != Some(e.syntax())
+            && ranges::iterated(self, e)
+        {
+            return ranges::as_iter(ty);
+        }
+        ty
+    }
+
+    // The type of `e` itself: a range stays one where Rust iterates it.
+    pub fn value_ty(&self, e: &ast::Expr) -> Ty {
         match self.sema.type_of_expr(e) {
             Some(info) => self.widened(e.syntax(), self.convert(&info.original)),
             None => Ty::Other("{unknown}".into()),
@@ -835,7 +858,7 @@ impl<'a, 'db> Cx<'a, 'db> {
     // Type after coercions (what the surrounding context receives).
     pub fn adjusted_ty(&self, e: &ast::Expr) -> Ty {
         match self.sema.type_of_expr(e) {
-            Some(info) => self.widened(e.syntax(), self.convert(&info.adjusted())),
+            Some(info) => self.as_used(e, self.widened(e.syntax(), self.convert(&info.adjusted()))),
             None => Ty::Other("{unknown}".into()),
         }
     }
@@ -850,9 +873,21 @@ impl<'a, 'db> Cx<'a, 'db> {
     }
 
     pub fn raw_pat_ty(&self, p: &ast::Pat) -> Ty {
-        match self.sema.type_of_pat(p) {
+        let ty = match self.sema.type_of_pat(p) {
             Some(info) => self.widened(p.syntax(), self.convert(&info.original)),
             None => Ty::Other("{unknown}".into()),
+        };
+        match p {
+            ast::Pat::IdentPat(ip)
+                if matches!(ty.strip_refs(), Ty::Range { .. })
+                    && self
+                        .sema
+                        .to_def(ip)
+                        .is_some_and(|l| ranges::stepped(self, l)) =>
+            {
+                ranges::as_iter(ty)
+            }
+            _ => ty,
         }
     }
 
@@ -922,15 +957,6 @@ impl<'a, 'db> Cx<'a, 'db> {
         self.cell_handles.clear();
         self.pulled_iters.clear();
         self.elem_aliases.clear();
-    }
-
-    // `Target::from` for a source type; `from_ParseIntError` when it would clash with another impl.
-    pub fn from_name(&self, target: &Ty, source: &Ty) -> String {
-        let key = (target.strip_refs().java(), source.strip_refs().describe());
-        self.from_names
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| "from".into())
     }
 
     pub fn local_of_path(&self, e: &ast::Expr) -> Option<ra_ap_hir::Local<'db>> {
@@ -1835,6 +1861,7 @@ pub fn is_mut_ref_cell_ty(ty: &Ty) -> bool {
             Ty::Option(_) | Ty::Adt { written: true, .. }
         )
         || matches!(ty.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2)
+        || matches!(ty.strip_refs(), Ty::Range { .. })
 }
 
 // What a shared `RefCell` keeps in a one-element array.

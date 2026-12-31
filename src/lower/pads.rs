@@ -15,6 +15,8 @@ pub enum Pads {
     Number { signed: bool },
     // `f.pad("NULL")` in some arms, `n.fmt(f)` in others: the variants shown as numbers, if known.
     Any(Option<Vec<String>>),
+    // `f.pad("none")` in these variants' arms, `write!` in the others.
+    Arms(Vec<String>),
     // The whole impl is `self.field.fmt(f)`.
     Field(String, Ty),
     Mixed,
@@ -75,6 +77,7 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
     }
     let mut found: Option<Pads> = None;
     let mut numbers = Vec::new();
+    let (mut padded, mut plain) = (Vec::new(), Vec::new());
     for n in cx.expanded_descendants(body.syntax()) {
         let Some(e) = ast::Expr::cast(n) else {
             continue;
@@ -104,6 +107,11 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
         if matches!(here, Pads::Number { .. }) {
             numbers.push(arm_variants(cx, e.syntax()));
         }
+        match here {
+            Pads::No => plain.push(arm_variants(cx, e.syntax())),
+            Pads::Text => padded.push(arm_variants(cx, e.syntax())),
+            _ => {}
+        }
         found = Some(match (found, here) {
             (None, p) => p,
             (Some(Pads::No), Pads::No) => Pads::No,
@@ -113,6 +121,8 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
             }
             (Some(Pads::Text | Pads::Any(_)), Pads::Number { .. } | Pads::Text)
             | (Some(Pads::Number { .. }), Pads::Text) => Pads::Any(None),
+            (Some(Pads::No | Pads::Arms(_)), Pads::Text)
+            | (Some(Pads::Text | Pads::Arms(_)), Pads::No) => Pads::Arms(Vec::new()),
             _ => Pads::Mixed,
         });
     }
@@ -121,13 +131,27 @@ fn of_fn(cx: &Cx, f: &ast::Fn, depth: u32) -> Pads {
             let known: Option<Vec<Vec<String>>> = numbers.into_iter().collect();
             Pads::Any(known.map(|v| v.concat()))
         }
+        Some(Pads::Arms(_)) => {
+            let known = |v: Vec<Option<Vec<String>>>| -> Option<Vec<String>> {
+                Some(v.into_iter().collect::<Option<Vec<_>>>()?.concat())
+            };
+            match (known(padded), known(plain)) {
+                (Some(mut a), Some(b)) if a.iter().all(|v| !b.contains(v)) => {
+                    a.dedup();
+                    Pads::Arms(a)
+                }
+                _ => Pads::Mixed,
+            }
+        }
         p => p.unwrap_or(Pads::No),
     }
 }
 
 // The records of the `match self` arm that `node` is in.
 fn arm_variants(cx: &Cx, node: &SyntaxNode) -> Option<Vec<String>> {
-    let arm = node.ancestors().find_map(ast::MatchArm::cast)?;
+    // `write!(..)` is seen expanded.
+    let mut around = cx.sema.ancestors_with_macros(node.clone());
+    let arm = around.find_map(ast::MatchArm::cast)?;
     let scrutinee = arm.syntax().ancestors().find_map(ast::MatchExpr::cast)?;
     let text = scrutinee.expr()?.syntax().text().to_string();
     if !matches!(text.as_str(), "self" | "*self") || arm.guard().is_some() {
@@ -141,6 +165,7 @@ fn arm_variants(cx: &Cx, node: &SyntaxNode) -> Option<Vec<String>> {
         let path = match p {
             ast::Pat::TupleStructPat(p) => p.path(),
             ast::Pat::RecordPat(p) => p.path(),
+            ast::Pat::PathPat(p) => p.path(),
             _ => None,
         }?;
         match cx.sema.resolve_path(&path)? {

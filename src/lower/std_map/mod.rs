@@ -361,9 +361,60 @@ pub fn into_value(cx: &mut Cx, node: &SyntaxNode, v: Expr, from: &Ty, to: &Ty) -
         }
         (_, Ty::Option(inner)) if inner.strip_refs() == f => opt_of(v),
         (_, Ty::Adt { java, .. }) if !matches!(f, Ty::Param(_)) => {
-            Expr::static_call(format!("{java}.from"), vec![v])
+            let (v, from) = match crate::lower::into_params::from_takes(cx, from, java) {
+                Some(taken) => (into_value(cx, node, v, from, &taken), taken),
+                None => (v, from.clone()),
+            };
+            let method = crate::lower::conversions::name(cx, "from", t, &from);
+            Expr::static_call(format!("{java}.{method}"), vec![v])
+        }
+        (Ty::Vec(a), Ty::Vec(b)) => {
+            let f = into_each(cx, node, a, b);
+            // `vec![1, 2]` has no other reader.
+            let v = match v {
+                Expr::New { ty, mut args } if ty == "ArrayList<>" && args.len() == 1 => {
+                    args.remove(0)
+                }
+                v => v,
+            };
+            let items = Expr::call(Expr::call(v, "stream", vec![]), "map", vec![f]);
+            let list = Expr::call(items, "toList", vec![]);
+            // Only an owned `Vec` can be changed.
+            match to {
+                Ty::Ref { .. } => list,
+                _ => Expr::New {
+                    ty: "ArrayList<>".into(),
+                    args: vec![list],
+                },
+            }
+        }
+        (Ty::Option(_), Ty::Option(_)) if matches!(&v, Expr::Raw(s) if s.ends_with("empty()")) => v,
+        (Ty::Option(a), Ty::Option(b)) => {
+            let f = into_each(cx, node, a, b);
+            Expr::call(v, "map", vec![f])
         }
         _ => cx.unsupported(node, "this `into()`"),
+    }
+}
+
+// The type `e.into()` converts from, keeping apart `&str` and `String`.
+pub fn source_of(cx: &Cx, e: &ast::Expr) -> Option<Ty> {
+    let ty = cx.sema.type_of_expr(e)?.original;
+    let ty = crate::lower::conversions::source_ty(cx, &ty);
+    matches!(&ty, Ty::Ref { inner, .. } if **inner == Ty::Str).then_some(ty)
+}
+
+fn into_each(cx: &mut Cx, node: &SyntaxNode, from: &Ty, to: &Ty) -> Expr {
+    // Held while the body is lowered: a nested list has a lambda of its own.
+    let x = cx.fresh_param("x");
+    if matches!(to.strip_refs(), Ty::Adt { .. }) {
+        crate::lower::conversions::name_of(cx, node, to, from);
+    }
+    let body = into_value(cx, node, Expr::name(&x), from, to);
+    cx.release_param(&x);
+    Expr::Lambda {
+        params: vec![x],
+        body: LambdaBody::Expr(Box::new(body)),
     }
 }
 
@@ -602,6 +653,11 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
     }
     match key {
         "mem::swap" => return mem_swap(cx, c, out),
+        // A `&[T]` is only read.
+        "raw::from_ref" | "array::from_ref" => {
+            let one = expr::call_args(cx, c, out);
+            return Expr::call(Expr::raw("List"), "of", one);
+        }
         "mem::replace" => return mem_replace(cx, c, &ret, false, out),
         "mem::take" => return mem_replace(cx, c, &ret, true, out),
         "f64::from_bits" | "f32::from_bits" => {
@@ -630,17 +686,10 @@ pub fn lower_std_fn_call(cx: &mut Cx, c: &ast::CallExpr, key: &str, out: &mut Ve
                 args.next().unwrap_or(Expr::raw("0")),
                 args.next().unwrap_or(Expr::raw("0")),
             );
-            let class = if matches!(&ret, Ty::Iter(t) if matches!(t.strip_refs(), Ty::Int(i) if i.is_long()))
-            {
-                "LongStream"
-            } else {
-                "IntStream"
+            return match &ret {
+                Ty::Iter(t) => super::iter::range_stream(cx, t, a, b, true),
+                _ => super::ranges::new(&ret, a, b),
             };
-            return Expr::call(
-                Expr::call(Expr::raw(class), "rangeClosed", vec![a, b]),
-                "boxed",
-                vec![],
-            );
         }
         "identity" | "convert::identity" => {
             return expr::call_args(cx, c, out)
@@ -1625,7 +1674,9 @@ pub fn lower_std_method(
             return e;
         }
     }
+    let before = out.len();
     let recv = expr::lower_expr(cx, &recv_ast, out);
+    let recv_stmts = before..out.len();
     let arg_asts = arg_asts(m);
     let args = match m.arg_list() {
         Some(al) => expr::lower_args(cx, al.args(), out),
@@ -1771,6 +1822,7 @@ pub fn lower_std_method(
             m,
             &recv_ast,
             recv.clone(),
+            recv_stmts,
             args.clone(),
             &name,
             &ret,
@@ -1868,8 +1920,17 @@ pub fn lower_std_method(
             } else {
                 "from"
             };
+            let own = source_of(cx, &recv_ast).unwrap_or_else(|| recv_ty.clone());
+            let (recv, from) = match super::into_params::from_takes(cx, &own, java) {
+                Some(taken) if name == "into" => {
+                    let v = into_value(cx, m.syntax(), recv.clone(), &own, &taken);
+                    (v, taken)
+                }
+                _ => (recv, own),
+            };
             let mut args = vec![recv];
             args.extend(super::lengths::into_args(cx, m, method, &target));
+            let method = super::conversions::name(cx, method, &target, &from);
             return Expr::static_call(format!("{java}.{method}"), args);
         }
         if name == "into" && matches!(t, Ty::Param(_)) {

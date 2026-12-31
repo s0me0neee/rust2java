@@ -118,12 +118,55 @@ pub fn use_mut_ref() {
 
 const MUT_REF: &str = include_str!("support/helpers/mut_ref.java");
 
+thread_local! {
+    // Whether `Range` and `RangeInclusive` are used, and whether the program has its own type
+    // of such a name.
+    static RANGES_SEEN: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+}
+static RANGE_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const RANGES: [(&str, &str); 2] = [
+    ("Range", include_str!("support/helpers/range.java")),
+    (
+        "RangeInclusive",
+        include_str!("support/helpers/range_inclusive.java"),
+    ),
+];
+
+pub fn set_range_taken(taken: bool) {
+    RANGE_TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn range_prefix() -> &'static str {
+    match RANGE_TAKEN.load(std::sync::atomic::Ordering::Relaxed) {
+        true => "Std",
+        false => "",
+    }
+}
+
+// The record a range kept as a value is.
+pub fn range_class(inclusive: bool) -> String {
+    RANGES_SEEN.with(|s| {
+        let mut seen = s.get();
+        seen[inclusive as usize] = true;
+        s.set(seen);
+    });
+    format!("{}{}", range_prefix(), RANGES[inclusive as usize].0)
+}
+
 // A Java type of ours that every file of a package shares.
 pub struct SharedType {
     pub name: String,
     // What goes before the declaration, `public` included or not.
     pub head: &'static str,
     pub decl: String,
+}
+
+impl SharedType {
+    // A range may be asked for and then only iterated.
+    pub fn is_named_in(&self, java: &str) -> bool {
+        !self.name.contains("Range") || java.contains(&format!("{}<", self.name))
+    }
 }
 
 // The `FnN` / `ConsumerN` interfaces and `MutRef` used since the last call.
@@ -157,6 +200,21 @@ pub fn take_shared_types() -> Vec<SharedType> {
             name: "MutRef".into(),
             head: head.trim_end(),
             decl: decl.trim_end().into(),
+        });
+    }
+    let seen = RANGES_SEEN.with(|s| s.replace([false; 2]));
+    for ((name, java), _) in RANGES.iter().zip(seen).filter(|(_, seen)| *seen) {
+        let (head, decl) = java.split_at(java.find("record ").unwrap_or(0));
+        let name = format!("{}{name}", range_prefix());
+        out.push(SharedType {
+            decl: format!(
+                "record {name}<{}",
+                decl.split_once('<').unwrap_or_default().1
+            )
+            .trim_end()
+            .into(),
+            name,
+            head: head.trim_end(),
         });
     }
     out
@@ -218,6 +276,11 @@ pub enum Ty {
     },
     // Anything implementing `Iterator`, with its item type.
     Iter(Box<Ty>),
+    // `a..b` / `a..=b` kept as a value; one that is only iterated is an `Iter` (`lower/ranges.rs`).
+    Range {
+        inclusive: bool,
+        t: Box<Ty>,
+    },
     Fn {
         params: Vec<Ty>,
         ret: Box<Ty>,
@@ -340,6 +403,7 @@ impl Ty {
                 args.iter().map(Ty::boxed).collect::<Vec<_>>().join(", ")
             ),
             Ty::Iter(t) => format!("Stream<{}>", t.boxed()),
+            Ty::Range { inclusive, t } => format!("{}<{}>", range_class(*inclusive), t.boxed()),
             Ty::Fn { params, ret } => fn_interface(params, ret),
             Ty::Param(p) => p.clone(),
             // Simple mode: parse errors are what Java throws for them.
@@ -369,6 +433,10 @@ impl Ty {
             Ty::Option(t) => Ty::Option(go(t)),
             Ty::MutRef(t) => Ty::MutRef(go(t)),
             Ty::Iter(t) => Ty::Iter(go(t)),
+            Ty::Range { inclusive, t } => Ty::Range {
+                inclusive: *inclusive,
+                t: go(t),
+            },
             Ty::Set { ordered, t } => Ty::Set {
                 ordered: *ordered,
                 t: go(t),
@@ -416,6 +484,7 @@ impl Ty {
             | Ty::Heap(t)
             | Ty::Option(t)
             | Ty::Iter(t)
+            | Ty::Range { t, .. }
             | Ty::Ref { inner: t, .. } => t.mentions_mut_ref(),
             Ty::Map { k, v, .. } | Ty::Result(k, v) => k.mentions_mut_ref() || v.mentions_mut_ref(),
             Ty::Tuple(ts) => ts.iter().any(Ty::mentions_mut_ref),
@@ -434,6 +503,7 @@ impl Ty {
             | Ty::Heap(t)
             | Ty::Option(t)
             | Ty::MutRef(t)
+            | Ty::Range { t, .. }
             | Ty::Iter(t) => t.is_nameable(),
             Ty::Map { k, v, .. } | Ty::Result(k, v) => k.is_nameable() && v.is_nameable(),
             Ty::Tuple(ts) => ts.iter().all(Ty::is_nameable),

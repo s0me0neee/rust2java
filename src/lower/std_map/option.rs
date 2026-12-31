@@ -643,6 +643,7 @@ pub(super) fn lower_result_method(
     m: &ast::MethodCallExpr,
     recv_ast: &ast::Expr,
     recv: Expr,
+    recv_stmts: std::ops::Range<usize>,
     args: Vec<Expr>,
     name: &str,
     ret: &Ty,
@@ -661,7 +662,7 @@ pub(super) fn lower_result_method(
     }
     if crate::mode::throws() {
         return crate::lower::throws::result_method(
-            cx, m, recv_ast, recv, args, name, ret, line, out,
+            cx, m, recv_ast, recv, recv_stmts, args, name, ret, line, out,
         );
     }
     let types = result_types(cx, recv_ast);

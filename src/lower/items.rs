@@ -190,46 +190,6 @@ fn has_recursion(file: &ast::SourceFile) -> bool {
         })
 }
 
-// `impl From<ParseIntError> for E` and `impl From<ParseFloatError> for E` both take the same
-// Java exception: each gets its own `from_<Source>` name, which call sites look up.
-pub(crate) fn collect_from_names(cx: &mut Cx, root: &ra_ap_syntax::SyntaxNode) {
-    let mut groups: std::collections::HashMap<(String, String), Vec<String>> =
-        std::collections::HashMap::new();
-    for imp in cx
-        .expanded_descendants(root)
-        .into_iter()
-        .filter_map(ast::Impl::cast)
-    {
-        let Some(tr) = cx.sema.to_impl_def(&imp).and_then(|i| i.trait_ref(cx.db)) else {
-            continue;
-        };
-        if tr.trait_().name(cx.db).as_str() != "From" {
-            continue;
-        }
-        let (Some(src), Some(target)) = (tr.get_type_argument(1), tr.get_type_argument(0)) else {
-            continue;
-        };
-        let (src, target) = (cx.convert(&src), cx.convert(&target));
-        groups
-            .entry((target.strip_refs().java(), src.strip_refs().java()))
-            .or_default()
-            .push(src.strip_refs().describe());
-    }
-    for ((target, _), sources) in groups {
-        if sources.len() < 2 {
-            continue;
-        }
-        for src in sources {
-            let suffix: String = src
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                .collect();
-            cx.from_names
-                .insert((target.clone(), src), format!("from_{suffix}"));
-        }
-    }
-}
-
 // A crate `macro_rules!` called in item position stands for the items it expands to.
 fn expand_item_macros(cx: &Cx, items: &[ast::Item]) -> Vec<ast::Item> {
     let mut out = Vec::new();
@@ -457,14 +417,16 @@ pub fn local_names(
 // (`Enum.name()`/`ordinal()` on fieldless enums, which are Java enums; `Object.getClass()`/`wait()`).
 pub fn method_java_name(cx: &Cx, func: ra_ap_hir::Function) -> String {
     let name = func.name(cx.db).as_str().to_string();
-    if name == "from"
+    if matches!(name.as_str(), "from" | "try_from")
         && let Some(ra_ap_hir::AssocItemContainer::Impl(imp)) =
             func.as_assoc_item(cx.db).map(|a| a.container(cx.db))
         && let Some(tr) = imp.trait_ref(cx.db)
-        && tr.trait_().name(cx.db).as_str() == "From"
+        && matches!(tr.trait_().name(cx.db).as_str(), "From" | "TryFrom")
         && let Some(src) = tr.get_type_argument(1)
     {
-        return cx.from_name(&cx.convert(&imp.self_ty(cx.db)), &cx.convert(&src));
+        let target = cx.convert(&imp.self_ty(cx.db));
+        let src = super::conversions::source_ty(cx, &src);
+        return super::conversions::name(cx, &name, &target, &src);
     }
     const ENUM_FINAL: &[&str] = &[
         "name",
@@ -1499,6 +1461,31 @@ fn lower_trait(cx: &mut Cx, t: &ast::Trait) -> Option<Member> {
     }))
 }
 
+// `self` printed in a trait's default method: the interface when that declares `debug()`, else
+// whatever class it is.
+pub fn shown_self(cx: &Cx, node: &SyntaxNode, ty: Ty) -> Ty {
+    if !matches!(ty.strip_refs(), Ty::Other(n) if n == "Self") {
+        return ty;
+    }
+    let mut around = cx.sema.ancestors_with_macros(node.clone());
+    let Some(t) = around.find_map(ast::Trait::cast) else {
+        return ty;
+    };
+    let open = cx
+        .sema
+        .to_def(&t)
+        .is_some_and(|t| super::open::is_open(cx.db, t));
+    match t.name() {
+        Some(name) if has_debug_bound(&t) && !open => Ty::Adt {
+            name: name.text().to_string(),
+            java: escape_keyword(name.text().as_ref()),
+            args: vec![],
+            written: false,
+        },
+        _ => Ty::Param("Self".into()),
+    }
+}
+
 fn has_debug_bound(t: &ast::Trait) -> bool {
     let bounds = t.type_bound_list().into_iter().flat_map(|l| l.bounds());
     bounds.filter_map(|b| b.ty()).any(|t| {
@@ -1619,7 +1606,10 @@ fn undeclared_params(cx: &Cx, imp: &ast::Impl) -> Vec<(String, SyntaxNode)> {
         })
         .filter(|tp| {
             let def = cx.sema.to_def(tp);
-            def.is_some_and(|d| super::iter_params::is_undeclared(cx.db, d))
+            def.is_some_and(|d| {
+                super::iter_params::is_undeclared(cx.db, d)
+                    && super::into_params::target(cx.sema, cx.module, d).is_none()
+            })
         })
         .map(|tp| {
             let name = tp.name().map(|n| n.text().to_string());
@@ -1655,6 +1645,12 @@ fn lower_impls(cx: &mut Cx, impls: &[&ast::Impl], target: &Target) -> (Vec<Membe
         .iter()
         .any(|imp| std_trait_name(cx, imp).as_deref() == Some("Ord"));
     for imp in impls {
+        if super::conversions::is_repeat(cx, imp) {
+            continue;
+        }
+        if super::conversions::clashes(cx, imp) {
+            cx.unsupported(imp.syntax(), "two conversions from one Java type");
+        }
         report_undeclared(cx, imp);
         let tr = impl_trait(cx, imp);
         let mut tname = String::new();
@@ -3004,6 +3000,21 @@ pub fn lower_local_item(cx: &mut Cx, item: &ast::Item, out: &mut Vec<Stmt>) {
 
 pub fn lower_record_expr(cx: &mut Cx, r: &ast::RecordExpr, out: &mut Vec<Stmt>) -> Expr {
     let line = cx.line(r.syntax());
+    let whole = cx.value_ty(&ast::Expr::RecordExpr(r.clone()));
+    if matches!(whole, Ty::Range { .. })
+        && let Some(list) = r.record_expr_field_list()
+    {
+        let mut bounds = [Expr::raw("0"), Expr::raw("0")];
+        for f in list.fields() {
+            let at = record_field_name(&f).is_some_and(|n| n == "end") as usize;
+            bounds[at] = match f.expr() {
+                Some(e) => expr::lower_expr(cx, &e, out),
+                None => return cx.unsupported(r.syntax(), "struct literal field"),
+            };
+        }
+        let [start, end] = bounds;
+        return super::ranges::new(&whole, start, end);
+    }
     let Some(variant) = cx.sema.resolve_variant(r.clone()) else {
         return cx.unsupported(r.syntax(), "struct literal");
     };
@@ -3249,6 +3260,9 @@ pub fn lower_def_path(cx: &mut Cx, path: &ast::Path, def: ModuleDef) -> Expr {
             if let Some(assoc) = f.as_assoc_item(db)
                 && let AssocItemContainer::Impl(imp) = assoc.container(db)
             {
+                if let Some(e) = super::into_params::converting(cx, path, f) {
+                    return e;
+                }
                 let name = method_java_name(cx, f);
                 let owner = match foreign_impl_class(cx, imp) {
                     Some(class) if imp_is_foreign(cx, imp) => class,
@@ -4353,7 +4367,7 @@ fn derive_methods(
         out.push(hash_method(fields));
     }
     if has("Ord") || has("PartialOrd") {
-        out.push(compare_method(cx, node, name, fields));
+        out.push(compare_method(cx, node, name, generic_decls, fields));
     }
     if is_struct && has("Default") {
         out.push(default_method(cx, name, generic_decls, kind, fields));
@@ -4589,9 +4603,13 @@ pub fn debug_value(cx: &mut Cx, ty: &Ty, v: Expr, depth: usize) -> Expr {
         }
         Ty::Int(i) if wide_unsigned(*i) => crate::lower::fmt::debug(cx, v, ty),
         Ty::Int(_) | Ty::Bool => v,
-        Ty::F32 | Ty::F64 | Ty::Tuple(_) | Ty::Deque(_) | Ty::Heap(_) | Ty::Ordering => {
-            crate::lower::fmt::debug(cx, v, ty)
-        }
+        Ty::F32
+        | Ty::F64
+        | Ty::Tuple(_)
+        | Ty::Range { .. }
+        | Ty::Deque(_)
+        | Ty::Heap(_)
+        | Ty::Ordering => crate::lower::fmt::debug(cx, v, ty),
         _ => Expr::call(Expr::raw("String"), "valueOf", vec![v]),
     }
 }
@@ -4710,7 +4728,18 @@ fn hash_method(fields: &[FieldInfo]) -> String {
     )
 }
 
-fn compare_method(cx: &mut Cx, node: &SyntaxNode, name: &str, fields: &[FieldInfo]) -> String {
+fn compare_method(
+    cx: &mut Cx,
+    node: &SyntaxNode,
+    name: &str,
+    generic_decls: &[String],
+    fields: &[FieldInfo],
+) -> String {
+    // `struct Pair<T>` deriving Ord: Java's `T` isn't declared `Comparable`.
+    let loose = |p: &str| {
+        let bare = generic_decls.iter().any(|d| d == p);
+        bare.then(|| Ty::Param("Comparable<Object>".into()))
+    };
     let mut body = String::new();
     let last = fields.len().wrapping_sub(1);
     // A plain last field returns its comparison directly; the `cN` dance would need `return 0`.
@@ -4718,7 +4747,7 @@ fn compare_method(cx: &mut Cx, node: &SyntaxNode, name: &str, fields: &[FieldInf
     for (i, f) in fields.iter().enumerate() {
         let (ty, name) = cell_contents(f);
         match compare_field(
-            ty,
+            &ty.map_params(&loose),
             &format!("this.{name}"),
             &format!("other.{name}"),
             i,
@@ -4787,6 +4816,7 @@ fn compare_expr(ty: &Ty, a: &str, b: &str) -> Option<String> {
         Ty::Bool => format!("Boolean.compare({a}, {b})"),
         Ty::Char => format!("Character.compare({a}, {b})"),
         Ty::Str | Ty::Big(_) => format!("{a}.compareTo({b})"),
+        Ty::Param(p) if p.starts_with("Comparable<") => format!("(({p}) {a}).compareTo({b})"),
         Ty::Adt { .. } | Ty::Param(_) => format!("{a}.compareTo({b})"),
         _ => return None,
     })
@@ -4893,6 +4923,10 @@ pub(crate) fn default_value(cx: &mut Cx, ty: &Ty) -> String {
         Ty::Adt { java, .. } => format!("{java}.default_()"),
         Ty::Param(p) if let Some(j) = cx.suppliers.get(&(p.clone(), Need::Default)) => {
             format!("{j}.get()")
+        }
+        Ty::Range { inclusive, t } => {
+            let (class, bound) = (crate::ty::range_class(*inclusive), default_value(cx, t));
+            format!("new {class}<>({bound}, {bound})")
         }
         Ty::Tuple(ts) if let Some(n) = crate::tuples::named(ts) => {
             let parts: Vec<String> = ts.iter().map(|t| default_value(cx, t)).collect();

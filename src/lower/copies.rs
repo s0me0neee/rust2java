@@ -342,7 +342,7 @@ pub fn map_each<'db>(cx: &mut Cx<'_, 'db>, src: Expr, ty: &Type<'db>, spell: boo
     let java = cx.convert(ty);
     let wrapper = matches!(
         java.strip_refs(),
-        Ty::Tuple(_) | Ty::Option(_) | Ty::Result(..)
+        Ty::Tuple(_) | Ty::Range { .. } | Ty::Option(_) | Ty::Result(..)
     ) || spell && values::kind(java.strip_refs()).is_some();
     let f = each(cx, ty);
     if wrapper && java.is_nameable() {

@@ -161,6 +161,26 @@ impl<'db> Walk<'_, 'db> {
                 self.collection_method(name, &r, x, args, &out)
             }
             Ty::Iter(x) => self.iter_method(name, x, args, &out),
+            Ty::Range { t: x, .. } => match name {
+                "contains" => {
+                    self.into_all(args, x);
+                    true
+                }
+                "start" | "end" => {
+                    self.same(x, &out);
+                    true
+                }
+                "clone" | "to_owned" => {
+                    self.same(&r, &out);
+                    true
+                }
+                "into_inner" => {
+                    self.same(&Ty::Tuple(vec![(**x).clone(), (**x).clone()]), &out);
+                    true
+                }
+                "is_empty" => true,
+                _ => self.iter_method(name, x, args, &out),
+            },
             Ty::Adt { args: held, .. } => match (name, &held[..]) {
                 ("send" | "try_send", [x]) => {
                     self.into_all(args, x);

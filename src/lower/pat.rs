@@ -1,6 +1,8 @@
 // Patterns: match, if-let / while-let / let-chains, let-else, destructuring, `?`.
 
-use ra_ap_hir::{Adt, ModuleDef, PathResolution, StructKind};
+use std::collections::HashMap;
+
+use ra_ap_hir::{Adt, Local, ModuleDef, PathResolution, StructKind};
 use ra_ap_syntax::{AstNode, SyntaxNode, ast, ast::HasName, ast::RangeItem};
 
 use super::stmt::{self, Dest};
@@ -186,7 +188,7 @@ fn mut_element_condition(
         return None;
     };
     // A tuple is rebuilt on a field write, so it needs the slot to write back to as well.
-    let tuple = matches!(inner.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2);
+    let tuple = crate::tuples::parts(&inner).is_some();
     if !super::is_cell_value_ty(&inner) && !tuple {
         return None;
     }
@@ -1042,6 +1044,7 @@ pub fn try_match_expr(cx: &mut Cx, m: &ast::MatchExpr, out: &mut Vec<Stmt>) -> O
         return None;
     }
     let value = place(cx, &scrut, out);
+    let snapshots = guard_snapshots(cx, arms.iter(), cx.line(m.syntax()), out);
     let mut jarms = Vec::new();
     for arm in &arms {
         let aline = cx.line(arm.syntax());
@@ -1058,7 +1061,8 @@ pub fn try_match_expr(cx: &mut Cx, m: &ast::MatchExpr, out: &mut Vec<Stmt>) -> O
             })
         };
         if let Some(g) = arm.guard() {
-            label = format!("{label} when {}", guard_text(cx, &g, &binds));
+            let copies = snapshots.get(g.syntax()).cloned().unwrap_or_default();
+            label = format!("{label} when {}", guard_text(cx, &g, &binds, &copies));
             binds.binds.extend(guard_copies(cx, &g));
         }
         let body = match arm.expr() {
@@ -1122,6 +1126,7 @@ pub(super) fn switch_over(
     out: &mut Vec<Stmt>,
     line: u32,
 ) {
+    let snapshots = guard_snapshots(cx, alts.iter().map(|(_, a)| *a), line, out);
     let mut jarms = Vec::new();
     // A `break` in an arm body would leave the switch, not the enclosing loop.
     cx.switch_depth += 1;
@@ -1140,7 +1145,8 @@ pub(super) fn switch_over(
             })
         };
         if let Some(g) = arm.guard() {
-            label = format!("{label} when {}", guard_text(cx, &g, &binds));
+            let copies = snapshots.get(g.syntax()).cloned().unwrap_or_default();
+            label = format!("{label} when {}", guard_text(cx, &g, &binds, &copies));
             binds.binds.extend(guard_copies(cx, &g));
         }
         let body = match arm.expr() {
@@ -1199,9 +1205,89 @@ fn bound_match(
     cx.pop_scope();
 }
 
-fn guard_text(cx: &mut Cx, g: &ast::MatchGuard, binds: &PatLowering) -> String {
+// `n if n > best` where `best` changes later: Java's guard has to read a copy taken before.
+fn guard_snapshots<'a>(
+    cx: &mut Cx,
+    arms: impl Iterator<Item = &'a ast::MatchArm>,
+    line: u32,
+    out: &mut Vec<Stmt>,
+) -> HashMap<SyntaxNode, Vec<(String, String)>> {
+    let mut taken: HashMap<Local, String> = HashMap::new();
+    let mut all = HashMap::new();
+    for arm in arms {
+        let Some(g) = arm.guard() else { continue };
+        let mut copies: Vec<(String, String)> = Vec::new();
+        for pe in cx.expanded_descendants(g.syntax()) {
+            let Some(local) = ast::Expr::cast(pe).and_then(|e| cx.local_of_path(&e)) else {
+                continue;
+            };
+            let rust = local.name(cx.db).as_str().to_string();
+            if copies.iter().any(|(r, _)| *r == rust) || !changes_outside(cx, local, arm) {
+                continue;
+            }
+            let copy = match taken.get(&local) {
+                Some(copy) => copy.clone(),
+                None => {
+                    let name = cx.lookup(&rust);
+                    let copy = cx.fresh(&name);
+                    out.push(Stmt::new(
+                        line,
+                        StmtKind::Local {
+                            ty: "var".into(),
+                            name: copy.clone(),
+                            init: Some(Expr::name(&name)),
+                        },
+                    ));
+                    taken.insert(local, copy.clone());
+                    copy
+                }
+            };
+            copies.push((rust, copy));
+        }
+        all.insert(g.syntax().clone(), copies);
+    }
+    all
+}
+
+// Whether Java sees `local`, declared before the match, as a variable that is assigned again.
+fn changes_outside(cx: &Cx, local: Local, arm: &ast::MatchArm) -> bool {
+    if cx.cells.contains(&local) || cx.cell_handles.contains(&local) {
+        return false;
+    }
+    let Some(ip) = local.primary_source(cx.db).into_ident_pat() else {
+        return false;
+    };
+    if ip.syntax().ancestors().any(|a| a == *arm.syntax()) {
+        return false;
+    }
+    let counted = ip
+        .syntax()
+        .parent()
+        .and_then(ast::ForExpr::cast)
+        .and_then(|f| f.iterable())
+        .is_some_and(|it| {
+            let mut nodes = it.syntax().descendants();
+            nodes.any(|n| ast::RangeExpr::can_cast(n.kind()))
+        });
+    counted
+        || cx
+            .enclosing_fn(arm.syntax())
+            .is_some_and(|scope| expr::reassigned_in(cx, &scope, local))
+}
+
+fn guard_text(
+    cx: &mut Cx,
+    g: &ast::MatchGuard,
+    binds: &PatLowering,
+    copies: &[(String, String)],
+) -> String {
     let mut pre = Vec::new();
+    cx.push_alias();
+    for (rust, copy) in copies {
+        cx.bind_alias(rust, copy.clone());
+    }
     let e = lower_guard(cx, g, &mut pre, binds);
+    cx.pop_alias();
     if !pre.is_empty() {
         cx.error(
             g.syntax(),
@@ -1912,6 +1998,19 @@ fn lower_pat(
             conds
         }
         ast::Pat::TupleStructPat(tp) => tuple_struct_pat(cx, p, tp, value, mode, out),
+        // `Range { start, end }`
+        ast::Pat::RecordPat(rp) if matches!(cx.pat_ty(p).strip_refs(), Ty::Range { .. }) => {
+            let fields = rp.record_pat_field_list().into_iter();
+            let mut conds = Vec::new();
+            for f in fields.flat_map(|l| l.fields()) {
+                let (Some(name), Some(field)) = (f.field_name(), f.pat()) else {
+                    continue;
+                };
+                let bound = Expr::call(value.clone(), name.text().to_string(), vec![]);
+                conds.extend(lower_pat(cx, &field, bound, mode, out));
+            }
+            conds
+        }
         ast::Pat::RecordPat(rp) => record_pat(cx, p, rp, value, mode, out),
         ast::Pat::PathPat(pp) => path_pat(cx, p, pp, value),
         ast::Pat::SlicePat(sp) => slice_pat(cx, sp, value, out),
@@ -2531,7 +2630,7 @@ fn try_result(
             ty: "Err<>".into(),
             args: vec![Expr::call(
                 Expr::raw(want.java()),
-                cx.from_name(&want, err),
+                super::conversions::name_of(cx, node.syntax(), &want, err),
                 vec![Expr::name(err_name.clone())],
             )],
         }

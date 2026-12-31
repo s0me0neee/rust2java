@@ -663,6 +663,7 @@ fn unify(pattern: &Ty, actual: &Ty, out: &mut HashMap<String, Ty>) {
         (Ty::Vec(x), Ty::Vec(y)) | (Ty::Option(x), Ty::Option(y)) | (Ty::Iter(x), Ty::Iter(y)) => {
             unify(x, y, out)
         }
+        (Ty::Range { t: x, .. }, Ty::Range { t: y, .. }) => unify(x, y, out),
         (Ty::Tuple(xs), Ty::Tuple(ys)) | (Ty::Adt { args: xs, .. }, Ty::Adt { args: ys, .. }) => {
             for (x, y) in xs.iter().zip(ys) {
                 unify(x, y, out);

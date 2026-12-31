@@ -749,6 +749,16 @@ pub fn convert(sema: &Semantics<'_, RootDatabase>, from: Module, ty: &ra_ap_hir:
                     };
                 }
                 "VecDeque" | "LinkedList" => return Ty::Deque(arg(0)),
+                // Not `BTreeMap`'s `Range`, which is an iterator.
+                "Range" | "RangeInclusive"
+                    if krate.origin(db)
+                        == ra_ap_ide_db::base_db::CrateOrigin::Lang(LangCrateOrigin::Core) =>
+                {
+                    return Ty::Range {
+                        inclusive: name == "RangeInclusive",
+                        t: arg(0),
+                    };
+                }
                 "BinaryHeap" => return Ty::Heap(arg(0)),
                 // A `OnceCell` is an `Optional` written at most once.
                 "Option" | "OnceCell" => return Ty::Option(arg(0)),

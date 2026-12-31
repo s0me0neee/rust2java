@@ -5,7 +5,7 @@
 use ra_ap_syntax::{AstNode, ast, ast::HasArgList, ast::HasLoopBody, ast::HasName};
 
 use super::stmt::{self, Dest};
-use super::{Cx, LoopFrame, expr, strip_parens, traits};
+use super::{Cx, LoopFrame, expr, ranges, strip_parens, traits};
 use crate::emit::render_expr as render;
 use crate::jir::{Block, Expr, LambdaBody, Stmt, StmtKind};
 use crate::ty::{Int, Ty};
@@ -111,10 +111,9 @@ fn lower_for_kind(
     // `for i in a..b` and `(a..b).rev()` / `.step_by(k)`: counted loops.
     let wildcard = matches!(p, ast::Pat::WildcardPat(_));
     if let Some(name) = simple_ident(p).or_else(|| wildcard.then(|| "i".to_string()))
-        && let Some((r, shape)) = range_loop_shape(iterable)
+        && let Some((source, shape)) = range_loop_shape(cx, iterable)
+        && let Some(((mut start, mut end, inclusive), from, to)) = loop_bounds(cx, source, out)
     {
-        use ast::RangeItem;
-        let (mut start, mut end, inclusive) = range_bounds(cx, &r, out);
         let mut step = match &shape {
             RangeShape::StepBy(k) => Some(expr::lower_expr(cx, k, out)),
             _ => None,
@@ -143,10 +142,10 @@ fn lower_for_kind(
             _ => e,
         };
         match &shape {
-            RangeShape::Rev => start = hoist(cx, start, r.start(), "start"),
-            RangeShape::Plain => end = hoist(cx, end, r.end(), "end"),
+            RangeShape::Rev => start = hoist(cx, start, from, "start"),
+            RangeShape::Plain => end = hoist(cx, end, to, "end"),
             RangeShape::StepBy(k) => {
-                end = hoist(cx, end, r.end(), "end");
+                end = hoist(cx, end, to, "end");
                 step = step.map(|e| hoist(cx, e, Some(k.clone()), "step"));
             }
         }
@@ -705,27 +704,51 @@ enum RangeShape {
     StepBy(ast::Expr),
 }
 
-fn range_loop_shape(e: &ast::Expr) -> Option<(ast::RangeExpr, RangeShape)> {
+// The bounds, and for each what it reads that the loop body could change.
+#[allow(clippy::type_complexity)]
+fn loop_bounds(
+    cx: &mut Cx,
+    source: RangeSource,
+    out: &mut Vec<Stmt>,
+) -> Option<((Expr, Expr, bool), Option<ast::Expr>, Option<ast::Expr>)> {
     use ast::RangeItem;
-    match strip_parens(e) {
+    Some(match source {
+        RangeSource::Literal(r) => (range_bounds(cx, &r, out), r.start(), r.end()),
+        RangeSource::Value(v) => {
+            let bounds = ranges::value_bounds(cx, &v, out)?;
+            let place = Some(ranges::place(v)).filter(expr::stable_place);
+            (bounds, place.clone(), place)
+        }
+    })
+}
+
+// What a counted loop runs over: `a..b`, or a range kept as a value.
+enum RangeSource {
+    Literal(ast::RangeExpr),
+    Value(ast::Expr),
+}
+
+fn range_loop_shape(cx: &Cx, e: &ast::Expr) -> Option<(RangeSource, RangeShape)> {
+    use ast::RangeItem;
+    let source = |e: &ast::Expr| match strip_parens(e) {
         ast::Expr::RangeExpr(r) if r.start().is_some() && r.end().is_some() => {
-            Some((r, RangeShape::Plain))
+            Some(RangeSource::Literal(r))
         }
-        ast::Expr::MethodCallExpr(m) => {
-            let name = method_name(&m);
-            let ast::Expr::RangeExpr(r) = strip_parens(&m.receiver()?) else {
-                return None;
-            };
-            r.start()?;
-            r.end()?;
-            match name.as_str() {
-                "rev" => Some((r, RangeShape::Rev)),
-                "step_by" => Some((r, RangeShape::StepBy(m.arg_list()?.args().next()?))),
-                _ => None,
-            }
-        }
-        _ => None,
+        ast::Expr::RangeExpr(_) => None,
+        v => ranges::is_value(cx, &v).then_some(RangeSource::Value(v)),
+    };
+    if let Some(r) = source(e) {
+        return Some((r, RangeShape::Plain));
     }
+    let ast::Expr::MethodCallExpr(m) = strip_parens(e) else {
+        return None;
+    };
+    let shape = match method_name(&m).as_str() {
+        "rev" => RangeShape::Rev,
+        "step_by" => RangeShape::StepBy(m.arg_list()?.args().next()?),
+        _ => return None,
+    };
+    Some((source(&m.receiver()?)?, shape))
 }
 
 // The copy is stale inside the body, and an early exit would skip the refill.
@@ -768,7 +791,7 @@ fn iter_mut_of_list(cx: &Cx, e: &ast::Expr, written: bool) -> Option<ast::Expr> 
             Some(target)
         }
         // A tuple field write rebuilds the tuple, so it goes back through `v.set(i, ..)`.
-        Ty::Vec(t) if matches!(t.strip_refs(), Ty::Tuple(ts) if ts.len() >= 2) => Some(target),
+        Ty::Vec(t) if crate::tuples::parts(t).is_some() => Some(target),
         _ => None,
     }
 }
@@ -877,9 +900,22 @@ fn alias_index(
     name
 }
 
-// The bounds of a range written as `a..b` / `a..=b` / `RangeInclusive::new(a, b)`, or of an
-// immutable local initialised with one (a Java range is a one-shot stream, not a value to query).
-fn range_parts(cx: &Cx, e: &ast::Expr) -> Option<(Option<ast::Expr>, Option<ast::Expr>, bool)> {
+// The bounds of a range, written out or kept as a value.
+fn read_bounds(
+    cx: &mut Cx,
+    e: &ast::Expr,
+    out: &mut Vec<Stmt>,
+) -> Option<(Option<Expr>, Option<Expr>, bool)> {
+    if let Some((start, end, inclusive)) = range_parts(e) {
+        let mut lower = |b: Option<ast::Expr>| b.map(|b| lower_arg(cx, &b, out));
+        return Some((lower(start), lower(end), inclusive));
+    }
+    let (start, end, inclusive) = ranges::value_bounds(cx, e, out)?;
+    Some((Some(start), Some(end), inclusive))
+}
+
+// The bounds of a range written as `a..b` / `a..=b` / `RangeInclusive::new(a, b)`.
+pub(super) fn range_parts(e: &ast::Expr) -> Option<(Option<ast::Expr>, Option<ast::Expr>, bool)> {
     use ast::RangeItem;
     match strip_parens(e) {
         ast::Expr::RangeExpr(r) => Some((
@@ -898,38 +934,7 @@ fn range_parts(cx: &Cx, e: &ast::Expr) -> Option<(Option<ast::Expr>, Option<ast:
             let mut args = c.arg_list()?.args();
             Some((args.next(), args.next(), true))
         }
-        p @ ast::Expr::PathExpr(_) => {
-            let ip = cx
-                .local_of_path(&p)?
-                .primary_source(cx.db)
-                .into_ident_pat()?;
-            if ip.mut_token().is_some() {
-                return None;
-            }
-            let init = ip
-                .syntax()
-                .parent()
-                .and_then(ast::LetStmt::cast)?
-                .initializer()?;
-            let parts = range_parts(cx, &init)?;
-            // Read again at the use: the bounds must not have changed since.
-            let fixed = |b: &Option<ast::Expr>| b.as_ref().is_none_or(|b| fixed_value(cx, b));
-            (fixed(&parts.0) && fixed(&parts.1)).then_some(parts)
-        }
         _ => None,
-    }
-}
-
-// A literal, or an immutable local.
-fn fixed_value(cx: &Cx, e: &ast::Expr) -> bool {
-    match strip_parens(e) {
-        ast::Expr::Literal(_) => true,
-        ast::Expr::PrefixExpr(p) => p.expr().is_some_and(|e| fixed_value(cx, &e)),
-        p @ ast::Expr::PathExpr(_) => cx
-            .local_of_path(&p)
-            .and_then(|l| l.primary_source(cx.db).into_ident_pat())
-            .is_some_and(|ip| ip.mut_token().is_none()),
-        _ => false,
     }
 }
 
@@ -1028,6 +1033,13 @@ fn for_each_source(
     cx.read_only_literal = false;
     // A user type with `impl Iterator` iterates through its generated `stream()`.
     if let Some(item) = traits::iter_item(cx, it_ty) {
+        let own = cx.sema.type_of_expr(iterable).map(|t| t.original);
+        let own = own.and_then(|t| t.strip_references().iterator_item(cx.db));
+        // `Item = (I::Item, usize)` spells out what `I` is here.
+        let item = match own {
+            Some(t) if super::tuples::has_param(&item) => cx.convert(&t),
+            _ => item,
+        };
         let stream = Expr::call(src, "stream", vec![]);
         return Expr::Cast(
             format!("Iterable<{}>", item.boxed()),
@@ -1267,7 +1279,7 @@ fn bind_slot_fields(
             let kind = super::ElemAliasKind::Field {
                 slot: Box::new(slot.clone()),
                 index,
-                ts: ts.to_vec(),
+                whole: Ty::Tuple(ts.to_vec()),
             };
             cx.elem_aliases
                 .insert(local, (list.to_string(), idx.to_string(), kind));
@@ -1446,21 +1458,28 @@ pub fn lower_range_expr(cx: &mut Cx, r: &ast::RangeExpr, out: &mut Vec<Stmt>) ->
         ));
     }
     let (s, e, inclusive) = range_bounds(cx, r, out);
+    match cx.ty(&ast::Expr::RangeExpr(r.clone())) {
+        ty @ Ty::Range { .. } => ranges::new(&ty, s, e),
+        Ty::Iter(t) => range_stream(cx, &t, s, e, inclusive),
+        _ => range_stream(cx, &Ty::Int(Int::I32), s, e, inclusive),
+    }
+}
+
+pub fn range_stream(cx: &mut Cx, item: &Ty, start: Expr, end: Expr, inclusive: bool) -> Expr {
+    let class = match item {
+        Ty::Int(i) if i.is_long() => "LongStream",
+        _ => "IntStream",
+    };
     let m = if inclusive { "rangeClosed" } else { "range" };
-    let item = match cx.ty(&ast::Expr::RangeExpr(r.clone())) {
-        Ty::Iter(t) => *t,
-        _ => Ty::Int(Int::I32),
-    };
-    let range = Expr::call(Expr::raw(class), m, vec![s, e]);
-    let cast = match &item {
-        Ty::Char => "char",
-        _ => return boxed(range),
-    };
+    let range = Expr::call(Expr::raw(class), m, vec![start, end]);
+    if *item != Ty::Char {
+        return boxed(range);
+    }
     lambda_params!(cx; c);
     Expr::call(
         range,
         "mapToObj",
-        vec![Expr::raw(format!("{c} -> ({cast}) {c}"))],
+        vec![Expr::raw(format!("{c} -> (char) {c}"))],
     )
 }
 
@@ -1531,8 +1550,23 @@ pub fn lower_iter_let(
     let plain = super::std_map::io::plain_iterator(cx, &init, local, &scope);
     let src = expr::lower_expr(cx, &init, out);
     let name = cx.declare(rust_name);
-    let items = cx.fresh(&format!("{name}_items"));
     let b = if plain { Ty::Str.boxed() } else { item.boxed() };
+    if is_endless(&init) {
+        if lent_to_call(cx, local, &scope) {
+            cx.unsupported(init.syntax(), "passing on an endless iterator as `&mut`");
+        }
+        out.push(Stmt::new(
+            line,
+            StmtKind::Local {
+                ty: format!("Iterator<{b}>"),
+                name,
+                init: Some(Expr::call(src, "iterator", vec![])),
+            },
+        ));
+        cx.pulled_iters.insert(local, String::new());
+        return true;
+    }
+    let items = cx.fresh(&format!("{name}_items"));
     out.push(Stmt::new(
         line,
         StmtKind::Local {
@@ -1557,8 +1591,47 @@ pub fn lower_iter_let(
     true
 }
 
+// `1..`, `repeat(x)`, `v.iter().cycle()`, `successors(..)`: Java can't list its items first.
+fn is_endless(e: &ast::Expr) -> bool {
+    match strip_parens(e) {
+        ast::Expr::RangeExpr(r) => {
+            use ast::RangeItem;
+            r.end().is_none()
+        }
+        ast::Expr::CallExpr(c) => c.expr().is_some_and(|f| {
+            let f = f.syntax().text().to_string();
+            let name = f.rsplit("::").next().unwrap_or_default();
+            matches!(name, "repeat" | "repeat_with" | "from_fn" | "successors")
+        }),
+        ast::Expr::MethodCallExpr(m) => match method_name(&m).as_str() {
+            "cycle" => true,
+            "take" | "take_while" | "map_while" | "scan" | "zip" | "collect" => false,
+            _ => m.receiver().is_some_and(|r| is_endless(&r)),
+        },
+        _ => false,
+    }
+}
+
+// `read(&mut it)`
+fn lent_to_call(cx: &Cx, local: ra_ap_hir::Local, scope: &ra_ap_syntax::SyntaxNode) -> bool {
+    let nodes = cx.expanded_descendants(&scope).into_iter();
+    nodes.filter_map(ast::RefExpr::cast).any(|r| {
+        let in_call = r
+            .syntax()
+            .parent()
+            .is_some_and(|p| ast::ArgList::can_cast(p.kind()));
+        r.mut_token().is_some()
+            && in_call
+            && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
+    })
+}
+
 // Whether `local` is stepped by hand somewhere in `scope`, so a one-shot stream won't do.
-fn is_pulled(cx: &Cx, local: ra_ap_hir::Local, scope: &ra_ap_syntax::SyntaxNode) -> bool {
+pub(super) fn is_pulled(
+    cx: &Cx,
+    local: ra_ap_hir::Local,
+    scope: &ra_ap_syntax::SyntaxNode,
+) -> bool {
     let descendants = cx.expanded_descendants(&scope);
     descendants
         .iter()
@@ -1571,13 +1644,7 @@ fn is_pulled(cx: &Cx, local: ra_ap_hir::Local, scope: &ra_ap_syntax::SyntaxNode)
             ) && m.receiver().and_then(|r| cx.local_of_path(&r)) == Some(local)
         })
         // `read(&mut it)`: the callee pulls from it, and the rest stays for later calls.
-        || descendants.iter().cloned().filter_map(ast::RefExpr::cast).any(|r| {
-            r.mut_token().is_some()
-                && r.syntax()
-                    .parent()
-                    .is_some_and(|p| ast::ArgList::can_cast(p.kind()))
-                && r.expr().and_then(|e| cx.local_of_path(&e)) == Some(local)
-        })
+        || lent_to_call(cx, local, scope)
         // `it.by_ref().take(n)` / `(&mut it).take(n)`: an adaptor that leaves the rest in `it`.
         || descendants.iter().cloned().filter_map(ast::MethodCallExpr::cast).any(|m| {
             m.receiver().is_some_and(|r| {
@@ -1602,7 +1669,15 @@ pub fn pull_param<'db>(
     line: u32,
     out: &mut Vec<Stmt>,
 ) -> Option<String> {
-    let Ty::Iter(item) = ty else { return None };
+    let (item, java) = match ty {
+        Ty::Iter(item) => (item, java.to_string()),
+        Ty::Range { t, inclusive } if ranges::stepped(cx, local) => {
+            let bound = |b: &str| Expr::raw(format!("{java}.{b}()"));
+            let items = range_stream(cx, t, bound("start"), bound("end"), *inclusive);
+            (t, render(&items))
+        }
+        _ => return None,
+    };
     if !is_pulled(cx, local, scope) {
         return None;
     }
@@ -1659,27 +1734,55 @@ pub fn lower_iter_method(
         for_each_loop(cx, m, &recv_ast, &c, out);
         return Some(Expr::raw("null"));
     }
-    // A range's own methods read its bounds: `(a..=b).end()` is `b`.
     let range_method = key.starts_with("Range");
+    if let Some(v) = ranges::step(cx, m, &recv_ast, out) {
+        return Some(v);
+    }
+    if ranges::leaves_rest(cx, m, &recv_ast) {
+        return Some(cx.unsupported(m.syntax(), "using up part of a range that is read later"));
+    }
+    if matches!(name.as_str(), "clone" | "to_owned") && ranges::is_value(cx, &recv_ast) {
+        return Some(ranges::value(cx, &recv_ast, out));
+    }
+    if name == "len"
+        && let Some((start, end, inclusive)) = ranges::value_bounds(cx, &recv_ast, out)
+    {
+        let count = Expr::bin(end, "-", start);
+        let count = match inclusive {
+            true => Expr::bin(count, "+", Expr::raw("1")),
+            false => count,
+        };
+        let count = Expr::static_call("Math.max", vec![Expr::raw("0"), count]);
+        let wide = matches!(cx.value_ty(&recv_ast).strip_refs(),
+            Ty::Range { t, .. } if matches!(**t, Ty::Int(i) if i.is_long()));
+        let to = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
+        return Some(match wide && !matches!(to, Ty::Int(i) if i.is_long()) {
+            true => Expr::Cast("int".into(), Box::new(count)),
+            false => count,
+        });
+    }
+    if range_method
+        && matches!(name.as_str(), "start" | "end")
+        && let Some(bound) = ranges::value_bound(cx, &recv_ast, name == "start", out)
+    {
+        return Some(bound);
+    }
+    // A range's own methods read its bounds: `(a..=b).end()` is `b`.
     if range_method
         && matches!(name.as_str(), "is_empty" | "start" | "end" | "into_inner")
-        && let Some((start, end, inclusive)) = range_parts(cx, &recv_ast)
+        && let Some((s, e, inclusive)) = read_bounds(cx, &recv_ast, out)
     {
         let line = cx.line(m.syntax());
         let ty = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
-        let bound = |cx: &mut Cx, b: &Option<ast::Expr>, out: &mut Vec<Stmt>| {
-            b.as_ref().map(|b| lower_arg(cx, b, out))
-        };
-        let (s, e) = (bound(cx, &start, out), bound(cx, &end, out));
         return match (name.as_str(), s, e) {
             ("start", Some(s), _) => Some(s),
             ("end", _, Some(e)) => Some(e),
             ("into_inner", Some(s), Some(e)) => Some(expr::tuple_expr(cx, &ty, vec![s, e])),
             ("is_empty", Some(s), Some(e)) => {
-                let elem = start
-                    .as_ref()
-                    .map(|a| cx.ty(a))
-                    .unwrap_or(Ty::Int(crate::ty::Int::I32));
+                let elem = match cx.value_ty(&recv_ast).strip_refs() {
+                    Ty::Range { t, .. } => (**t).clone(),
+                    _ => Ty::Int(Int::I32),
+                };
                 let s = ensure_simple(cx, s, &elem, line, out);
                 let e = ensure_simple(cx, e, &elem, line, out);
                 Some(Expr::Unary(
@@ -1693,8 +1796,8 @@ pub fn lower_iter_method(
     // `(a..b).contains(&x)`: two comparisons.
     if range_method
         && name == "contains"
-        && let Some((r_start, r_end, inclusive)) = range_parts(cx, &recv_ast)
         && let Some(x) = arg_exprs(m).first()
+        && ranges::has_bounds(cx, &recv_ast)
     {
         let line = cx.line(m.syntax());
         let ty = cx.ty(x).strip_refs().clone();
@@ -1708,13 +1811,12 @@ pub fn lower_iter_method(
             Some(c) => Expr::bin(c, op, Expr::raw("0")),
             None => Expr::bin(a, op, b),
         };
+        let (start, end, inclusive) = read_bounds(cx, &recv_ast, out)?;
         let mut conds = Vec::new();
-        if let Some(start) = r_start {
-            let s = lower_arg(cx, &start, out);
+        if let Some(s) = start {
             conds.push(cmp(xv.clone(), ">=", s));
         }
-        if let Some(end) = r_end {
-            let e = lower_arg(cx, &end, out);
+        if let Some(e) = end {
             conds.push(cmp(xv.clone(), if inclusive { "<=" } else { "<" }, e));
         }
         return Some(
@@ -1781,8 +1883,10 @@ pub fn lower_iter_method(
     // `ExactSizeIterator` takes the length from the type's own `size_hint`.
     if key == "ExactSizeIterator::len" && matches!(recv_ty.strip_refs(), Ty::Adt { .. }) {
         let hint = Expr::call(expr::lower_expr(cx, &recv_ast, out), "size_hint", vec![]);
-        let count = Ty::Int(Int::Usize);
-        let parts = [count.clone(), Ty::Option(Box::new(count))];
+        let parts = traits::own_size_hint(cx, &recv_ast).unwrap_or_else(|| {
+            let count = Ty::Int(Int::Usize);
+            vec![count.clone(), Ty::Option(Box::new(count))]
+        });
         return Some(Expr::call(hint, crate::tuples::accessor(&parts, 0), vec![]));
     }
     // A user type with `impl Iterator`: stream() then the usual adaptor lowering.
@@ -1888,19 +1992,16 @@ fn lower_source(
         (Ty::Vec(t), "drain" | "splice") => {
             cx.hoist_in_lambda = true;
             let recv = ensure_simple(cx, recv, &recv_ty, line, out);
-            let (start, part) = match args.first().map(strip_parens) {
-                Some(ast::Expr::RangeExpr(r)) if r.syntax().text() != ".." => {
-                    use ast::RangeItem;
-                    let open_end = r.end().is_none();
-                    let (s, e, incl) = range_bounds(cx, &r, out);
-                    let s = ensure_simple(cx, s, &Ty::Int(crate::ty::Int::Usize), line, out);
-                    let e = if open_end {
-                        Expr::call(recv.clone(), "size", vec![])
-                    } else if incl {
-                        Expr::bin(e, "+", Expr::raw("1"))
-                    } else {
-                        e
+            let some = args.first().filter(|a| a.syntax().text() != "..");
+            let (start, part) = match some {
+                Some(range) => {
+                    let Some(cut) = super::std_map::coll::cut_of(cx, range, out) else {
+                        return cx.unsupported(range.syntax(), "drain() by this range");
                     };
+                    let s = cut.from.unwrap_or_else(|| Expr::raw("0"));
+                    let s = ensure_simple(cx, s, &Ty::Int(crate::ty::Int::Usize), line, out);
+                    let size = || Expr::call(recv.clone(), "size", vec![]);
+                    let e = cut.to.unwrap_or_else(size);
                     let view = cx.fresh("part");
                     out.push(Stmt::new(
                         line,
@@ -1912,7 +2013,7 @@ fn lower_source(
                     ));
                     (s, Expr::name(view))
                 }
-                _ => (Expr::raw("0"), recv.clone()),
+                None => (Expr::raw("0"), recv.clone()),
             };
             let tmp = cx.fresh("drained");
             out.push(Stmt::new(
@@ -2007,7 +2108,11 @@ fn lower_source(
                     };
                     (s.map(|s| render(&s)).unwrap_or_else(|| "0".into()), e)
                 }
-                _ => return cx.unsupported(m.syntax(), "`String::drain` without a range literal"),
+                Some(r) if let Some((s, e, inclusive)) = ranges::value_bounds(cx, &r, out) => {
+                    let past = if inclusive { " + 1" } else { "" };
+                    (render(&s), format!("{}{past}", render(&e)))
+                }
+                _ => return cx.unsupported(m.syntax(), "`String::drain` by this range"),
             };
             let tmp = cx.fresh("drained");
             out.push(Stmt::new(
@@ -3097,6 +3202,18 @@ fn lower_adaptor_core(
     match name {
         "map" | "filter" | "for_each" | "inspect" | "take_while" | "skip_while" | "any" | "all" => {
             let f = lower_arg(cx, &args[0], out);
+            // `.map(Into::into)` where the caller converted already.
+            if name == "map"
+                && let Expr::Lambda {
+                    params,
+                    body: LambdaBody::Expr(body),
+                } = &f
+                && let ([p], Expr::Name(n)) = (params.as_slice(), &**body)
+                && p == n
+                && is_into(&args[0])
+            {
+                return src;
+            }
             let jname = match name {
                 "for_each" => "forEach",
                 "inspect" => "peek",
@@ -3676,6 +3793,17 @@ fn lower_adaptor_core(
     }
 }
 
+fn is_into(f: &ast::Expr) -> bool {
+    match f {
+        ast::Expr::PathExpr(p) => p.syntax().text().to_string().ends_with("::into"),
+        ast::Expr::ClosureExpr(c) => matches!(
+            c.body(),
+            Some(ast::Expr::MethodCallExpr(m)) if method_name(&m) == "into"
+        ),
+        _ => false,
+    }
+}
+
 pub(super) fn lower_sum_product(
     cx: &mut Cx,
     node: &ra_ap_syntax::SyntaxNode,
@@ -3826,6 +3954,12 @@ fn to_stream_fn(cx: &mut Cx, ty: &Ty) -> Option<Expr> {
         Ty::Iter(_) => {
             let s = cx.fresh("s");
             Expr::raw(format!("{s} -> {s}"))
+        }
+        Ty::Range { inclusive, t } => {
+            lambda_params!(cx; r);
+            let bound = |b: &str| Expr::raw(format!("{r}.{b}()"));
+            let items = range_stream(cx, t, bound("start"), bound("end"), *inclusive);
+            Expr::raw(format!("{r} -> {}", render(&items)))
         }
         _ => return None,
     })
@@ -4276,11 +4410,26 @@ fn borrowed_pulled(cx: &Cx, e: &ast::Expr) -> Option<ast::Expr> {
     pulled.then_some(inner)
 }
 
+// What `it` hasn't given yet, pulled only as far as the stream needs.
+fn rest_stream(it: &str) -> Expr {
+    Expr::raw(format!(
+        "StreamSupport.stream(Spliterators.spliteratorUnknownSize({it}, Spliterator.ORDERED), false)"
+    ))
+}
+
+fn outer_kind(m: &ast::MethodCallExpr) -> ra_ap_syntax::SyntaxKind {
+    let outer = m.syntax().parent();
+    outer.map_or(ra_ap_syntax::SyntaxKind::SOURCE_FILE, |p| p.kind())
+}
+
 // A pulled iterator moved into a `Stream` parameter: the items still to come.
 pub fn rest_of_pulled(cx: &mut Cx, e: &ast::Expr) -> Option<Expr> {
     let local = cx.local_of_path(&strip_parens(e))?;
     let items = cx.pulled_iters.get(&local).cloned()?;
     let it = render(&expr::lower_expr(cx, e, &mut Vec::new()));
+    if items.is_empty() {
+        return Some(rest_stream(&it));
+    }
     Some(Expr::raw(format!(
         "{items}.subList({it}.nextIndex(), {items}.size()).stream()"
     )))
@@ -4340,8 +4489,12 @@ fn lower_pulled(
         return Expr::raw("");
     }
     // A field's ListIterator has no backing list in scope: step forward and back to peek.
-    let Some(items) = items else {
+    let endless = items == Some("");
+    let Some(items) = items.filter(|_| !endless) else {
         return match name {
+            "peek" | "next_if" | "next_if_eq" | "as_str" if endless => {
+                cx.unsupported(m.syntax(), &format!("`{name}` on an endless iterator"))
+            }
             "next" if is_unwrapped_next(cx, m) => Expr::call(Expr::raw(it), "next", vec![]),
             "next" => Expr::raw(format!(
                 "({it}.hasNext() ? Optional.<{t}>of({it}.next()) : Optional.<{t}>empty())"
@@ -4365,6 +4518,8 @@ fn lower_pulled(
                     render(&test)
                 ))
             }
+            // `it.by_ref().skip(2)`: the adaptor needs a stream.
+            "by_ref" if ast::MethodCallExpr::can_cast(outer_kind(m)) => rest_stream(&it),
             "by_ref" | "peekable" => Expr::raw(it),
             // `it.take(n).collect()`, `it.sum()`: stream the items not yet pulled.
             _ if !matches!(
@@ -4372,16 +4527,17 @@ fn lower_pulled(
                 "nth" | "any" | "all" | "find" | "find_map" | "position"
             ) =>
             {
-                let src = Expr::raw(format!(
-                    "StreamSupport.stream(Spliterators.spliteratorUnknownSize({it}, Spliterator.ORDERED), false)"
-                ));
+                let src = rest_stream(&it);
                 let ret_ty = cx.ty(&ast::Expr::MethodCallExpr(m.clone()));
                 let line = cx.line(m.syntax());
                 lower_adaptor_core(cx, m, name, src, item, &ret_ty, line, out)
             }
             _ => cx.unsupported(
                 m.syntax(),
-                &format!("`{name}` on an iterator kept in a struct field"),
+                &match endless {
+                    true => format!("`{name}` on an endless iterator that is stepped by hand"),
+                    false => format!("`{name}` on an iterator kept in a struct field"),
+                },
             ),
         };
     };
@@ -4421,9 +4577,7 @@ fn lower_pulled(
         }
         // These take `&mut self` and leave the rest of the iterator usable afterwards.
         // Sequential streams pull only as far as the pipeline needs, like Rust's adaptors.
-        "by_ref" => Expr::raw(format!(
-            "StreamSupport.stream(Spliterators.spliteratorUnknownSize({it}, Spliterator.ORDERED), false)"
-        )),
+        "by_ref" => rest_stream(&it),
         "nth" | "any" | "all" | "find" | "find_map" | "position" | "try_fold" | "try_for_each" => {
             cx.unsupported(
                 m.syntax(),
@@ -4461,6 +4615,10 @@ fn ordered_range_view(
             let start = range.start().map(|e| (lower_arg(cx, &e, out), true));
             let end = range.end().map(|e| (lower_arg(cx, &e, out), incl));
             (start, end)
+        }
+        Some(r) if ranges::is_value(cx, &r) => {
+            let (start, end, incl) = ranges::value_bounds(cx, &r, out)?;
+            (Some((start, true)), Some((end, incl)))
         }
         // `(Bound, Bound)` pairs: `Unbounded` is None, otherwise the key and whether it is included.
         Some(ast::Expr::TupleExpr(t)) if t.fields().count() == 2 => {

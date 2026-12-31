@@ -173,6 +173,22 @@ pub fn deref_target(cx: &Cx, ty: &Ty) -> Option<Ty> {
     Some(substitute(&target, args))
 }
 
+// The parts of what the `size_hint` of the local iterator `e` returns.
+pub fn own_size_hint(cx: &Cx, e: &ast::Expr) -> Option<Vec<Ty>> {
+    let ty = cx.sema.type_of_expr(e)?.original.strip_references();
+    let adt = ty.as_adt()?;
+    let mut fns = crate::frontend::package_impls(cx.db)
+        .into_iter()
+        .filter(|i| i.self_ty(cx.db).as_adt() == Some(adt))
+        .flat_map(|i| i.items(cx.db));
+    fns.find_map(|i| match i {
+        ra_ap_hir::AssocItem::Function(f) if f.name(cx.db).as_str() == "size_hint" => {
+            crate::tuples::parts(&cx.ret_ty_of(f))
+        }
+        _ => None,
+    })
+}
+
 // The item type when a local type's `IntoIterator` gives one of its own iterators.
 pub fn into_iter_item(cx: &Cx, ty: &Ty) -> Option<Ty> {
     let Ty::Adt { name, args, .. } = ty.strip_refs() else {
